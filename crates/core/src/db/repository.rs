@@ -1455,8 +1455,20 @@ pub trait CustodyRepository: Send + Sync {
 pub trait KbRepository: Send + Sync {
     async fn create_kb_article(&self, article: &crate::models::kb::KbArticle) -> Result<()>;
 
-    /// Full update of title/body/published, stamping `updated_at`.
-    async fn update_kb_article(&self, article: &crate::models::kb::KbArticle) -> Result<()>;
+    /// Full update of title/body/published, stamping `updated_at` — **only if
+    /// the row is still the version the editor loaded** (`expected_updated_at`
+    /// equals the stored `updated_at`), as one UPDATE. Returns `false` when it
+    /// is not (somebody saved in between, or deleted it) and nothing was
+    /// written.
+    ///
+    /// Compare-and-set because the form submits the whole article: two
+    /// technicians editing at once used to mean the second save silently
+    /// replaced the first.
+    async fn update_kb_article(
+        &self,
+        article: &crate::models::kb::KbArticle,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool>;
 
     async fn get_kb_article(&self, id: &str) -> Result<Option<crate::models::kb::KbArticle>>;
 
@@ -1735,8 +1747,19 @@ pub trait CsatRepository: Send + Sync {
     /// is unknown.
     async fn record_csat_score(&self, token: &str, score: i64) -> Result<bool>;
 
-    /// Sent/responded/average for the analytics page.
-    async fn csat_stats(&self) -> Result<crate::models::csat::CsatStats>;
+    /// Take back a survey whose email could not be sent, so the next resolve
+    /// asks again instead of the ticket counting as surveyed forever. Only an
+    /// unanswered survey is removed. Returns whether a row was removed.
+    async fn withdraw_csat(&self, token: &str) -> Result<bool>;
+
+    /// Sent/responded/average for the analytics page, over the surveys of
+    /// tickets inside `scope` — a required argument for the same reason it is
+    /// on every ticket listing: a site-scoped account must not read the whole
+    /// district's satisfaction through an aggregate.
+    async fn csat_stats(
+        &self,
+        scope: &crate::models::ticket::TicketScope,
+    ) -> Result<crate::models::csat::CsatStats>;
 }
 
 /// Named bookmarks over the ticket queue (migration 033). Standalone, like the

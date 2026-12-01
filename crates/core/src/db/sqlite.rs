@@ -6724,19 +6724,26 @@ impl KbRepository for SqliteRepository {
         Ok(())
     }
 
-    async fn update_kb_article(&self, article: &KbArticle) -> Result<()> {
-        sqlx::query(
+    async fn update_kb_article(
+        &self,
+        article: &KbArticle,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        // Compare-and-set on the version the editor loaded. Both sides go
+        // through `datetime_to_str`, the only writer of this column.
+        let res = sqlx::query(
             "UPDATE kb_articles SET title = ?1, body = ?2, published = ?3, updated_at = ?4 \
-             WHERE id = ?5",
+             WHERE id = ?5 AND updated_at = ?6",
         )
         .bind(&article.title)
         .bind(&article.body)
         .bind(article.published as i64)
         .bind(datetime_to_str(&Utc::now()))
         .bind(&article.id)
+        .bind(datetime_to_str(&expected_updated_at))
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn get_kb_article(&self, id: &str) -> Result<Option<KbArticle>> {
@@ -6888,13 +6895,29 @@ impl CsatRepository for SqliteRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn csat_stats(&self) -> Result<CsatStats> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS sent, COUNT(score) AS responded, AVG(score) AS average \
-             FROM csat_responses",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+    async fn withdraw_csat(&self, token: &str) -> Result<bool> {
+        let result =
+            sqlx::query("DELETE FROM csat_responses WHERE token = ?1 AND responded_at IS NULL")
+                .bind(token)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn csat_stats(&self, scope: &TicketScope) -> Result<CsatStats> {
+        // The ticket listing's own boundary (`ticket_filter_sql` with no
+        // filter is exactly the scope), applied through the survey's ticket.
+        let f = ticket_filter_sql(&TicketFilter::default(), scope);
+        let sql = format!(
+            "SELECT COUNT(*) AS sent, COUNT(csat_responses.score) AS responded, \
+             AVG(csat_responses.score) AS average \
+             FROM csat_responses JOIN tickets ON tickets.id = csat_responses.ticket_id{}",
+            f.where_sql()
+        );
+        let row = f
+            .bind_all(super::dyn_query(&sql))
+            .fetch_one(&self.pool)
+            .await?;
         Ok(CsatStats {
             sent: row.get("sent"),
             responded: row.get("responded"),

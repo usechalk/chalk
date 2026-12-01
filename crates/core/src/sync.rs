@@ -48,6 +48,15 @@ pub fn depends_on(entity: &EntityType, on: &EntityType) -> bool {
     )
 }
 
+/// True when rows of `entity` reference other rows of the same type: a
+/// user's agents are users (a student's guardians, a guardian's students),
+/// and OneRoster allows cycles, so no order of rows satisfies the
+/// `user_agents` foreign key in one pass. Such an entity is persisted in two
+/// passes: every row first, then the references held back.
+pub fn self_referencing(entity: &EntityType) -> bool {
+    matches!(entity, EntityType::User)
+}
+
 /// A function that hashes a plaintext password into a storable hash string.
 pub type HashFn = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
@@ -270,7 +279,7 @@ impl<R: ChalkRepository> SyncEngine<R> {
                 get_academic_session,
                 upsert_academic_session
             ),
-            EntityType::User => each!(payload.users, get_user, upsert_user),
+            EntityType::User => self.persist_users(payload, changes).await?,
             EntityType::Course => each!(payload.courses, get_course, upsert_course),
             EntityType::Class => each!(payload.classes, get_class, upsert_class),
             EntityType::Enrollment => {
@@ -279,6 +288,50 @@ impl<R: ChalkRepository> SyncEngine<R> {
             EntityType::Demographics => {
                 each!(payload.demographics, get_demographics, upsert_demographics)
             }
+        }
+        Ok(())
+    }
+
+    /// Users in two passes ([`self_referencing`]). Pass one writes every user
+    /// with only the agents already written in this run; pass two rewrites
+    /// the users whose agents were held back, now that every user exists. A
+    /// student listed before their guardian used to fail the whole run on the
+    /// `user_agents` foreign key — every run, since the payload order is the
+    /// SIS's.
+    async fn persist_users(
+        &self,
+        payload: &SyncPayload,
+        mut changes: Option<&mut ChangesetBuilder>,
+    ) -> Result<()> {
+        info!(entity = "user", count = payload.users.len(), "Persisting");
+        let mut written: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut deferred = Vec::new();
+        for user in &payload.users {
+            let action = match changes.as_deref_mut() {
+                Some(_) if self.repo.get_user(&user.sourced_id).await?.is_some() => {
+                    Some(ChangeAction::Updated)
+                }
+                Some(_) => Some(ChangeAction::Created),
+                None => None,
+            };
+            let ready = |agent: &String| {
+                agent == &user.sourced_id || written.contains(agent.as_str())
+            };
+            if user.agents.iter().all(ready) {
+                self.repo.upsert_user(user).await?;
+            } else {
+                let mut first_pass = user.clone();
+                first_pass.agents.retain(ready);
+                self.repo.upsert_user(&first_pass).await?;
+                deferred.push(user);
+            }
+            written.insert(user.sourced_id.as_str());
+            if let (Some(builder), Some(action)) = (changes.as_deref_mut(), action) {
+                builder.add_change(EntityType::User, action, &user.sourced_id, user)?;
+            }
+        }
+        for user in deferred {
+            self.repo.upsert_user(user).await?;
         }
         Ok(())
     }
@@ -916,6 +969,12 @@ mod tests {
             ),
         );
         spec.assert_relation("DependsOn", EntityType::ALL, |e| e.as_str(), depends_on);
+        spec.assert_predicate(
+            "SelfReferencing",
+            EntityType::ALL,
+            |e| e.as_str(),
+            self_referencing,
+        );
     }
 
     /// Every entity is persisted after everything it references, and every
@@ -993,6 +1052,44 @@ mod tests {
             .set_status(run.id, SyncStatus::Running, None)
             .await
             .is_err());
+    }
+
+    /// The regression: a student listed before their guardian failed the
+    /// run on the `user_agents` foreign key — and agents form cycles (the
+    /// guardian lists the student back), so no reordering could fix it.
+    #[tokio::test]
+    async fn an_agent_cycle_with_the_student_first_persists_completely() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let mut student = sample_user();
+        student.agents = vec!["guardian-001".to_string()];
+        let mut guardian = sample_user();
+        guardian.sourced_id = "guardian-001".to_string();
+        guardian.username = "pdoe".to_string();
+        guardian.role = RoleType::Guardian;
+        guardian.agents = vec!["user-001".to_string()];
+        let payload = SyncPayload {
+            orgs: vec![sample_org()],
+            users: vec![student, guardian],
+            ..Default::default()
+        };
+
+        let run = engine
+            .persist_payload("csv-import", &payload)
+            .await
+            .unwrap();
+        assert_eq!(run.status, SyncStatus::Completed, "{:?}", run.error_message);
+        let student = engine.repo.get_user("user-001").await.unwrap().unwrap();
+        assert_eq!(student.agents, vec!["guardian-001".to_string()]);
+        let guardian = engine.repo.get_user("guardian-001").await.unwrap().unwrap();
+        assert_eq!(guardian.agents, vec!["user-001".to_string()]);
+
+        // A re-sync of the same cycle keeps both links.
+        engine
+            .persist_payload("csv-import", &payload)
+            .await
+            .unwrap();
+        let student = engine.repo.get_user("user-001").await.unwrap().unwrap();
+        assert_eq!(student.agents, vec!["guardian-001".to_string()]);
     }
 
     #[tokio::test]
