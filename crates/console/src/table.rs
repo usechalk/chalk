@@ -662,9 +662,10 @@ mod tests {
                     assert!(pages.len() <= MAX_PAGE_LINKS, "{at}");
                     for href in [nav.prev_href(), nav.next_href()] {
                         let target = href
-                            .split("page=")
-                            .nth(1)
-                            .and_then(|p| p.split('&').next())
+                            .split_once('?')
+                            .map_or("", |(_, q)| q)
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("page="))
                             .map_or(1, |p| p.parse::<i64>().unwrap());
                         assert!((1..=last).contains(&target), "{at}: {href}");
                     }

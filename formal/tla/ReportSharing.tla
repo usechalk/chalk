@@ -101,11 +101,11 @@ VARIABLES
     minted,     \* token -> who minted it ("" for never)
     revoked,    \* tokens revoked (never live again)
     opening,    \* an anonymous open in flight: [pc, token]
-    shared,     \* what the last share open rendered ({} before any)
-    digest,     \* the last digest sent, [to, body] ({} before any)
+    shared,     \* how many share pages have rendered (capped at 1: seen one)
+    sent,       \* where digests have gone
     breach      \* ghost: an open of an already-revoked token passed its check
 
-vars == <<reports, tokens, minted, revoked, opening, shared, digest, breach>>
+vars == <<reports, tokens, minted, revoked, opening, shared, sent, breach>>
 
 Render(who) ==
     [devices |-> Cardinality(Visible(who)),
@@ -113,36 +113,34 @@ Render(who) ==
      widgets |-> {Widget(r, who) : r \in reports}]
 
 Reports == [id: ReportIds, dim: ModelDims, filter: Filters]
-Rendered == [devices: Nat, warranty: Int, widgets: SUBSET [name: ReportIds,
-             rows: SUBSET [label: Labels, count: Nat]]]
 
 TypeOK ==
     /\ reports \subseteq Reports
     /\ tokens \subseteq Tokens /\ revoked \subseteq Tokens
     /\ minted \in [Tokens -> Principals \cup {""}]
     /\ opening \in [pc: {"idle", "checked", "not_found"}, token: Tokens]
-    /\ shared \subseteq Rendered /\ Cardinality(shared) <= 1
-    /\ digest \subseteq [to: {"alerts"}, body: Rendered] /\ Cardinality(digest) <= 1
+    /\ shared \in 0..1
+    /\ sent \subseteq {"alerts", "viewer"}
     /\ breach \in BOOLEAN
 
 Init ==
     /\ reports = {} /\ tokens = {} /\ revoked = {}
     /\ minted = [t \in Tokens |-> ""]
     /\ opening = [pc |-> "idle", token |-> CHOOSE t \in Tokens : TRUE]
-    /\ shared = {} /\ digest = {} /\ breach = FALSE
+    /\ shared = 0 /\ sent = {} /\ breach = FALSE
 
 \* POST /devices/reports/custom (reports.build): save the canonical filter.
 Save(p, id, dim, f) ==
     /\ CanBuild(p)
     /\ ~\E r \in reports : r.id = id
     /\ reports' = reports \cup {[id |-> id, dim |-> dim, filter |-> f]}
-    /\ UNCHANGED <<tokens, minted, revoked, opening, shared, digest, breach>>
+    /\ UNCHANGED <<tokens, minted, revoked, opening, shared, sent, breach>>
 
 \* POST /devices/reports/custom/{id}/delete (reports.build).
 Delete(p, id) ==
     /\ CanBuild(p)
     /\ reports' = {r \in reports : r.id # id}
-    /\ UNCHANGED <<tokens, minted, revoked, opening, shared, digest, breach>>
+    /\ UNCHANGED <<tokens, minted, revoked, opening, shared, sent, breach>>
 
 \* POST /devices/dashboard/share (reports.build at the route): mints only for
 \* a share manager; anyone else is sent back with nothing minted.
@@ -152,30 +150,31 @@ Mint(p, t) ==
     /\ IF Manages(p)
          THEN /\ tokens' = tokens \cup {t} /\ minted' = [minted EXCEPT ![t] = p]
          ELSE UNCHANGED <<tokens, minted>>
-    /\ UNCHANGED <<reports, revoked, opening, shared, digest, breach>>
+    /\ UNCHANGED <<reports, revoked, opening, shared, sent, breach>>
 
 \* POST /devices/dashboard/share/{token}/revoke: the row is deleted.
 Revoke(p, t) ==
     /\ CanBuild(p) /\ Manages(p) /\ t \in tokens
     /\ tokens' = tokens \ {t} /\ revoked' = revoked \cup {t}
-    /\ UNCHANGED <<reports, minted, opening, shared, digest, breach>>
+    /\ UNCHANGED <<reports, minted, opening, shared, sent, breach>>
 
 \* GET /share/dashboard/{token}: dashboard_share_exists, then render.
 OpenCheck(t) ==
     /\ opening.pc \in {"idle", "not_found"}
     /\ opening' = [pc |-> IF t \in tokens THEN "checked" ELSE "not_found", token |-> t]
     /\ breach' = (breach \/ (t \in revoked /\ opening'.pc = "checked"))
-    /\ UNCHANGED <<reports, tokens, minted, revoked, shared, digest>>
+    /\ UNCHANGED <<reports, tokens, minted, revoked, shared, sent>>
 
 OpenRender ==
     /\ opening.pc = "checked"
-    /\ shared' = {Render(District)}
+    /\ shared' = 1   \* it shows Render(District): see ShareShowsCountsOnly
     /\ opening' = [opening EXCEPT !.pc = "idle"]
-    /\ UNCHANGED <<reports, tokens, minted, revoked, digest, breach>>
+    /\ UNCHANGED <<reports, tokens, minted, revoked, sent, breach>>
 
-\* send_digest: the share's numbers, to the alerts address.
+\* send_digest: Render(District) as text, to [chalk] alerts_email -- never to
+\* whoever pressed the button.
 SendDigest ==
-    /\ digest' = {[to |-> "alerts", body |-> Render(District)]}
+    /\ sent' = sent \cup {"alerts"}
     /\ UNCHANGED <<reports, tokens, minted, revoked, opening, shared, breach>>
 
 Next ==
@@ -202,12 +201,13 @@ TokensListedOnlyToManagers == \A p \in Principals : Listed(p) # {} => Manages(p)
 \* that passed its check just before still renders: it is linearised there.)
 RevokedLinksAreDead == revoked \cap tokens = {} /\ ~breach
 
-\* The share and the digest carry bucket labels and counts, never a device.
+\* The share and the digest (both Render(District)) carry bucket labels and
+\* counts, never a device; the digest goes to the alerts address only.
 CountsOnly(v) ==
     \A w \in v.widgets : \A row \in w.rows : row.label \in Labels /\ row.label \notin Devices
 ShareShowsCountsOnly ==
-    /\ \A v \in shared : CountsOnly(v)
-    /\ \A m \in digest : CountsOnly(m.body) /\ m.to = "alerts"
+    /\ CountsOnly(Render(District))
+    /\ sent \subseteq {"alerts"}
 
 \* A scoped principal's numbers are their schools' numbers: no bucket names a
 \* school outside the boundary, and every count is a count of devices they

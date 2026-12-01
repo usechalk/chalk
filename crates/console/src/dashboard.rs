@@ -183,8 +183,12 @@ pub async fn collect(
                 rows.push(WidgetRow {
                     // The report page's own labels (school names, not ids),
                     // so a widget reads the same as the report it shows.
-                    label: crate::report_builder::bucket_label(state, report.group_by, &b.group_value)
-                        .await,
+                    label: crate::report_builder::bucket_label(
+                        state,
+                        report.group_by,
+                        &b.group_value,
+                    )
+                    .await,
                     count: b.count,
                     pct: b.count * 100 / max,
                 });
@@ -275,7 +279,10 @@ pub async fn revoke_share(
     Path(token): Path<String>,
     axum::Extension(principal): axum::Extension<crate::authz::Principal>,
 ) -> Response {
-    if let (Some(shares), true) = (state.dashboard_shares.clone(), may_manage_shares(&principal)) {
+    if let (Some(shares), true) = (
+        state.dashboard_shares.clone(),
+        may_manage_shares(&principal),
+    ) {
         if let Err(e) = shares.revoke_dashboard_share(&token).await {
             // A revoke that silently fails leaves a link live that the
             // operator believes is dead.

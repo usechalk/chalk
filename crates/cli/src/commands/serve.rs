@@ -1010,16 +1010,20 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let starts = Arc::new(AtomicUsize::new(0));
         let counter = starts.clone();
-        supervise("test_task", std::time::Duration::from_millis(10), move || {
-            let n = counter.fetch_add(1, Ordering::SeqCst);
-            async move {
-                match n {
-                    0 => panic!("first run panics"),
-                    1 => {} // second run returns
-                    _ => std::future::pending::<()>().await,
+        supervise(
+            "test_task",
+            std::time::Duration::from_millis(10),
+            move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => panic!("first run panics"),
+                        1 => {} // second run returns
+                        _ => std::future::pending::<()>().await,
+                    }
                 }
-            }
-        });
+            },
+        );
         for _ in 0..200 {
             if starts.load(Ordering::SeqCst) >= 3 {
                 return;
@@ -1055,7 +1059,11 @@ mod tests {
             ("install_signals", main, "ShutdownSignals::install()"),
             ("resolve_config", main, "resolve_config_path(cli.config"),
             ("load_config", run, "ChalkConfig::load("),
-            ("auth_guard", run, "assert_the_console_is_not_wide_open(&config)"),
+            (
+                "auth_guard",
+                run,
+                "assert_the_console_is_not_wide_open(&config)",
+            ),
             ("migrate", run, "run_migrations_postgres("),
             ("wire_state", run, "chalk_console::AppState::new("),
             ("spawn_workers", run, "supervise("),
@@ -1108,6 +1116,31 @@ mod tests {
 
         #[cfg(unix)]
         spec.assert_strings("StopSignals", ShutdownSignals::NAMES);
+    }
+
+    /// The analytics seam from the binary's side: serve wires no sink, and
+    /// the console emits only the spec's event names.
+    #[test]
+    fn conforms_to_tla_platform_seams_wiring() {
+        let spec = chalk_formal::Spec::load("PlatformSeams");
+        let src = include_str!("serve.rs");
+        let shipped = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        // Spelled in two halves so this test is not itself a call site.
+        let builder = format!(".with_{}(", "analytics");
+        spec.assert_value("ServeWiresAnalytics", shipped.contains(&builder));
+
+        let auth = include_str!("../../../console/src/auth.rs");
+        let start = auth
+            .find("sink.capture(chalk_core::analytics::AnalyticsEvent {")
+            .expect("the console's capture site");
+        let capture = &auth[start..start + auth[start..].find("});").unwrap()];
+        let names: Vec<String> = capture
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        spec.assert_strings("EventNames", names);
     }
 
     /// Before `serve` ran a retry worker, a failed first attempt was never

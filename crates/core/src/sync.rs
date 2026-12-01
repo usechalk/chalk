@@ -915,12 +915,7 @@ mod tests {
                     .collect(),
             ),
         );
-        spec.assert_relation(
-            "DependsOn",
-            EntityType::ALL,
-            |e| e.as_str(),
-            |a, b| depends_on(a, b),
-        );
+        spec.assert_relation("DependsOn", EntityType::ALL, |e| e.as_str(), depends_on);
     }
 
     /// Every entity is persisted after everything it references, and every

@@ -308,7 +308,9 @@ fn escaped_values_survive_the_round_trip_exactly() {
 /// never starts with a trigger.
 #[test]
 fn escape_and_unescape_are_inverses() {
-    for v in ["", "a", "=", "'=", "''=x", "'", "''", "x=y", "-1", "@", "\r=", "'a"] {
+    for v in [
+        "", "a", "=", "'=", "''=x", "'", "''", "x=y", "-1", "@", "\r=", "'a",
+    ] {
         let escaped = escape_cell(v);
         assert!(!escaped.starts_with(FORMULA_TRIGGERS), "{v:?}");
         assert_eq!(unescape_cell(&escaped), v, "{v:?}");
@@ -327,7 +329,8 @@ fn escape_and_unescape_are_inverses() {
 /// matched" buried the real problems and miscounted the rejected rows.
 #[test]
 fn rows_of_empty_cells_are_skipped_like_blank_lines() {
-    let (rows, errors) = parse(b"serial_number,status,notes\nSN-1,repair,\n,,\n , , \nSN-4,exploded,\n,,\n");
+    let (rows, errors) =
+        parse(b"serial_number,status,notes\nSN-1,repair,\n,,\n , , \nSN-4,exploded,\n,,\n");
     assert_eq!(rows.len(), 1);
     assert_eq!(errors.len(), 1, "only the real problem: {errors:?}");
     assert_eq!(errors[0].line, 5, "and it still names its spreadsheet row");
@@ -350,8 +353,9 @@ fn row_numbers_count_blank_lines_like_a_spreadsheet() {
 /// the file, so it must not push the rows after it down.
 #[test]
 fn a_multi_line_cell_is_one_row() {
-    let (rows, errors) =
-        parse(b"serial_number,status,notes\nSN-1,repair,\"cracked\nbezel\nand hinge\"\nSN-2,exploded,\n");
+    let (rows, errors) = parse(
+        b"serial_number,status,notes\nSN-1,repair,\"cracked\nbezel\nand hinge\"\nSN-2,exploded,\n",
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].notes.as_deref(), Some("cracked\nbezel\nand hinge"));
     assert_eq!(errors.len(), 1);
@@ -379,4 +383,27 @@ fn a_byte_order_mark_does_not_hide_the_first_column() {
     let (rows, errors) = parse(b"\xef\xbb\xbfasset_tag,status\nCB-1,repair\n");
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(rows[0].asset_tag.as_deref(), Some("CB-1"));
+}
+
+// ---------------------------------------------------------------------------
+// Conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_asset_csv_import() {
+    let spec = chalk_formal::Spec::load("AssetCsvImport");
+    spec.assert_strings("ImportableColumns", IMPORTABLE_COLUMNS.iter().copied());
+    spec.assert_strings("ReferenceColumns", REFERENCE_COLUMNS.iter().copied());
+    spec.assert_strings(
+        "FormulaTriggers",
+        FORMULA_TRIGGERS.iter().map(|c| c.to_string()),
+    );
+    for (stored, written) in spec.pairs("EscapeTable") {
+        assert_eq!(escape_cell(&stored), written.as_str(), "escape {stored:?}");
+        assert_eq!(
+            unescape_cell(&written),
+            stored.as_str(),
+            "unescape {written:?}"
+        );
+    }
 }

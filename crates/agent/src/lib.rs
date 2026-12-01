@@ -58,9 +58,10 @@ Steps:
 
 3. Configure the SSO Profile
    - Check "Set up SSO with third-party identity provider"
-   - Sign-in page URL: https://{{your-chalk-public-url}}/idp/login
-   - Sign-out page URL: https://{{your-chalk-public-url}}/idp/logout
-   - Change password URL: https://{{your-chalk-public-url}}/idp/change-password
+   - Sign-in page URL: https://{{your-chalk-public-url}}/idp/saml/sso
+   - Sign-out page URL: your district's landing page (the Chalk IdP has no
+     single-logout endpoint)
+   - Change password URL: leave blank, or your district's password page
 
 4. Upload the SAML Certificate
    - Click "Upload certificate"
@@ -72,8 +73,10 @@ Steps:
      google_acs_url = "https://accounts.google.com/samlrp/acs"
      google_entity_id = "google.com"
 
-6. Set the Entity ID
-   - In Google Admin, set Entity ID to: https://{{your-chalk-public-url}}/idp/saml/metadata
+6. Set the IDP Entity ID
+   - In Google Admin, set the IDP entity ID to your chalk.public_url exactly
+     (https://{{your-chalk-public-url}}): it is the Issuer of every SAML
+     response Chalk signs, and Google rejects a response whose Issuer differs
 
 7. Verify the SAML Metadata
    - Visit https://{{your-chalk-public-url}}/idp/saml/metadata
@@ -399,5 +402,126 @@ mod tests {
         let issues = validate_saml_config(&config);
         // cert and key paths are /nonexistent/... so file-not-found warnings
         assert!(issues.iter().any(|i| i.contains("not found")));
+    }
+
+    /// guide_saml_setup used to send admins to /idp/login (which drops the
+    /// SAMLRequest), /idp/logout and /idp/change-password (which do not
+    /// exist), and to an entity ID that is not the Issuer Chalk signs with.
+    #[test]
+    fn the_saml_guide_names_only_endpoints_the_idp_serves() {
+        let guide = guide_saml_setup("example.edu");
+        assert!(guide.contains("/idp/saml/sso"));
+        for wrong in ["/idp/login", "/idp/logout", "/idp/change-password"] {
+            assert!(!guide.contains(wrong), "the guide still names {wrong}");
+        }
+        assert!(!guide.contains("Entity ID to: https://{your-chalk-public-url}/idp/saml/metadata"));
+    }
+
+    /// Every IdP path the guide names, read from the text itself.
+    fn guide_idp_paths() -> Vec<String> {
+        let guide = guide_saml_setup("example.edu");
+        guide
+            .match_indices("/idp/")
+            .map(|(i, _)| {
+                let rest = &guide[i..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == ')')
+                    .unwrap_or(rest.len());
+                rest[..end].to_string()
+            })
+            .collect()
+    }
+
+    /// The issues validate_saml_config reports, named as the spec names them.
+    fn saml_issue_names(config: &ChalkConfig) -> Vec<&'static str> {
+        validate_saml_config(config)
+            .iter()
+            .map(|issue| {
+                if issue.contains("not enabled") {
+                    "idp_disabled"
+                } else if issue.contains("public_url") {
+                    "public_url"
+                } else if issue.contains("saml_cert_path") || issue.contains("certificate") {
+                    "saml_cert"
+                } else if issue.contains("saml_key_path") || issue.contains("private key") {
+                    "saml_key"
+                } else if issue.contains("idp.google") {
+                    "idp_google"
+                } else {
+                    panic!("unclassified SAML issue: {issue}")
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn conforms_to_tla_platform_seams_agent() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("PlatformSeams");
+        spec.assert_value("AgentEnabled", is_enabled());
+
+        // Shipped implementations of AgentService: only this crate and the
+        // binary that depends on it could hold one.
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut impls = Vec::new();
+        let mut stack = vec![crates.join("agent/src"), crates.join("cli/src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let src = std::fs::read_to_string(&path).unwrap_or_default();
+                    let shipped = src.split("#[cfg(test)]").next().unwrap_or_default();
+                    if shipped.contains("AgentService for") {
+                        impls.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        spec.assert_strings("AgentImplementations", impls);
+
+        spec.assert_strings("GuideIdpPaths", guide_idp_paths());
+
+        // validate_saml_config, for every combination of the five inputs.
+        let checks: Vec<String> = match spec.value("SamlChecks") {
+            Value::Tuple(items) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Str(s) => s,
+                    other => panic!("SamlChecks holds {other}"),
+                })
+                .collect(),
+            other => panic!("SamlChecks is not a tuple: {other}"),
+        };
+        let dir = std::env::temp_dir().join(format!("chalk-agent-saml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, "c").unwrap();
+        std::fs::write(&key, "k").unwrap();
+        for bits in 0u8..32 {
+            let on = |i: u8| bits & (1 << i) != 0;
+            let mut config = make_test_config();
+            config.idp.enabled = on(0);
+            if !on(1) {
+                config.chalk.public_url = None;
+            }
+            config.idp.saml_cert_path = on(2).then(|| cert.to_string_lossy().to_string());
+            config.idp.saml_key_path = on(3).then(|| key.to_string_lossy().to_string());
+            if !on(4) {
+                config.idp.google = None;
+            }
+            let failing = [!on(0), !on(1), !on(2), !on(3), !on(4)];
+            let expected: Vec<&str> = if !on(0) {
+                vec![checks[0].as_str()]
+            } else {
+                (1..checks.len())
+                    .filter(|i| failing[*i])
+                    .map(|i| checks[i].as_str())
+                    .collect()
+            };
+            assert_eq!(saml_issue_names(&config), expected, "inputs {bits:05b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

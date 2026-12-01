@@ -187,13 +187,22 @@ mod tests {
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
                 let path = entry.path();
-                let rel = path.strip_prefix(&crates).unwrap().to_string_lossy().to_string();
-                if rel.starts_with("telemetry") || rel.split('/').any(|c| c == "tests" || c == "target") {
+                let rel = path
+                    .strip_prefix(&crates)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                if rel.starts_with("telemetry")
+                    || rel.split('/').any(|c| c == "tests" || c == "target")
+                {
                     continue;
                 }
                 if path.is_dir() {
                     stack.push(path);
-                } else if rel.ends_with(".rs") && rel.contains("/src/") && !rel.ends_with("tests.rs") {
+                } else if rel.ends_with(".rs")
+                    && rel.contains("/src/")
+                    && !rel.ends_with("tests.rs")
+                {
                     let src = std::fs::read_to_string(&path).unwrap_or_default();
                     let shipped = src.split("#[cfg(test)]").next().unwrap_or_default();
                     if shipped.contains("TelemetryReporter") {
@@ -209,7 +218,10 @@ mod tests {
     async fn conforms_to_tla_telemetry_reporter() {
         let spec = chalk_formal::Spec::load("Telemetry");
         spec.assert_strings("ShippedCallers", shipped_callers());
-        spec.assert_int("TimeoutSecs", i64::try_from(REPORT_TIMEOUT.as_secs()).unwrap());
+        spec.assert_int(
+            "TimeoutSecs",
+            i64::try_from(REPORT_TIMEOUT.as_secs()).unwrap(),
+        );
 
         // One POST per report, however the endpoint answers.
         let server = MockServer::start().await;

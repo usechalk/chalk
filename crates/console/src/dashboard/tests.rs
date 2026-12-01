@@ -169,3 +169,123 @@ async fn the_digest_emails_the_dashboard_numbers() {
     assert!(body.contains("Fleet by status"));
     assert!(body.contains("active: 1"));
 }
+
+// ---------------------------------------------------------------------------
+// Conformance and regressions
+// ---------------------------------------------------------------------------
+
+fn principal(build: bool, district: bool) -> crate::authz::Principal {
+    use chalk_core::models::permission::Permission;
+    let mut p = crate::authz::Principal::unrestricted(
+        chalk_core::models::console_user::Actor::shared_admin(),
+    );
+    p.permissions = [Permission::ReportsView]
+        .into_iter()
+        .chain(build.then_some(Permission::ReportsBuild))
+        .collect();
+    if !district {
+        p.scope = chalk_core::models::site_scope::SiteScope::Schools {
+            schools: vec!["org-a".into()],
+            include_unscoped: false,
+        };
+    }
+    p
+}
+
+#[test]
+fn conforms_to_tla_report_sharing() {
+    let spec = chalk_formal::Spec::load("ReportSharing");
+    spec.assert_int("WarrantySoonDays", WARRANTY_SOON_DAYS);
+    spec.assert_mapping(
+        "MayManageShares",
+        [(true, true), (true, false), (false, true), (false, false)],
+        |(build, district)| {
+            format!(
+                "{}_{}",
+                if *build { "build" } else { "view" },
+                if *district { "district" } else { "site" }
+            )
+        },
+        |(build, district)| may_manage_shares(&principal(*build, *district)),
+    );
+    spec.assert_strings(
+        "ReportFilterKeys",
+        crate::report_builder::REPORT_FILTER_KEYS,
+    );
+    // Each key the form sets survives into the saved query as the
+    // inventory's own filter, so a report counts what its form asked for.
+    let form = crate::report_builder::NewReportForm {
+        status: "repair".into(),
+        school: "org-a".into(),
+        source: "manual".into(),
+        q: "cart 3".into(),
+        ..Default::default()
+    };
+    let saved = crate::report_builder::saved_query(&form);
+    let q: crate::devices::DevicesQuery = serde_urlencoded::from_str(&saved).unwrap();
+    let keys: Vec<String> = q.filter_pairs().into_iter().map(|(k, _)| k).collect();
+    for key in crate::report_builder::REPORT_FILTER_KEYS {
+        assert!(keys.iter().any(|k| k == key), "{key} was lost: {saved}");
+    }
+}
+
+/// The warranty card counted every warranty that ended before today + 90,
+/// so one that lapsed years ago kept the card in alarm forever. It counts
+/// warranties ending within the window.
+#[tokio::test]
+async fn the_warranty_card_counts_only_warranties_ending_soon() {
+    let fx = fixture().await;
+    let today = Utc::now().date_naive();
+    for (id, days) in [("lapsed", -400), ("soon", 30), ("later", 400)] {
+        let mut a = chalk_core::models::asset::Asset::new(id);
+        a.warranty_expires = Some(today + chrono::Duration::days(days));
+        fx.repo.create_asset(&a).await.unwrap();
+    }
+    let data = collect(&fx.state, None).await;
+    let card = data
+        .stats
+        .iter()
+        .find(|s| s.label.starts_with("Warranty ends within"))
+        .unwrap();
+    assert!(card.label.contains(&WARRANTY_SOON_DAYS.to_string()));
+    assert_eq!(card.value, 1, "only the one ending within the window");
+}
+
+/// A building technician's dashboard counts their buildings; the share
+/// speaks for the district; neither carries a device row.
+#[tokio::test]
+async fn a_scoped_dashboard_counts_its_schools_and_the_share_the_district() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    for (id, school) in [("d-a", "org-a"), ("d-b", "org-b"), ("d-b2", "org-b")] {
+        let mut a = chalk_core::models::asset::Asset::new(id);
+        a.asset_tag = Some(format!("TAG-{id}"));
+        a.school_org_sourced_id = Some(school.into());
+        repo.create_asset(&a).await.unwrap();
+    }
+    repo.create_asset_report(&chalk_core::models::report::AssetReport {
+        id: "rep-s".into(),
+        name: "By school".into(),
+        query: String::new(),
+        group_by: chalk_core::models::report::ReportDimension::School,
+        actor: "test".into(),
+        created_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+
+    let scoped = collect(&state, Some(&principal(true, false))).await;
+    assert_eq!(scoped.stats[0].value, 1, "their one device");
+    let labels: Vec<&str> = scoped.widgets[0]
+        .rows
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["Alpha High"], "no bucket for another school");
+    assert!(!may_manage_shares(&principal(true, false)));
+
+    let district = collect(&state, None).await;
+    assert_eq!(district.stats[0].value, 3);
+    let text = digest_text(&district);
+    assert!(text.contains("Beta Middle: 2"));
+    assert!(!text.contains("TAG-"), "counts only, never device rows");
+}

@@ -74,6 +74,7 @@ where
 {
     let mut payload = SyncPayload::default();
     for collection in EXPORT_READ_ORDER {
+        tracing::debug!(collection = collection.name(), "Reading collection");
         match collection {
             Collection::Orgs => payload.orgs = repo.list_orgs().await?,
             Collection::AcademicSessions => {

@@ -244,7 +244,10 @@ fn preview(plan: &chalk_core::csv_import::CsvImportPlan) -> Response {
 /// and the plan re-check: an existing device is inside the boundary when its
 /// school is; a new one — which a CSV places at no school — only with the
 /// unassigned-pool grant.
-pub(crate) fn target_in_boundary(principal: &crate::authz::Principal, target: Option<&Asset>) -> bool {
+pub(crate) fn target_in_boundary(
+    principal: &crate::authz::Principal,
+    target: Option<&Asset>,
+) -> bool {
     principal.permits_school(target.and_then(|a| a.school_org_sourced_id.as_deref()))
 }
 

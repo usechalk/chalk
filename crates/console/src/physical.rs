@@ -476,6 +476,19 @@ pub(crate) fn reconcile<'a>(expected: &'a [Asset], codes: &'a [String]) -> Recon
     }
 }
 
+/// What an unexpected scan turns out to be, by how many devices the whole
+/// inventory resolves it to, and what the audit page says about it.
+pub(crate) fn stray_kind(hits: usize) -> (&'static str, &'static str) {
+    match hits {
+        0 => ("absent", "Not in the inventory at all"),
+        1 => ("elsewhere", "In the inventory, but not in this scope"),
+        _ => (
+            "ambiguous",
+            "Ambiguous — more than one device carries this tag",
+        ),
+    }
+}
+
 /// The schools an operator may pick: only those inside their site boundary.
 /// Offering another school's audit ended in an empty expected list, so every
 /// device the auditor scanned read as "not in this scope".
@@ -551,10 +564,7 @@ async fn render_audit(
         // clamped to 500 rows, so a 501-5,000 device scope reconciled its
         // first 500, called the rest "not in this scope" when scanned, and
         // never said it was partial.
-        match assets
-            .list_assets_window(&filter, 0, MAX_AUDIT_SCOPE)
-            .await
-        {
+        match assets.list_assets_window(&filter, 0, MAX_AUDIT_SCOPE).await {
             Ok(p) => (p.items, p.total),
             Err(e) => {
                 tracing::error!("audit scope query failed: {e}");
@@ -576,29 +586,18 @@ async fn render_audit(
     let mut strays = Vec::new();
     for code in rec.unmatched_codes {
         let hits = resolve_scan(&assets, code).await;
-        match hits.as_slice() {
-            [] => strays.push(StrayRow {
-                code: code.to_string(),
-                device_id: String::new(),
-                note: "Not in the inventory at all".to_string(),
-            }),
-            [a] => strays.push(StrayRow {
-                code: code.to_string(),
-                // Linked only when the auditor may open it: another school's
-                // device id is not theirs to see, but "it is misplaced" is.
-                device_id: if principal.permits_school(a.school_org_sourced_id.as_deref()) {
-                    a.id.clone()
-                } else {
-                    String::new()
-                },
-                note: "In the inventory, but not in this scope".to_string(),
-            }),
-            _ => strays.push(StrayRow {
-                code: code.to_string(),
-                device_id: String::new(),
-                note: "Ambiguous — more than one device carries this tag".to_string(),
-            }),
-        }
+        let (_, note) = stray_kind(hits.len());
+        strays.push(StrayRow {
+            code: code.to_string(),
+            // Linked only when it is one device the auditor may open:
+            // another school's device id is not theirs to see, but "it is
+            // misplaced" is.
+            device_id: match hits.as_slice() {
+                [a] if principal.permits_school(a.school_org_sourced_id.as_deref()) => a.id.clone(),
+                _ => String::new(),
+            },
+            note: note.to_string(),
+        });
     }
 
     AuditTemplate {

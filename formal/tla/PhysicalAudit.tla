@@ -77,10 +77,9 @@ VARIABLES
     moves,      \* moves so far
     chosen,     \* auditor -> the school being walked
     codes,      \* auditor -> codes in the form (the walk's whole state)
-    page,       \* auditor -> what the last POST rendered
-    lookup      \* the building technician's last scan-box or label lookup
+    page        \* auditor -> what the last POST rendered
 
-vars == <<school, moves, chosen, codes, page, lookup>>
+vars == <<school, moves, chosen, codes, page>>
 
 Visible(p, s) == s \in Scope[p]
 VisibleSet(p) == {d \in Devices : Visible(p, school[d])}
@@ -96,17 +95,13 @@ Pages == [school: Schools, expected: SUBSET Devices, codes: SUBSET Codes,
 NoPage == [school |-> "A", expected |-> {}, codes |-> {}, found |-> {},
            missing |-> {}, strays |-> {}, truncated |-> FALSE,
            seen |-> [d \in Devices |-> "A"]]
-\* What a lookup showed: where it went, and that device's school then. Only
-\* the scoped principal's lookups are recorded: the district may see all.
-Lookups == [k: {"jump", "label"}, r: Devices \cup {"search", "not_found"}, at: Schools]
-NoLookup == [k |-> "jump", r |-> "search", at |-> "A"]
+
 
 TypeOK ==
     /\ school \in [Devices -> Schools] /\ moves \in 0..MaxMoves
     /\ chosen \in [Auditors -> Schools]
     /\ codes \in [Auditors -> SUBSET Codes]
     /\ page \in [Auditors -> Pages]
-    /\ lookup \in Lookups
 
 Init ==
     /\ school = [d1 |-> "A", d2 |-> "A", d3 |-> "B", d4 |-> "A"]
@@ -114,7 +109,6 @@ Init ==
     /\ chosen \in {f \in [Auditors -> Schools] : \A a \in Auditors : f[a] \in Offered(a)}
     /\ codes = [a \in Auditors |-> {}]
     /\ page = [a \in Auditors |-> NoPage]
-    /\ lookup = NoLookup
 
 \* render_audit, recomputed from scratch on every POST.
 Render(a, cs) ==
@@ -139,7 +133,7 @@ Scan(a, c) ==
     /\ Cardinality(codes[a]) < MaxScans
     /\ codes' = [codes EXCEPT ![a] = @ \cup {c}]
     /\ page' = [page EXCEPT ![a] = Render(a, codes'[a])]
-    /\ UNCHANGED <<school, moves, chosen, lookup>>
+    /\ UNCHANGED <<school, moves, chosen>>
 
 \* POST /devices/audit with a new scope: the walk starts over.
 ChangeScope(a, s) ==
@@ -147,35 +141,29 @@ ChangeScope(a, s) ==
     /\ chosen' = [chosen EXCEPT ![a] = s]
     /\ codes' = [codes EXCEPT ![a] = {}]
     /\ page' = [page EXCEPT ![a] = NoPage]
-    /\ UNCHANGED <<school, moves, lookup>>
+    /\ UNCHANGED <<school, moves>>
 
 \* Someone reassigns a device while the walks go on.
 Move(d, s) ==
     /\ moves < MaxMoves /\ school[d] # s
     /\ school' = [school EXCEPT ![d] = s]
     /\ moves' = moves + 1
-    /\ UNCHANGED <<chosen, codes, page, lookup>>
+    /\ UNCHANGED <<chosen, codes, page>>
 
-\* GET /devices/scan: resolve, drop what the principal may not see, and jump
-\* only to a single hit; anything else lands on the (scoped) search.
-ScanBox(c) ==
-    LET hits == ResolveIn(Devices, c) \cap VisibleSet("site")
-        r    == IF Cardinality(hits) = 1 THEN CHOOSE d \in hits : TRUE ELSE "search"
-    IN /\ lookup' = [k |-> "jump", r |-> r, at |-> IF r \in Devices THEN school[r] ELSE "A"]
-       /\ UNCHANGED <<school, moves, chosen, codes, page>>
+\* GET /devices/scan, a pure function of the inventory now: resolve, drop
+\* what the principal may not see, and jump only to a single hit; anything
+\* else lands on the (scoped) search.
+ScanJump(p, c) ==
+    LET hits == ResolveIn(Devices, c) \cap VisibleSet(p) IN
+    IF Cardinality(hits) = 1 THEN CHOOSE d \in hits : TRUE ELSE "search"
 
 \* GET /devices/labels/{id}: another school's device reads as absent.
-LabelOne(d) ==
-    LET r == IF Visible("site", school[d]) THEN d ELSE "not_found" IN
-    /\ lookup' = [k |-> "label", r |-> r, at |-> school[d]]
-    /\ UNCHANGED <<school, moves, chosen, codes, page>>
+LabelPage(p, d) == IF Visible(p, school[d]) THEN d ELSE "not_found"
 
 Next ==
     \/ \E a \in Auditors, c \in Codes : Scan(a, c)
     \/ \E a \in Auditors, s \in Schools : ChangeScope(a, s)
     \/ \E d \in Devices, s \in Schools : Move(d, s)
-    \/ \E c \in Codes : ScanBox(c)
-    \/ \E d \in Devices : LabelOne(d)
 
 Spec == Init /\ [][Next]_vars
 
@@ -223,7 +211,10 @@ StraysDiscloseNothing ==
 
 \* The scan box jumps only to a device the principal may see; a label page
 \* opens only for one.
-LookupsDiscloseNothing == lookup.r \in Devices => Visible("site", lookup.at)
+LookupsDiscloseNothing ==
+    \A p \in Principals :
+        /\ \A c \in Codes : ScanJump(p, c) \in Devices => Visible(p, school[ScanJump(p, c)])
+        /\ \A d \in Devices : LabelPage(p, d) \in Devices => Visible(p, school[d])
 
 \* Every label scans back to a set holding the device it was printed for.
 LabelsScanBack ==

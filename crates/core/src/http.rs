@@ -46,4 +46,18 @@ mod tests {
         let result = extract_client_ip(Some(""));
         assert_eq!(result, None);
     }
+
+    #[test]
+    fn conforms_to_tla_platform_seams_client_ip() {
+        let spec = chalk_formal::Spec::load("PlatformSeams");
+        // "none" is a missing header; "" is None.
+        for (header, expected) in spec.pairs("ClientIpTable") {
+            let input = (header != "none").then_some(header.as_str());
+            assert_eq!(
+                extract_client_ip(input).unwrap_or_default(),
+                expected,
+                "X-Forwarded-For {header:?}"
+            );
+        }
+    }
 }

@@ -530,9 +530,11 @@ async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_chec
         .unwrap();
 
     let p = alpha_only(false);
-    assert!(!plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
-        .await
-        .unwrap());
+    assert!(
+        !plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+            .await
+            .unwrap()
+    );
 
     let mut moved = f.repo.get_asset("a").await.unwrap().unwrap();
     moved.school_org_sourced_id = Some("org-b".into());
@@ -549,9 +551,11 @@ async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_chec
     let plan = plan_csv_import(&assets, &sets, &rows, &errors, "test")
         .await
         .unwrap();
-    assert!(plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
-        .await
-        .unwrap());
+    assert!(
+        plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+            .await
+            .unwrap()
+    );
     assert!(
         !plan_leaves_boundary(&assets, &sets, &alpha_only(true), &plan.change_set_id)
             .await
@@ -605,8 +609,15 @@ async fn a_scoped_upload_refuses_other_schools_devices_by_line() {
     let id = location.rsplit('/').next().unwrap();
     let set = repo.get_change_set(id).await.unwrap().unwrap();
     let rejected = set.summary["rejectedRows"].as_array().unwrap();
-    let lines: Vec<i64> = rejected.iter().map(|r| r["line"].as_i64().unwrap()).collect();
-    assert_eq!(lines, vec![3, 4], "the other school's device and the create");
+    let lines: Vec<i64> = rejected
+        .iter()
+        .map(|r| r["line"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![3, 4],
+        "the other school's device and the create"
+    );
     assert_eq!(set.summary["updatedCount"], 1, "only their own device");
     assert_eq!(
         repo.get_asset("b").await.unwrap().unwrap().status,

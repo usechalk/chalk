@@ -546,7 +546,11 @@ pub(crate) async fn as_session(
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
         .unwrap();
-    (status, location, String::from_utf8_lossy(&bytes).to_string())
+    (
+        status,
+        location,
+        String::from_utf8_lossy(&bytes).to_string(),
+    )
 }
 
 /// A building technician is offered only their own buildings to audit.
@@ -559,7 +563,10 @@ async fn the_audit_picker_offers_only_schools_inside_the_boundary() {
     let (status, _, html) = as_session(state.clone(), "GET", "/devices/audit", &tech, "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("Alpha High"));
-    assert!(!html.contains("Beta Middle"), "another school is not offered");
+    assert!(
+        !html.contains("Beta Middle"),
+        "another school is not offered"
+    );
 
     // And a console user with no site grant is the district: every school.
     let district = scoped_session(&repo, "district", &[], false).await;
@@ -616,4 +623,40 @@ async fn physical_inventory_never_discloses_another_schools_device() {
     .await;
     assert!(html.contains("<h2>0</h2>"));
     assert!(!html.contains("CB-B"));
+}
+
+// ---------------------------------------------------------------------------
+// Conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_physical_audit() {
+    let spec = chalk_formal::Spec::load("PhysicalAudit");
+    spec.assert_value(
+        "ScanOrder",
+        chalk_formal::Value::Tuple(ScanKey::ORDER.iter().map(|k| k.as_str().into()).collect()),
+    );
+    spec.assert_int("MaxLabels", MAX_LABELS);
+    spec.assert_int("MaxAuditScope", MAX_AUDIT_SCOPE);
+    spec.assert_strings("StrayKinds", (0..3).map(|n| stray_kind(n).0));
+
+    // The order is what the code does, not just what it declares: a code
+    // that is one device's tag and another's serial resolves to the tag
+    // holder, and a label encodes the first identifier in the order.
+    let devices = vec![
+        asset("by-tag", Some("X"), Some("S-1")),
+        asset("by-serial", Some("T-2"), Some("X")),
+        asset("tagless", None, Some("S-3")),
+    ];
+    let index = ScanIndex::new(&devices);
+    let first = |code: &str| index.resolve(code)[0].id.clone();
+    assert_eq!(first("X"), "by-tag");
+    assert_eq!(first("S-3"), "tagless");
+    assert_eq!(qr_payload(&devices[0]).as_deref(), Some("X"));
+    assert_eq!(qr_payload(&devices[2]).as_deref(), Some("S-3"));
+    // LabelsScanBack: every label resolves to a set holding its device.
+    for d in &devices {
+        let payload = qr_payload(d).unwrap();
+        assert!(index.resolve(&payload).iter().any(|a| a.id == d.id));
+    }
 }

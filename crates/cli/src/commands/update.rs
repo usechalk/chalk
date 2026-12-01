@@ -245,7 +245,10 @@ fn install_binary(tmp: tempfile::NamedTempFile, target: &Path) -> anyhow::Result
         let backup_path = dir.join(".chalk.bak");
         std::fs::rename(target, &backup_path).context("Failed to back up current binary")?;
         if let Err(e) = tmp.persist(target) {
-            tracing::warn!("Failed to install new binary, restoring backup: {}", e.error);
+            tracing::warn!(
+                "Failed to install new binary, restoring backup: {}",
+                e.error
+            );
             let _ = std::fs::rename(&backup_path, target);
             bail!("Failed to install new binary: {}", e.error);
         }
@@ -296,11 +299,20 @@ mod tests {
     #[test]
     fn versions_compare_numerically_not_as_text() {
         assert_eq!(compare_versions("1.10.0", "1.9.9"), Some(Ordering::Greater));
-        assert_eq!(compare_versions("v2.0.0", "1.46.0"), Some(Ordering::Greater));
+        assert_eq!(
+            compare_versions("v2.0.0", "1.46.0"),
+            Some(Ordering::Greater)
+        );
         assert_eq!(compare_versions("1.46.0", "1.46.0"), Some(Ordering::Equal));
         assert_eq!(compare_versions("1.46", "1.46.0"), Some(Ordering::Equal));
-        assert_eq!(compare_versions("1.47.0-rc1", "1.47.0"), Some(Ordering::Less));
-        assert_eq!(compare_versions("1.47.0-rc2", "1.47.0-rc1"), Some(Ordering::Greater));
+        assert_eq!(
+            compare_versions("1.47.0-rc1", "1.47.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_versions("1.47.0-rc2", "1.47.0-rc1"),
+            Some(Ordering::Greater)
+        );
         assert_eq!(compare_versions("nightly", "1.0.0"), None);
         assert_eq!(compare_versions("1.0.0-", "1.0.0"), None);
     }
@@ -310,10 +322,16 @@ mod tests {
     #[test]
     fn update_never_downgrades() {
         assert!(should_update("1.47.0", "1.46.0"));
-        assert!(!should_update("1.45.9", "1.46.0"), "an older release is not an update");
+        assert!(
+            !should_update("1.45.9", "1.46.0"),
+            "an older release is not an update"
+        );
         assert!(!should_update("1.46.0", "1.46.0"));
         assert!(!should_update("1.47.0-rc1", "1.47.0"));
-        assert!(!should_update("garbage", "1.46.0"), "an unreadable tag installs nothing");
+        assert!(
+            !should_update("garbage", "1.46.0"),
+            "an unreadable tag installs nothing"
+        );
     }
 
     #[test]
@@ -371,7 +389,10 @@ mod tests {
     fn a_download_of_the_wrong_size_is_not_installed() {
         let err = verify_size(1_000, 9_000_000).unwrap_err();
         assert!(err.to_string().contains("not installing"), "{err}");
-        assert!(verify_size(0, 9_000_000).is_err(), "an empty body is not a binary");
+        assert!(
+            verify_size(0, 9_000_000).is_err(),
+            "an empty body is not a binary"
+        );
         assert!(verify_size(9_000_000, 9_000_000).is_ok());
     }
 
@@ -381,6 +402,9 @@ mod tests {
         let err = run_against("http://127.0.0.1:1/releases/latest", true)
             .await
             .expect_err("an unreachable release feed must fail the command");
-        assert!(err.to_string().contains("Could not check for updates"), "{err}");
+        assert!(
+            err.to_string().contains("Could not check for updates"),
+            "{err}"
+        );
     }
 }

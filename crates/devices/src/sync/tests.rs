@@ -952,7 +952,15 @@ async fn a_removed_annotation_unassigns_an_automatic_match_but_keeps_the_row() {
     let asset = h.assets.by_device_id("dev-1").unwrap();
     assert!(asset.assigned_user_sourced_id.is_none());
     assert_eq!(asset.match_state, MatchState::Unmatched);
-    assert_eq!(h.events.of_type(AssetEventType::Unassigned).len(), 1);
+    // The unassignment and its history row land in one guarded transaction.
+    let compound = h.assets.compound_events.lock().unwrap().clone();
+    assert_eq!(
+        compound
+            .iter()
+            .filter(|e| e.event_type == AssetEventType::Unassigned)
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

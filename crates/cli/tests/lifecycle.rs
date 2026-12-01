@@ -123,7 +123,10 @@ fn serve_answers_then_exits_cleanly_on_sigterm() {
             let log = std::fs::read_to_string(dir.path().join("serve.log")).unwrap_or_default();
             panic!("serve exited during startup ({status}):\n{log}");
         }
-        assert!(start.elapsed() < Duration::from_secs(180), "serve never listened");
+        assert!(
+            start.elapsed() < Duration::from_secs(180),
+            "serve never listened"
+        );
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(status_line.contains("200"), "{status_line}");

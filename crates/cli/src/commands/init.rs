@@ -322,7 +322,10 @@ async fn initialise(data_dir: &str, provider: &str) -> anyhow::Result<InitReport
         (existing, None)
     } else {
         let password = generate_admin_password();
-        (fresh_config(data_dir, sis_provider, &password)?, Some(password))
+        (
+            fresh_config(data_dir, sis_provider, &password)?,
+            Some(password),
+        )
     };
 
     let key_path = master_key_path(&config);
@@ -396,8 +399,16 @@ pub async fn run(data_dir: &str, provider: &str) -> anyhow::Result<()> {
         None => println!("  Database:      PostgreSQL (migrated by `chalk serve`)"),
     }
     if let Some((cert, key, outcome)) = &report.saml {
-        println!("  SAML cert:     {} ({})", cert.display(), outcome.describe());
-        println!("  SAML key:      {} ({})", key.display(), outcome.describe());
+        println!(
+            "  SAML cert:     {} ({})",
+            cert.display(),
+            outcome.describe()
+        );
+        println!(
+            "  SAML key:      {} ({})",
+            key.display(),
+            outcome.describe()
+        );
     }
     println!(
         "  Master key:    {} ({})",
@@ -485,7 +496,10 @@ mod tests {
             .to_string()
             .contains("Unknown SIS provider"));
         // Inputs are checked before anything touches the disk.
-        assert!(!data_dir.exists(), "a rejected init must not leave a directory");
+        assert!(
+            !data_dir.exists(),
+            "a rejected init must not leave a directory"
+        );
     }
 
     #[test]
@@ -575,7 +589,10 @@ mod tests {
         let err = initialise(&dir_str(&temp), "powerschool")
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("will not replace the key"), "{err}");
+        assert!(
+            err.to_string().contains("will not replace the key"),
+            "{err}"
+        );
         assert_eq!(std::fs::read(&key).unwrap(), b"the key partners trust");
     }
 
@@ -688,7 +705,12 @@ mod tests {
             SisProvider::Skyward => chalk_core::connectors::skyward::PROVIDER_NAME,
             SisProvider::OneRosterCsv => chalk_core::connectors::oneroster_csv::PROVIDER_NAME,
         };
-        spec.assert_mapping("SyncRunLabel", SisProvider::ALL, |p| p.wire_name(), recorded);
+        spec.assert_mapping(
+            "SyncRunLabel",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            recorded,
+        );
 
         // The label status looks up: the read side, SIS on and off.
         let mut config = ChalkConfig::generate_default();
