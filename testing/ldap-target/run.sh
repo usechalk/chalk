@@ -24,6 +24,7 @@ if ! command -v ldapsearch >/dev/null 2>&1; then
 fi
 
 WORK=$(mktemp -d)
+# shellcheck disable=SC2329 # invoked by the trap below
 cleanup() {
     echo
     echo "tearing down LDAP container + work dir"
@@ -35,7 +36,7 @@ trap cleanup EXIT INT TERM
 echo "==> bringing up OpenLDAP"
 docker compose up -d >/dev/null
 echo "    waiting for healthcheck…"
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if docker compose ps --format json 2>/dev/null | grep -q '"Health":"healthy"'; then
         break
     fi

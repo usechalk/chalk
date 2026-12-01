@@ -4,6 +4,69 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.48.0] - 2026-12-01
+
+### Upgrade notes (read before upgrading)
+- **Chalk's OneRoster API now speaks standard OneRoster 1.1 JSON**:
+  references are GUIDRef objects and booleans are the strings
+  `"true"`/`"false"`. An integration built against Chalk 1.47 or earlier sets
+  `[oneroster_api] legacy_format = true` to get exactly the old responses
+  until it is updated (docs/oneroster-api.md).
+- **Full roster syncs now mark records that left the roster
+  `tobedeleted`**, so AD, Entra and Google deprovision departed users as
+  each is configured (Google only with `suspend_inactive`). A
+  mass-deletion guard, `[sis] max_deletion_fraction` (default `0.2`), refuses
+  any run that would mark more than a fifth of a collection, and says so on
+  the run. Preview with `chalk sync --dry-run`, which now fetches the roster
+  and prints what each collection would mark. Districts with more than one
+  roster feed: run each extra feed once with `delta` files first
+  (docs/configuration.md, "Records that leave the roster").
+- **OpenLDAP installs using `[ad_sync.options] schema = "open_ldap"`** now
+  get disabling, re-enabling and groups, and every live run first checks the
+  server can lock accounts. Add the ppolicy module, a lockout policy and the
+  refint overlay before upgrading (docs/ad-sync.md#openldap). Active
+  Directory installs need no change.
+- Two migrations: 054 (which feed last wrote each roster record) and 055
+  (Google sync conflicts).
+
+### Added
+- **Absence marking for complete snapshots.** A full PowerSchool, Infinite
+  Campus or Skyward fetch, or a OneRoster CSV whose `manifest.csv` declares a
+  file `bulk`, marks the active records it no longer lists `tobedeleted`;
+  nothing is deleted, and a record that comes back is restored. Failed runs,
+  `delta` files, bundles without a manifest and Clever or ClassLink
+  migrations never mark anything, and a feed never marks another feed's
+  records. The console's "Sync now" does the same, and shows the guard's
+  warning on the dashboard and in sync history.
+- **Google Workspace accounts that already exist are settled, not fatal.**
+  Accounts Chalk creates carry a marker (`externalIds` custom
+  `chalk_sourced_id`); an account with this user's marker is adopted.
+  `[google_sync] adopt_existing = "email"` also adopts an unmarked account at
+  exactly the planned address. Anything else is recorded as a **Conflict** on
+  that user, with the reason, and the run carries on; it used to stop at
+  that user on every run. Dry runs list what would be adopted.
+- **OpenLDAP**: `[ad_sync] directory = "openldap"` provisions a stock
+  OpenLDAP 2.4+ with `groupOfNames` role groups and ppolicy account locks.
+- **Telemetry**: `[chalk.telemetry] enabled = true` now actually reports: one
+  anonymous report 10 minutes after `chalk serve` starts, then daily, to
+  `endpoint` (your own collector if you set one). Off by default; every
+  report's body can be logged before it is sent.
+
+### Fixed
+- AD: a managed group that did not exist failed every run with
+  `noSuchObject` instead of being created.
+- AD: a lowercase `base_dn` (`dc=district,dc=org`) gave new accounts an
+  invalid `userPrincipalName` (`jsmith@`). Existing accounts keep theirs.
+- OneRoster API: with `chalk.public_url` set, `Link` header URLs are absolute,
+  like the hrefs.
+- Docs: the getting-started commands put `--config` after the subcommand,
+  which the CLI rejects.
+
+Each feature is modelled in TLA+ (new `RosterAbsenceSweep`, and updates to
+`SisSyncRun`, `GoogleUserSync`, `GoogleUsernameAllocation`, `OneRosterApiQuery`,
+`AdAccountLifecycle`, `Telemetry`, `ServeLifecycle` and others) and tied to
+the code by conformance tests.
+
 ## [1.47.0] - 2026-12-01
 
 ### Upgrade notes (read before upgrading)

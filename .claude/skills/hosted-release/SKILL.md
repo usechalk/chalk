@@ -10,10 +10,18 @@ to the droplet automatically on tag push.
 
 ## Ship
 
-1. Bump the three pins in `Cargo.toml` (`chalk-core`, `chalk-console`,
-   `chalk-idp` → `tag = "vX.Y.Z"`) and the crate `version`.
-2. `cargo update -p chalk-core -p chalk-console -p chalk-idp`, build, test.
-3. **New repository trait since last pin?** It needs a `TenantScoped*`
+1. Bump the four pins in `Cargo.toml` (`chalk-core`, `chalk-console`,
+   `chalk-idp`, `chalk-google-sync` → `tag = "vX.Y.Z"`) and the crate
+   `version`. `chalk-google-sync` is direct because the hosted Google run
+   claim reads the engine's stale window; all four must name the same tag.
+2. `cargo update -p chalk-core -p chalk-console -p chalk-idp -p chalk-google-sync`,
+   build, test, including the `--ignored` Postgres suites
+   (`CHALK_TEST_POSTGRES_URL`).
+3. **New or changed repository method since last pin?** The hosted
+   `tests/wrapper_forwarding.rs` fails until every wrapper forwards it
+   explicitly; a default method that is not atomic must delegate to the
+   driver, not inherit the default.
+   **New repository trait since last pin?** It needs a `TenantScoped*`
    wrapper in `src/tenant_assert.rs` (the `scoped_wrapper!` macro + forward
    every method through `self.check()?`) and a `.with_*` call in
    `src/context.rs`'s console block. This is the hosted twin of the

@@ -1,6 +1,6 @@
 [package]
 name = "chalk-formal"
-version = "1.47.0"
+version = "1.48.0"
 edition = "2021"
 description = "Conformance glue between the TLA+ specs in formal/tla and the Rust code they model"
 publish = false
