@@ -47,12 +47,13 @@ LoginMethods == {"password", "qr_badge", "picture_password"}
 
 CONSTANTS
     Browsers,       \* concurrent browsers, each with its own cookie jar
-    SessionIds,     \* portal session ids (never reused)
     MaxEpoch,       \* throttle windows explored
     NONE
 
 \* Two partners: one that admits the user (role + audience), one that does not.
 Partners == {"admits", "refuses"}
+\* What a browser's chalk_portal cookie points at.
+Cookie == {"none", "live", "expired", "deleted"}
 
 VARIABLES
     qrOn, picOn,    \* IdpConfig.qr_badge_login / picture_passwords (per boot)
@@ -62,18 +63,17 @@ VARIABLES
     epoch,          \* throttle window number
     failedNow,      \* failed verifications reserved in the current window
     pc,             \* [Browsers -> "idle" | "verifying"]
-    att,            \* [Browsers -> the attempt in flight]
-    sessions,       \* [SessionIds -> "unused" | "live" | "expired" | "deleted"]
-    sessMeta,       \* [SessionIds -> created by an enabled method for an active
-                    \*  account? | NONE]
-    jar,            \* [Browsers -> SessionIds \cup {NONE}]: the chalk_portal cookie
+    att,            \* [Browsers -> the attempt in flight | NONE]
+    jar,            \* [Browsers -> Cookie]: that browser's portal session row
+    madeOk,         \* [Browsers -> BOOLEAN]: its session came from an enabled
+                    \*  method for an account active at the time
     followed,       \* last post-login redirect shape followed, or NONE
     launch          \* last SSO launch granted: [partner, active], or NONE
 
 vars == <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
-          sessions, sessMeta, jar, followed, launch>>
+          jar, madeOk, followed, launch>>
 
-Attempt == [method: LoginMethods, right: BOOLEAN, epoch: Nat]
+Attempt == [method: LoginMethods, right: BOOLEAN]
 
 MethodEnabled(m) ==
     \/ LoginGate[m] = "always"
@@ -88,8 +88,8 @@ TypeOK ==
     /\ failedNow \in 0..MaxFailedLogins
     /\ pc \in [Browsers -> {"idle", "verifying"}]
     /\ \A b \in Browsers : att[b] \in Attempt \cup {NONE}
-    /\ sessions \in [SessionIds -> {"unused", "live", "expired", "deleted"}]
-    /\ jar \in [Browsers -> SessionIds \cup {NONE}]
+    /\ jar \in [Browsers -> Cookie]
+    /\ madeOk \in [Browsers -> BOOLEAN]
     /\ followed \in RedirectShapes \cup {NONE}
     /\ launch \in [partner: Partners, active: BOOLEAN] \cup {NONE}
 
@@ -100,15 +100,14 @@ Init ==
     /\ count = 0 /\ epoch = 0 /\ failedNow = 0
     /\ pc = [b \in Browsers |-> "idle"]
     /\ att = [b \in Browsers |-> NONE]
-    /\ sessions = [s \in SessionIds |-> "unused"]
-    /\ sessMeta = [s \in SessionIds |-> NONE]
-    /\ jar = [b \in Browsers |-> NONE]
+    /\ jar = [b \in Browsers |-> "none"]
+    /\ madeOk = [b \in Browsers |-> TRUE]
     /\ followed = NONE
     /\ launch = NONE
 
 (* POST /idp/login/<method>. A switched-off method is refused before any   *)
 (* credential is looked at. Otherwise the throttle reserves an attempt     *)
-(* atomically (LoginThrottle::try_begin) or answers "locked" — the check   *)
+(* atomically (LoginThrottle::try_begin) or answers "locked": the check    *)
 (* and the count are one step, so concurrent guessers cannot both slip in  *)
 (* under the limit.                                                        *)
 Begin(b, m, right) ==
@@ -117,106 +116,104 @@ Begin(b, m, right) ==
     /\ count < MaxFailedLogins
     /\ count' = count + 1
     /\ pc' = [pc EXCEPT ![b] = "verifying"]
-    /\ att' = [att EXCEPT ![b] = [method |-> m, right |-> right, epoch |-> epoch]]
-    /\ UNCHANGED <<qrOn, picOn, active, badge, epoch, failedNow, sessions, sessMeta,
-                   jar, followed, launch>>
+    /\ att' = [att EXCEPT ![b] = [method |-> m, right |-> right]]
+    /\ UNCHANGED <<qrOn, picOn, active, badge, epoch, failedNow, jar, madeOk,
+                   followed, launch>>
 
 (* The credential check completes. Valid means the secret matched (and for *)
 (* a badge, that it is still active). A valid login for an inactive or     *)
 (* disabled account creates no session. Any valid login gives its          *)
-(* reservation back (only within the window it was taken in); an invalid  *)
-(* one keeps it, which is what the lockout counts. A session is created    *)
-(* with the configured lifetime and the browser follows the redirect it    *)
-(* asked for only if that is a local or same-origin target.                *)
-Finish(b, shape) ==
+(* reservation back; an invalid one keeps it, which is what the lockout    *)
+(* counts. A new session replaces the browser's cookie.                    *)
+Finish(b) ==
     /\ pc[b] = "verifying"
     /\ LET a == att[b]
            valid == a.right /\ (a.method = "qr_badge" => badge = "active")
-           sameWindow == a.epoch = epoch
-       IN /\ count' = IF valid /\ sameWindow THEN count - 1 ELSE count
-          /\ failedNow' = IF ~valid /\ sameWindow THEN failedNow + 1 ELSE failedNow
-          \* (Model bound: once every session id is used, a valid login is
-          \* simply not given another; safety is unaffected.)
-          /\ IF valid /\ active /\ \E s \in SessionIds : sessions[s] = "unused"
-             THEN \E s \in SessionIds :
-                    /\ sessions[s] = "unused"
-                    /\ sessions' = [sessions EXCEPT ![s] = "live"]
-                    /\ sessMeta' = [sessMeta EXCEPT ![s] = MethodEnabled(a.method) /\ active]
-                    /\ jar' = [jar EXCEPT ![b] = s]
-                    /\ followed' = IF shape \in RedirectFollowed THEN shape ELSE NONE
-             ELSE UNCHANGED <<sessions, sessMeta, jar, followed>>
+       IN /\ count' = IF valid THEN count - 1 ELSE count
+          /\ failedNow' = IF valid THEN failedNow ELSE failedNow + 1
+          /\ IF valid /\ active
+             THEN /\ jar' = [jar EXCEPT ![b] = "live"]
+                  /\ madeOk' = [madeOk EXCEPT ![b] = MethodEnabled(a.method) /\ active]
+             ELSE UNCHANGED <<jar, madeOk>>
     /\ pc' = [pc EXCEPT ![b] = "idle"]
     /\ att' = [att EXCEPT ![b] = NONE]
-    /\ UNCHANGED <<qrOn, picOn, active, badge, epoch, launch>>
+    /\ UNCHANGED <<qrOn, picOn, active, badge, epoch, followed, launch>>
+
+(* After a login that made a session, the browser is sent to the redirect  *)
+(* it asked for, but only a local path or a URL on this server's origin    *)
+(* (routes::safe_local_redirect); anything else falls back.                *)
+FollowRedirect(b, shape) ==
+    /\ jar[b] = "live"
+    /\ followed' = IF shape \in RedirectFollowed THEN shape ELSE NONE
+    /\ UNCHANGED <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
+                   jar, madeOk, launch>>
 
 (* The throttle window rolls over: the count starts again from zero.       *)
+(* Model simplification: it rolls between attempts. The code ties each     *)
+(* reservation to the window it was taken in (Attempt::window_start), so a *)
+(* straggler from an old window never gives back a new window's slot.      *)
 WindowRolls ==
     /\ epoch < MaxEpoch
+    /\ \A b \in Browsers : pc[b] = "idle"
     /\ epoch' = epoch + 1
     /\ count' = 0
     /\ failedNow' = 0
-    /\ UNCHANGED <<qrOn, picOn, active, badge, pc, att, sessions, sessMeta, jar,
-                   followed, launch>>
+    /\ UNCHANGED <<qrOn, picOn, active, badge, pc, att, jar, madeOk, followed, launch>>
 
-(* GET /portal/launch/{partner}: a live, unexpired session; the account    *)
-(* still active now (not just at login); the partner admits the user.      *)
+(* GET /portal/launch/{partner} (and the OIDC/Clever/ClassLink authorize   *)
+(* endpoints): a live, unexpired session; the account still active now,    *)
+(* not just at login; the partner admits the user.                         *)
 Launch(b, p) ==
-    /\ jar[b] # NONE
-    /\ sessions[jar[b]] = "live"
+    /\ jar[b] = "live"
     /\ active
     /\ p = "admits"
     /\ launch' = [partner |-> p, active |-> active]
     /\ UNCHANGED <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
-                   sessions, sessMeta, jar, followed>>
+                   jar, madeOk, followed>>
 
-(* POST /portal/logout: the row is deleted and the cookie cleared. A second *)
-(* browser holding the same id is logged out with it.                      *)
+(* POST /portal/logout: the row is deleted and the cookie cleared.         *)
 Logout(b) ==
-    /\ jar[b] # NONE
-    /\ sessions' = [sessions EXCEPT ![jar[b]] =
-                      IF @ = "live" THEN "deleted" ELSE @]
-    /\ jar' = [jar EXCEPT ![b] = NONE]
+    /\ jar[b] # "none"
+    /\ jar' = [jar EXCEPT ![b] = "deleted"]
     /\ UNCHANGED <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
-                   sessMeta, followed, launch>>
+                   madeOk, followed, launch>>
 
-ExpireSession(s) ==
-    /\ sessions[s] = "live"
-    /\ sessions' = [sessions EXCEPT ![s] = "expired"]
+ExpireSession(b) ==
+    /\ jar[b] = "live"
+    /\ jar' = [jar EXCEPT ![b] = "expired"]
     /\ UNCHANGED <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
-                   sessMeta, jar, followed, launch>>
+                   madeOk, followed, launch>>
 
 DisableAccount ==
     /\ active
     /\ active' = FALSE
-    /\ UNCHANGED <<qrOn, picOn, badge, count, epoch, failedNow, pc, att, sessions,
-                   sessMeta, jar, followed, launch>>
+    /\ UNCHANGED <<qrOn, picOn, badge, count, epoch, failedNow, pc, att, jar,
+                   madeOk, followed, launch>>
 
 RevokeBadge ==
     /\ badge = "active"
     /\ badge' = "revoked"
-    /\ UNCHANGED <<qrOn, picOn, active, count, epoch, failedNow, pc, att, sessions,
-                   sessMeta, jar, followed, launch>>
+    /\ UNCHANGED <<qrOn, picOn, active, count, epoch, failedNow, pc, att, jar,
+                   madeOk, followed, launch>>
 
 Next ==
     \/ \E b \in Browsers, m \in LoginMethods, right \in BOOLEAN : Begin(b, m, right)
-    \/ \E b \in Browsers, shape \in RedirectShapes : Finish(b, shape)
+    \/ \E b \in Browsers : Finish(b) \/ Logout(b) \/ ExpireSession(b)
+    \/ \E b \in Browsers, shape \in RedirectShapes : FollowRedirect(b, shape)
     \/ WindowRolls
     \/ \E b \in Browsers, p \in Partners : Launch(b, p)
-    \/ \E b \in Browsers : Logout(b)
-    \/ \E s \in SessionIds : ExpireSession(s)
     \/ DisableAccount
     \/ RevokeBadge
 
-Spec == Init /\ [][Next]_vars /\ \A b \in Browsers : WF_vars(\E shape \in RedirectShapes : Finish(b, shape))
+Spec == Init /\ [][Next]_vars /\ \A b \in Browsers : WF_vars(Finish(b))
 
 \* ---- Properties -----------------------------------------------------------
 \* However many browsers guess at once, no window sees more than
 \* MaxFailedLogins failed credential checks for the username.
-GuessesBounded == failedNow <= MaxFailedLogins /\ count <= MaxFailedLogins
-\* Every session was created by a login method that was switched on, for an
-\* account that was active at the time.
-SessionsFromEnabledMethods ==
-    \A s \in SessionIds : sessMeta[s] # NONE => sessMeta[s]
+GuessesBounded == failedNow <= MaxFailedLogins /\ failedNow <= count
+\* Every live session was created by a login method that was switched on, for
+\* an account that was active at the time.
+SessionsFromEnabledMethods == \A b \in Browsers : jar[b] = "live" => madeOk[b]
 \* A browser is only ever sent on to a local or same-origin page.
 NoOpenRedirect == followed # NONE => followed \in RedirectFollowed
 \* SSO launches go only to admitting partners, for a currently active account.

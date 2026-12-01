@@ -291,4 +291,242 @@ mod tests {
         let back: GuidRef = serde_json::from_str(&json).unwrap();
         assert_eq!(back, guid);
     }
+
+    // -- OneRoster wire shapes (RosterMapping) --
+
+    use crate::connectors::{
+        infinite_campus::{mapper::InfiniteCampusMapper, PROVIDER_NAME as IC},
+        powerschool::{mapper::PowerSchoolMapper, PROVIDER_NAME as PS},
+        skyward::{mapper::SkywardMapper, PROVIDER_NAME as SKY},
+        RosterNormalizer, SyncPayload,
+    };
+    use crate::models::{enrollment::Enrollment, user::User};
+    use chrono::TimeZone;
+
+    const PROVIDERS: [&str; 3] = [PS, IC, SKY];
+
+    fn user_json(enabled: serde_json::Value, orgs: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "sourcedId": "u1", "status": "active",
+            "dateLastModified": "2025-01-15T12:00:00Z",
+            "username": "jdoe", "enabledUser": enabled,
+            "givenName": "Jo", "familyName": "Doe", "role": "student",
+            "orgs": orgs
+        })
+    }
+
+    fn guid(id: &str, kind: &str) -> serde_json::Value {
+        serde_json::json!({"href": format!("https://sis/{kind}s/{id}"), "sourcedId": id, "type": kind})
+    }
+
+    /// Regression: OneRoster 1.1 JSON (what PowerSchool, Infinite Campus and
+    /// Skyward actually send) uses GUIDRef objects and "true"/"false"
+    /// strings; the models only accepted bare ids and JSON booleans, so no
+    /// REST sync could deserialize a single page.
+    #[test]
+    fn models_read_oneroster_1_1_guidrefs_and_string_booleans() {
+        let user: User = serde_json::from_value(user_json(
+            serde_json::json!("true"),
+            serde_json::json!([guid("org-1", "org")]),
+        ))
+        .unwrap();
+        assert!(user.enabled_user);
+        assert_eq!(user.orgs, vec!["org-1"]);
+
+        let enrollment: Enrollment = serde_json::from_value(serde_json::json!({
+            "sourcedId": "e1", "status": "active",
+            "dateLastModified": "2025-01-15T12:00:00Z",
+            "user": guid("u1", "user"), "class": guid("c1", "class"),
+            "school": guid("s1", "org"), "role": "student", "primary": "false"
+        }))
+        .unwrap();
+        assert_eq!(
+            (enrollment.user.as_str(), enrollment.class.as_str(), enrollment.school.as_str()),
+            ("u1", "c1", "s1")
+        );
+        assert_eq!(enrollment.primary, Some(false));
+
+        let class: crate::models::class::Class = serde_json::from_value(serde_json::json!({
+            "sourcedId": "c1", "status": "active",
+            "dateLastModified": "2025-01-15T12:00:00Z", "title": "Algebra",
+            "classType": "scheduled", "course": guid("k1", "course"),
+            "school": guid("s1", "org"), "terms": [guid("t1", "academicSession")]
+        }))
+        .unwrap();
+        assert_eq!((class.course.as_str(), class.terms.clone()), ("k1", vec!["t1".to_string()]));
+
+        let org: crate::models::org::Org = serde_json::from_value(serde_json::json!({
+            "sourcedId": "s1", "status": "active",
+            "dateLastModified": "2025-01-15T12:00:00Z", "name": "School",
+            "type": "school", "parent": guid("d1", "org"), "children": null
+        }))
+        .unwrap();
+        assert_eq!(org.parent.as_deref(), Some("d1"));
+        assert!(org.children.is_empty());
+
+        let demo: crate::models::demographics::Demographics =
+            serde_json::from_value(serde_json::json!({
+                "sourcedId": "u1", "status": "active",
+                "dateLastModified": "2025-01-15T12:00:00Z",
+                "white": "true", "asian": "", "hispanicOrLatinoEthnicity": false
+            }))
+            .unwrap();
+        assert_eq!(demo.white, Some(true));
+        assert_eq!(demo.asian, None);
+        assert_eq!(demo.hispanic_or_latino_ethnicity, Some(false));
+    }
+
+    #[test]
+    fn a_boolean_that_is_neither_true_nor_false_is_refused() {
+        let err = serde_json::from_value::<User>(user_json(
+            serde_json::json!("yes"),
+            serde_json::json!(["org-1"]),
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("\"yes\""), "{err}");
+    }
+
+    #[test]
+    fn chalk_shapes_still_round_trip_unchanged() {
+        let user: User =
+            serde_json::from_value(user_json(serde_json::json!(false), serde_json::json!(["o"])))
+                .unwrap();
+        let out = serde_json::to_value(&user).unwrap();
+        assert_eq!(out["enabledUser"], serde_json::json!(false));
+        assert_eq!(out["orgs"], serde_json::json!(["o"]));
+    }
+
+    fn mapping_user(id: &str, given: &str, role: RoleType, identifier: Option<&str>) -> User {
+        User {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+            metadata: None,
+            username: "u".to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: given.to_string(),
+            family_name: String::new(),
+            middle_name: None,
+            role,
+            identifier: identifier.map(str::to_string),
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        }
+    }
+
+    fn normalize_with(provider: &str, users: Vec<User>) -> crate::error::Result<SyncPayload> {
+        let raw = SyncPayload {
+            users,
+            ..Default::default()
+        };
+        match provider {
+            PS => PowerSchoolMapper::normalize(raw),
+            IC => InfiniteCampusMapper::normalize(raw),
+            SKY => SkywardMapper::normalize(raw),
+            other => panic!("unknown provider {other}"),
+        }
+    }
+
+    #[test]
+    fn conforms_to_tla_roster_mapping() {
+        let spec = chalk_formal::Spec::load("RosterMapping");
+        spec.assert_strings("Providers", PROVIDERS);
+        spec.assert_strings(
+            "Statuses",
+            [Status::Active, Status::ToBeDeleted]
+                .iter()
+                .map(|s| serde_json::to_value(s).unwrap().as_str().unwrap().to_string()),
+        );
+        spec.assert_predicate(
+            "DropsNamelessUsers",
+            PROVIDERS,
+            |p| *p,
+            |p| {
+                normalize_with(p, vec![mapping_user("u1", " ", RoleType::Student, None)])
+                    .unwrap()
+                    .users
+                    .is_empty()
+            },
+        );
+        spec.assert_predicate(
+            "SanitizesIds",
+            PROVIDERS,
+            |p| *p,
+            |p| {
+                normalize_with(p, vec![mapping_user("u:2", "Jo", RoleType::Student, None)])
+                    .unwrap()
+                    .users[0]
+                    .sourced_id
+                    == "u_2"
+            },
+        );
+        spec.assert_predicate(
+            "TeacherIdentifierFallback",
+            PROVIDERS,
+            |p| *p,
+            |p| {
+                ["absent", "empty"].iter().all(|form| {
+                    let ident = (*form == "empty").then_some("");
+                    let out = normalize_with(p, vec![mapping_user("t1", "T", RoleType::Teacher, ident)])
+                        .unwrap();
+                    out.users[0].identifier.as_deref() == Some("t1")
+                })
+            },
+        );
+
+        // Wire shapes: each one fed to the real readers.
+        let ref_forms = [
+            ("id", serde_json::json!(["org-1"])),
+            ("guidRef", serde_json::json!([guid("org-1", "org")])),
+        ];
+        spec.assert_predicate("DecodesRefForms", ref_forms.clone(), |(n, _)| *n, |(_, v)| {
+            serde_json::from_value::<User>(user_json(serde_json::json!(true), v.clone()))
+                .is_ok_and(|u| u.orgs == vec!["org-1"])
+        });
+        let bool_forms = [("bool", serde_json::json!(true)), ("string", serde_json::json!("TRUE"))];
+        spec.assert_predicate("DecodesBoolForms", bool_forms.clone(), |(n, _)| *n, |(_, v)| {
+            serde_json::from_value::<User>(user_json(v.clone(), serde_json::json!(["o"])))
+                .is_ok_and(|u| u.enabled_user)
+        });
+        spec.assert_strings("SentRefForms", ref_forms.iter().map(|(n, _)| *n));
+        spec.assert_strings("SentBoolForms", bool_forms.iter().map(|(n, _)| *n));
+
+        // The id rules on the spec's samples.
+        for (raw, want) in spec.pairs("TrimSamples") {
+            let out = normalize_with(PS, vec![mapping_user(&raw, "Jo", RoleType::Student, None)]);
+            assert_eq!(out.unwrap().users[0].sourced_id, want, "trim rule on {raw:?}");
+        }
+        for (raw, want) in spec.pairs("SanitizeSamples") {
+            assert_eq!(InfiniteCampusMapper::sanitize_string(&raw), want, "sanitize on {raw:?}");
+        }
+    }
+
+    /// Regression (NoMerge): two distinct Infinite Campus sourcedIds that
+    /// sanitize to one id used to be merged into a single record.
+    #[test]
+    fn infinite_campus_refuses_ids_that_sanitize_to_the_same_id() {
+        let err = normalize_with(
+            IC,
+            vec![
+                mapping_user("u:2", "A", RoleType::Student, None),
+                mapping_user("u?2", "B", RoleType::Student, None),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing to merge"), "{err}");
+        // A whitespace-only difference is the same id, not a collision.
+        let ok = normalize_with(
+            IC,
+            vec![
+                mapping_user(" u1 ", "A", RoleType::Student, None),
+                mapping_user("u1", "A", RoleType::Student, None),
+            ],
+        );
+        assert!(ok.is_ok());
+    }
 }

@@ -38,7 +38,11 @@ BaseExamples ==
       <<"-", "'", "user">>,
       <<"", "", "user">> }
 
-CONSTANTS People, MaxSuffix
+\* People are numbered in roster order: the loop allocates for person 1, then
+\* 2, ... (any order is a renaming, since every name assignment is explored).
+CONSTANTS NumPeople, MaxSuffix
+
+People == 1..NumPeople
 
 Bases == {e[3] : e \in BaseExamples}
 \* Suffix 1 is the bare base; then FirstCollisionSuffix, +1, ...
@@ -46,8 +50,8 @@ Suffixes == {1} \cup (FirstCollisionSuffix..MaxSuffix)
 Cases == {"lower", "mixed"}
 Addr(b, n) == <<b, n>>
 
-VARIABLES nameOf, order, existing, next, allocated
-vars == <<nameOf, order, existing, next, allocated>>
+VARIABLES nameOf, existing, next, allocated
+vars == <<nameOf, existing, next, allocated>>
 
 \* An address is taken if it, in any capitalisation, already exists or was
 \* already handed out in this run.
@@ -64,8 +68,6 @@ LeastFree(b) ==
 
 Init ==
     /\ nameOf \in [People -> BaseExamples]
-    /\ order \in {s \in [1..Cardinality(People) -> People] :
-                    \A i, j \in DOMAIN s : i # j => s[i] # s[j]}
     \* Existing Google/Chalk addresses, with arbitrary capitalisation. Kept
     \* to the colliding bases so the model stays small.
     /\ existing \in SUBSET ({<<"jdoe", n, c>> : n \in {1, FirstCollisionSuffix}, c \in Cases}
@@ -74,21 +76,21 @@ Init ==
     /\ allocated = [p \in {} |-> <<>>]
 
 Allocate ==
-    /\ next <= Len(order)
-    /\ LET p == order[next]
+    /\ next <= NumPeople
+    /\ LET p == next
            b == nameOf[p][3]
        IN /\ \E n \in Suffixes : ~Taken(Addr(b, n))
           /\ allocated' = [q \in DOMAIN allocated \cup {p} |->
                               IF q = p THEN Addr(b, LeastFree(b)) ELSE allocated[q]]
     /\ next' = next + 1
-    /\ UNCHANGED <<nameOf, order, existing>>
+    /\ UNCHANGED <<nameOf, existing>>
 
 Next == Allocate
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 TypeOK ==
     /\ nameOf \in [People -> BaseExamples]
-    /\ next \in 1..(Cardinality(People) + 1)
+    /\ next \in 1..(NumPeople + 1)
     /\ DOMAIN allocated \subseteq People
     /\ \A p \in DOMAIN allocated : allocated[p][1] \in Bases /\ allocated[p][2] \in Suffixes
 

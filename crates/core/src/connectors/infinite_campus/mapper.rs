@@ -578,4 +578,39 @@ mod tests {
         assert_eq!(normalized[0].status, Status::ToBeDeleted);
         assert_eq!(normalized[0].sourced_id, "org-deleted");
     }
+
+    /// Regression: names, titles and email addresses were run through the
+    /// identifier sanitizer, so "O'Brien" became "O_Brien" and
+    /// "o'brien@school.org" became somebody else's mailbox.
+    #[test]
+    fn human_readable_text_is_trimmed_not_rewritten() {
+        let user = User {
+            sourced_id: "u'1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+            metadata: None,
+            username: "o'brien".to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: " Siobhán ".to_string(),
+            family_name: "O'Brien".to_string(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: Some(" o'brien@school.org ".to_string()),
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["St. Mary's".to_string()],
+            grades: vec![],
+        };
+        let out = &InfiniteCampusMapper::normalize_users(vec![user])[0];
+        assert_eq!(out.family_name, "O'Brien");
+        assert_eq!(out.given_name, "Siobhán");
+        assert_eq!(out.email.as_deref(), Some("o'brien@school.org"));
+        // Identifiers and references still go through the sanitizer, together.
+        assert_eq!(out.sourced_id, "u_1");
+        assert_eq!(out.username, "o_brien");
+        assert_eq!(out.orgs, vec!["St. Mary_s"]);
+    }
 }

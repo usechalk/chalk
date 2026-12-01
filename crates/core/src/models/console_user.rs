@@ -91,6 +91,17 @@ impl ConsoleUserStatus {
     }
 }
 
+/// The stored form of a console-account email: trimmed and lowercased (the
+/// unique index is a plain one, so every lookup and insert must fold case
+/// the same way), or an error when it is not plausibly an address.
+pub fn normalize_console_email(raw: &str) -> Result<String, String> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.is_empty() || !email.contains('@') {
+        return Err("Enter a valid email address.".to_string());
+    }
+    Ok(email)
+}
+
 /// Shortest password a console account may be given, in characters. One
 /// rule for the console form and the `chalk console-users add` bootstrap,
 /// which used to accept any non-empty password.

@@ -3167,23 +3167,27 @@ async fn claim_directory_sync_run(
     let now = Utc::now();
     let id = uuid::Uuid::new_v4().to_string();
     let mut tx = pool.begin().await?;
-    sqlx::query(&format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(&format!(
+    // `table` is a 'static literal chosen by the caller, so interpolating it
+    // cannot inject anything; every value is still a bind parameter.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {table} SET status = 'failed', completed_at = $1, error_details = $2 \
          WHERE status = 'running' AND started_at < $3"
-    ))
+    )))
     .bind(now)
     .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
     .bind(stale_before)
     .execute(&mut *tx)
     .await?;
-    let inserted = sqlx::query(&format!(
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table} (id, started_at, status, dry_run) \
          SELECT $1, $2, 'running', $3 \
          WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE status = 'running')"
-    ))
+    )))
     .bind(&id)
     .bind(now)
     .bind(dry_run)

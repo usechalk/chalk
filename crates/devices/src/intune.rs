@@ -154,12 +154,18 @@ impl MdmConnector for IntuneConnector {
 
     async fn fetch_devices(&self) -> Result<Vec<MdmDevice>> {
         let token = self.token().await?;
-        let mut url = format!(
-            "{}/v1.0/deviceManagement/managedDevices?$top=200",
-            self.graph_base()
-        );
+        let graph = self.graph_base();
+        let mut url = format!("{graph}/v1.0/deviceManagement/managedDevices?$top={PAGE_SIZE}");
+        let mut visited = std::collections::HashSet::new();
         let mut out = Vec::new();
         loop {
+            if !visited.insert(url.clone()) {
+                // A next link we have already followed: the walk would never
+                // end. Fail rather than spin or return a half-fleet as whole.
+                return Err(ChalkError::Sync(
+                    "Intune device list looped: Graph returned a page link twice".into(),
+                ));
+            }
             let response = self
                 .http
                 .get(&url)
@@ -181,12 +187,42 @@ impl MdmConnector for IntuneConnector {
             match page.next_link {
                 // Graph returns absolute next links; in tests the mock does
                 // too, so no rebasing is needed in either world.
-                Some(next) => url = next,
+                Some(next) if follows_from(&next, &graph) => url = next,
+                Some(next) => {
+                    // The bearer token rides on every page request. A next
+                    // link that leaves the Graph host would hand it to
+                    // whoever that is, so it is refused, not followed.
+                    return Err(ChalkError::Sync(format!(
+                        "Intune device list refused a next link off the Graph host ({})",
+                        host_of(&next)
+                    )));
+                }
                 None => break,
             }
         }
         Ok(out)
     }
+}
+
+/// Devices asked for per Graph page.
+pub const PAGE_SIZE: usize = 200;
+
+/// True when `next` is a URL on the same scheme and host as `base`, the only
+/// place the walk's bearer token may be sent.
+pub fn follows_from(next: &str, base: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    next.strip_prefix(base)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+}
+
+/// The scheme and host of a URL, for an error message that must not echo a
+/// whole (possibly token-bearing) link.
+fn host_of(url: &str) -> &str {
+    let after_scheme = url.find("://").map_or(0, |i| i + 3);
+    let end = url[after_scheme..]
+        .find(['/', '?'])
+        .map_or(url.len(), |i| after_scheme + i);
+    &url[..end]
 }
 
 /// Build the connector the CLI and job handler share.

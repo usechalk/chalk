@@ -547,4 +547,65 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].status, Status::ToBeDeleted);
     }
+
+    /// Regression: an identifier sent as "" is as missing as an absent one,
+    /// but used to skip the teacher fallback.
+    #[test]
+    fn teacher_with_empty_identifier_gets_sourced_id_fallback() {
+        let teacher = make_user("t-9", "Jane", "Smith", RoleType::Teacher, Some("  ".into()));
+        let result = SkywardMapper::normalize_users(vec![teacher]);
+        assert_eq!(result[0].identifier.as_deref(), Some("t-9"));
+    }
+
+    /// Regression (RosterMapping RefIntegrity): a nameless user was dropped
+    /// but its enrollment, demographics row and agent references were kept,
+    /// so the persist failed on the enrollment's foreign key -- every sync.
+    #[test]
+    fn dropping_a_nameless_user_drops_what_references_it() {
+        let mut parent = make_user("parent-1", "Pat", "Doe", RoleType::Parent, None);
+        parent.agents = vec![" ghost ".into()];
+        let raw = SyncPayload {
+            users: vec![
+                make_user(" ghost ", " ", "", RoleType::Student, None),
+                make_user("kid-1", "Kid", "Doe", RoleType::Student, None),
+                parent,
+            ],
+            enrollments: vec![
+                Enrollment {
+                    sourced_id: "e-ghost".into(),
+                    status: Status::Active,
+                    date_last_modified: Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+                    metadata: None,
+                    user: "ghost".into(),
+                    class: "c1".into(),
+                    school: "s1".into(),
+                    role: EnrollmentRole::Student,
+                    primary: None,
+                    begin_date: None,
+                    end_date: None,
+                },
+                Enrollment {
+                    sourced_id: "e-kid".into(),
+                    status: Status::Active,
+                    date_last_modified: Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+                    metadata: None,
+                    user: "kid-1".into(),
+                    class: "c1".into(),
+                    school: "s1".into(),
+                    role: EnrollmentRole::Student,
+                    primary: None,
+                    begin_date: None,
+                    end_date: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let out = SkywardMapper::normalize(raw).unwrap();
+        let ids: Vec<&str> = out.users.iter().map(|u| u.sourced_id.as_str()).collect();
+        assert_eq!(ids, vec!["kid-1", "parent-1"]);
+        assert!(out.users[1].agents.is_empty(), "agent ref to the dropped user removed");
+        let enrolled: Vec<&str> = out.enrollments.iter().map(|e| e.user.as_str()).collect();
+        assert_eq!(enrolled, vec!["kid-1"]);
+    }
 }

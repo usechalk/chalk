@@ -3184,17 +3184,20 @@ async fn claim_directory_sync_run(
     dry_run: bool,
     stale_before: DateTime<Utc>,
 ) -> Result<Option<(String, DateTime<Utc>)>> {
-    let running: Vec<(String, String)> =
-        sqlx::query_as(&format!("SELECT id, started_at FROM {table} WHERE status = 'running'"))
-            .fetch_all(pool)
-            .await?;
+    // `table` is a 'static literal chosen by the caller, so interpolating it
+    // cannot inject anything; every value is still a bind parameter.
+    let running: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, started_at FROM {table} WHERE status = 'running'"
+    )))
+    .fetch_all(pool)
+    .await?;
     let now = Utc::now();
     for (id, started_at) in running {
         if parse_datetime(&started_at) < stale_before {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {table} SET status = 'failed', completed_at = ?2, error_details = ?3 \
                  WHERE id = ?1 AND status = 'running'"
-            ))
+            )))
             .bind(&id)
             .bind(datetime_to_str(&now))
             .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
@@ -3203,11 +3206,11 @@ async fn claim_directory_sync_run(
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let inserted = sqlx::query(&format!(
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table} (id, started_at, status, dry_run) \
          SELECT ?1, ?2, 'running', ?3 \
          WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE status = 'running')"
-    ))
+    )))
     .bind(&id)
     .bind(datetime_to_str(&now))
     .bind(dry_run as i32)

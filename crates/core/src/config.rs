@@ -2268,6 +2268,126 @@ data_dir = "/tmp"
         assert!(cfg.webhooks.is_empty());
     }
 
+    fn with_webhooks(blocks: &str) -> Result<ChalkConfig> {
+        let src = format!("[chalk]\ninstance_name = \"T\"\ndata_dir = \"/tmp\"\n{blocks}");
+        let cfg: ChalkConfig =
+            toml::from_str(&src).map_err(|e| ChalkError::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// The partner docs' own example: `security_mode` and a nested
+    /// `[webhooks.scoping]` table. Both used to be silently ignored, so the
+    /// endpoint got plaintext, unfiltered data.
+    #[test]
+    fn the_documented_webhook_example_is_honoured() {
+        let cfg = with_webhooks(
+            r#"
+[[webhooks]]
+name = "My Integration"
+url = "https://your-app.example.com/webhooks/chalk"
+secret = "your-shared-secret-at-least-32-chars"
+enabled = true
+mode = "batched"
+security_mode = "encrypted"
+
+[webhooks.scoping]
+entity_types = ["user", "enrollment"]
+org_sourced_ids = ["org-001"]
+roles = ["student", "teacher"]
+excluded_fields = ["demographics.birthDate"]
+"#,
+        )
+        .unwrap();
+        let hook = &cfg.webhooks[0];
+        assert_eq!(hook.security, WebhookSecurityMode::Encrypted);
+        let scoping = hook.scoping().unwrap();
+        assert_eq!(scoping.entity_types, vec![EntityType::User, EntityType::Enrollment]);
+        assert_eq!(scoping.org_sourced_ids, vec!["org-001"]);
+        assert_eq!(scoping.roles, vec!["student", "teacher"]);
+        assert_eq!(scoping.excluded_fields, vec!["demographics.birthDate"]);
+    }
+
+    #[test]
+    fn an_unknown_webhook_key_is_an_error_not_ignored() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nsecurity_mod = \"encrypted\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("security_mod"), "{err}");
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\n[webhooks.scoping]\nrole = [\"student\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("role"), "{err}");
+    }
+
+    /// `entity_types = ["users"]` used to drop the typo and leave an empty
+    /// list, which means every type.
+    #[test]
+    fn an_unknown_entity_type_fails_validation_instead_of_widening() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nentity_types = [\"users\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown entity type 'users'"), "{err}");
+    }
+
+    #[test]
+    fn scoping_inline_and_nested_at_once_is_ambiguous() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nroles = [\"student\"]\n[webhooks.scoping]\nroles = [\"teacher\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("both inline"), "{err}");
+    }
+
+    /// Two names that slug alike used to upsert the same row, so one
+    /// configured endpoint silently replaced the other.
+    #[test]
+    fn webhook_names_that_collide_are_rejected() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"My LMS\"\nurl = \"https://a.example\"\nsecret = \"s\"\n\
+             [[webhooks]]\nname = \"my-lms!\"\nurl = \"https://b.example\"\nsecret = \"s\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("toml-my-lms"), "{err}");
+    }
+
+    #[test]
+    fn webhook_blocks_need_a_name_an_http_url_and_a_secret() {
+        let block = |name: &str, url: &str, secret: &str| {
+            with_webhooks(&format!(
+                "[[webhooks]]\nname = \"{name}\"\nurl = \"{url}\"\nsecret = \"{secret}\"\n"
+            ))
+        };
+        assert!(block("A", "https://a.example/hook", "s").is_ok());
+        assert!(block("A", "http://localhost:9911/webhook", "s").is_ok());
+        assert!(block("!!!", "https://a.example", "s").is_err());
+        assert!(block("A", "ftp://a.example", "s").is_err());
+        assert!(block("A", "https://", "s").is_err());
+        assert!(block("A", "a.example/hook", "s").is_err());
+        assert!(block("A", "https://a.example", "  ").is_err());
+    }
+
+    #[test]
+    fn webhook_slugs_are_clean() {
+        assert_eq!(webhook_slug("My LMS"), "my-lms");
+        assert_eq!(webhook_slug("Analytics System"), "analytics-system");
+        assert_eq!(webhook_slug(" Spaces "), "spaces");
+        assert_eq!(webhook_slug("!!!"), "");
+    }
+
+    #[test]
+    fn http_urls_are_recognised() {
+        assert!(is_http_url("https://x.example"));
+        assert!(is_http_url("http://127.0.0.1:8080/a?b#c"));
+        assert!(!is_http_url("https://"));
+        assert!(!is_http_url("https:// spaced.example"));
+        assert!(!is_http_url("javascript:alert(1)"));
+        assert!(!is_http_url(""));
+    }
+
     #[test]
     fn webhook_config_encrypted_mode() {
         let toml_str = r#"

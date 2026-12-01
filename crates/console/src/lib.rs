@@ -93,6 +93,8 @@ pub struct AppState {
     /// template instead of starting a second concurrent sync (which would
     /// race on `upsert_*` and produce inconsistent state).
     pub sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// The same guard for the console's "Sync to Google" button.
+    pub google_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// Per-IP rate limiter for `POST /login`. Shared across the request
     /// pipeline so all login attempts hit the same bucket map.
     pub login_limiter: Arc<auth::LoginRateLimiter>,
@@ -221,6 +223,7 @@ impl AppState {
             tenant_slug: String::new(),
             sso_invalidator: None,
             sync_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            google_sync_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             login_limiter: Arc::new(auth::LoginRateLimiter::default()),
             tenant_config: None,
             saml_signing_cert_pem: None,
@@ -1649,9 +1652,24 @@ struct SsoPartnerDetailTemplate {
     csrf_token: String,
 }
 
+/// The protocol a partner form names, or `None` for a value the form does
+/// not offer. One mapping for create and edit.
+fn parse_partner_protocol(raw: &str) -> Option<chalk_core::models::sso::SsoProtocol> {
+    use chalk_core::models::sso::SsoProtocol;
+    match raw.trim() {
+        "saml" => Some(SsoProtocol::Saml),
+        "oidc" => Some(SsoProtocol::Oidc),
+        "clever_compat" => Some(SsoProtocol::CleverCompat),
+        "classlink_compat" => Some(SsoProtocol::ClassLinkCompat),
+        "link" => Some(SsoProtocol::Link),
+        _ => None,
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct SsoPartnerForm {
     name: String,
+    #[serde(default)]
     protocol: String,
     #[serde(default)]
     saml_entity_id: String,
@@ -1751,40 +1769,54 @@ async fn sync_page(
     }
 }
 
-async fn sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTemplate {
-    use std::sync::atomic::Ordering;
+/// Holds `AppState::sync_in_flight` for one background SIS sync and
+/// releases it when dropped: on success, on error, and when the task panics
+/// and unwinds. A release written as the task's last line never ran after a
+/// panic, so one crashing connector disabled "Trigger Sync Now" until the
+/// process restarted (ConsoleSyncTrigger `GuardEventuallyReleased`).
+struct SyncInFlight(Arc<std::sync::atomic::AtomicBool>);
 
+impl SyncInFlight {
+    /// Claim the flag, or `None` when a sync already holds it.
+    fn claim(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for SyncInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTemplate {
     // Compare-and-swap: only one sync runs at a time per AppState (per tenant
     // in hosted mode, per process in OSS). Reject the second click rather
     // than serialize behind the first — operators almost always want
     // "already running, refresh in a minute" feedback, not a queued sync.
-    if state
-        .sync_in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(guard) = SyncInFlight::claim(&state.sync_in_flight) else {
         tracing::info!("sync_trigger rejected: a sync is already running");
         return SyncResultTemplate {
             message: "A SIS sync is already running. Refresh in a minute to see progress."
                 .to_string(),
         };
-    }
+    };
 
     let repo = state.repo.clone();
     let config = state.config.clone();
-    let in_flight = state.sync_in_flight.clone();
 
     tokio::spawn(async move {
+        // Moved in, so it is released however this task ends.
+        let _guard = guard;
         let provider_label = sis_provider_label(&config);
         tracing::info!(provider = %provider_label, "Background SIS sync started");
 
         if let Err(e) = run_admin_console_sync(&*repo, &config, &provider_label).await {
             tracing::error!(error = %e, "sync_trigger failed");
-            record_failed_sync(&*repo, &provider_label, &e.to_string()).await;
         }
-        // Release the guard regardless of outcome so a failed sync doesn't
-        // permanently block future attempts.
-        in_flight.store(false, Ordering::Release);
     });
 
     SyncResultTemplate {
@@ -1826,56 +1858,68 @@ pub async fn run_admin_console_sync(
         models::{ChangeAction, EntityChange, EntityType, SyncChangeset},
     };
 
-    let provider = config.sis.provider.as_ref().ok_or_else(|| {
-        ChalkError::Config(
-            "sis.provider is not set. Pick a provider on the SIS Settings page \
-             before triggering a sync."
-                .into(),
-        )
-    })?;
-    let connector: Box<dyn SisConnector> = match provider {
-        SisProvider::PowerSchool => Box::new(PowerSchoolConnector::new(&config.sis)),
-        SisProvider::InfiniteCampus => Box::new(InfiniteCampusConnector::new(&config.sis)?),
-        SisProvider::Skyward => Box::new(SkywardConnector::new(&config.sis)?),
-        SisProvider::OneRosterCsv => Box::new(OneRosterCsvConnector::new(&config.sis)?),
-    };
-
+    // The run row comes first, so EVERY failure, including one before the
+    // connector exists, lands on a row that reaches a terminal status. A
+    // persist error used to return through `?` and leave the row Running
+    // forever, while the caller recorded a second, Failed row beside it
+    // (ConsoleSyncTrigger `RunsSettle`).
     let sync_run = repo.create_sync_run(provider_label).await?;
-    let payload = match connector.full_sync().await {
-        Ok(p) => p,
+    let fetched = async {
+        let provider = config.sis.provider.as_ref().ok_or_else(|| {
+            ChalkError::Config(
+                "sis.provider is not set. Pick a provider on the SIS Settings page \
+                 before triggering a sync."
+                    .into(),
+            )
+        })?;
+        let connector: Box<dyn SisConnector> = match provider {
+            SisProvider::PowerSchool => Box::new(PowerSchoolConnector::new(&config.sis)),
+            SisProvider::InfiniteCampus => Box::new(InfiniteCampusConnector::new(&config.sis)?),
+            SisProvider::Skyward => Box::new(SkywardConnector::new(&config.sis)?),
+            SisProvider::OneRosterCsv => Box::new(OneRosterCsvConnector::new(&config.sis)?),
+        };
+        let payload = connector.full_sync().await?;
+
+        // Persist in OneRoster dependency order (orgs before users that
+        // reference them, classes before enrollments, etc.). Any one failure
+        // aborts so the operator sees the partial state in the audit log
+        // instead of a silent half-finished sync.
+        for org in &payload.orgs {
+            repo.upsert_org(org).await?;
+        }
+        for session in &payload.academic_sessions {
+            repo.upsert_academic_session(session).await?;
+        }
+        for user in &payload.users {
+            repo.upsert_user(user).await?;
+        }
+        for course in &payload.courses {
+            repo.upsert_course(course).await?;
+        }
+        for class in &payload.classes {
+            repo.upsert_class(class).await?;
+        }
+        for enrollment in &payload.enrollments {
+            repo.upsert_enrollment(enrollment).await?;
+        }
+        for demographics in &payload.demographics {
+            repo.upsert_demographics(demographics).await?;
+        }
+        Ok::<_, ChalkError>(payload)
+    }
+    .await;
+    let payload = match fetched {
+        Ok(payload) => payload,
         Err(e) => {
-            let _ = repo
+            if let Err(mark) = repo
                 .update_sync_status(sync_run.id, SyncStatus::Failed, Some(&e.to_string()))
-                .await;
+                .await
+            {
+                tracing::error!("Failed to mark sync_run {} as Failed: {mark}", sync_run.id);
+            }
             return Err(e);
         }
     };
-
-    // Persist in OneRoster dependency order (orgs before users that reference
-    // them, classes before enrollments, etc.). Any one failure aborts so the
-    // operator sees the partial state in the audit log instead of a silent
-    // half-finished sync.
-    for org in &payload.orgs {
-        repo.upsert_org(org).await?;
-    }
-    for session in &payload.academic_sessions {
-        repo.upsert_academic_session(session).await?;
-    }
-    for user in &payload.users {
-        repo.upsert_user(user).await?;
-    }
-    for course in &payload.courses {
-        repo.upsert_course(course).await?;
-    }
-    for class in &payload.classes {
-        repo.upsert_class(class).await?;
-    }
-    for enrollment in &payload.enrollments {
-        repo.upsert_enrollment(enrollment).await?;
-    }
-    for demographics in &payload.demographics {
-        repo.upsert_demographics(demographics).await?;
-    }
 
     repo.update_sync_status(sync_run.id, SyncStatus::Completed, None)
         .await?;
@@ -1956,18 +2000,24 @@ pub async fn run_google_sync_for_tenant(
     use chalk_core::error::ChalkError;
 
     let pre_run = repo.create_google_sync_run(false).await;
-    let key_path = config
-        .google_sync
-        .service_account_key_path
-        .as_deref()
-        .ok_or_else(|| ChalkError::GoogleSync("service_account_key_path not configured".into()))?;
-    let admin_email = config
-        .google_sync
-        .admin_email
-        .as_deref()
-        .ok_or_else(|| ChalkError::GoogleSync("admin_email not configured".into()))?;
 
+    // The configuration checks live inside the block whose error marks the
+    // run Failed. They used to `?` out before it, leaving a Running row
+    // behind on every scheduled tick of a half-configured tenant
+    // (ConsoleSyncTrigger `RunsSettle`).
     let result = async {
+        let key_path = config
+            .google_sync
+            .service_account_key_path
+            .as_deref()
+            .ok_or_else(|| {
+                ChalkError::GoogleSync("service_account_key_path not configured".into())
+            })?;
+        let admin_email = config
+            .google_sync
+            .admin_email
+            .as_deref()
+            .ok_or_else(|| ChalkError::GoogleSync("admin_email not configured".into()))?;
         let auth = chalk_google_sync::auth::GoogleAuth::from_service_account(
             key_path,
             admin_email,
@@ -2042,34 +2092,6 @@ pub async fn run_ad_sync_for_tenant(
         .await
         .map(|_| ())
         .map_err(|e| ChalkError::Sync(format!("ad sync: {e}")))
-}
-
-/// Record a sync_run row in the Failed state with the given error message.
-/// Used by sync_trigger when the connector can't even be constructed —
-/// without this the admin console shows nothing in the history table and
-/// the operator has no signal that anything went wrong.
-async fn record_failed_sync(
-    repo: &dyn chalk_core::db::repository::ChalkRepository,
-    provider: &str,
-    error: &str,
-) {
-    let run = match repo.create_sync_run(provider).await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("Failed to record sync_run for failure: {e}");
-            return;
-        }
-    };
-    if let Err(e) = repo
-        .update_sync_status(
-            run.id,
-            chalk_core::models::sync::SyncStatus::Failed,
-            Some(error),
-        )
-        .await
-    {
-        tracing::error!("Failed to mark sync_run as Failed: {e}");
-    }
 }
 
 // -- Cron validation --
@@ -2656,10 +2678,10 @@ async fn console_users_create(
     };
     let redirect_err = |m: &str| Redirect::to(&format!("{base}?err={}", urlencoding::encode(m)));
 
-    let email = form.email.trim().to_ascii_lowercase();
-    if email.is_empty() || !email.contains('@') {
-        return redirect_err("Enter a valid email address.");
-    }
+    let email = match chalk_core::models::console_user::normalize_console_email(&form.email) {
+        Ok(email) => email,
+        Err(message) => return redirect_err(&message),
+    };
     if form.name.trim().is_empty() {
         return redirect_err("Enter a display name.");
     }
@@ -3048,97 +3070,26 @@ async fn google_sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTe
             message: "Google Sync is not enabled in configuration.".to_string(),
         };
     }
+    // One at a time, like the SIS sync: two engines provisioning the same
+    // roster into Workspace concurrently race on account creation.
+    let Some(guard) = SyncInFlight::claim(&state.google_sync_in_flight) else {
+        return SyncResultTemplate {
+            message: "A Google Workspace sync is already running. Refresh in a minute."
+                .to_string(),
+        };
+    };
 
     let repo = state.repo.clone();
     let config = state.config.clone();
 
     tokio::spawn(async move {
+        let _guard = guard;
         tracing::info!("Background Google Workspace sync started");
-
-        // Record a "running" row up front so a pre-engine failure (e.g.
-        // service-account key fails to parse) still surfaces in the History
-        // table as a failed run rather than vanishing into the logs.
-        let pre_run = repo.create_google_sync_run(false).await;
-
-        let result = async {
-            let key_path = config
-                .google_sync
-                .service_account_key_path
-                .as_deref()
-                .ok_or_else(|| {
-                    chalk_core::error::ChalkError::GoogleSync(
-                        "service_account_key_path not configured".into(),
-                    )
-                })?;
-            let admin_email = config.google_sync.admin_email.as_deref().ok_or_else(|| {
-                chalk_core::error::ChalkError::GoogleSync("admin_email not configured".into())
-            })?;
-
-            let auth = chalk_google_sync::auth::GoogleAuth::from_service_account(
-                key_path,
-                admin_email,
-                &[
-                    "https://www.googleapis.com/auth/admin.directory.user",
-                    "https://www.googleapis.com/auth/admin.directory.orgunit",
-                ],
-            )
-            .await?;
-
-            let client =
-                chalk_google_sync::client::GoogleAdminClient::new(auth.token(), "my_customer");
-            let engine = chalk_google_sync::sync::GoogleSyncEngine::new(
-                repo.clone(),
-                client,
-                config.google_sync.clone(),
-            );
-
-            engine.run_sync(false).await
-        }
-        .await;
-
-        match result {
-            Ok(summary) => {
-                tracing::info!(
-                    users_created = summary.users_created,
-                    users_updated = summary.users_updated,
-                    users_suspended = summary.users_suspended,
-                    ous_created = summary.ous_created,
-                    "Google sync completed"
-                );
-                // `engine.run_sync` already updates the run row it created
-                // internally; the pre-run row above is harmless duplicate
-                // bookkeeping on the success path. Mark it Completed so the
-                // history doesn't show a stale "running" entry.
-                if let Ok(run) = pre_run {
-                    let _ = repo
-                        .update_google_sync_run(
-                            run.id,
-                            chalk_core::models::google_sync::GoogleSyncRunStatus::Completed,
-                            summary.users_created,
-                            summary.users_updated,
-                            summary.users_suspended,
-                            summary.ous_created,
-                            None,
-                        )
-                        .await;
-                }
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "Google sync failed");
-                if let Ok(run) = pre_run {
-                    let _ = repo
-                        .update_google_sync_run(
-                            run.id,
-                            chalk_core::models::google_sync::GoogleSyncRunStatus::Failed,
-                            0,
-                            0,
-                            0,
-                            0,
-                            Some(&e.to_string()),
-                        )
-                        .await;
-                }
-            }
+        // The same runner the hosted scheduler uses, so the button and the
+        // cron cannot disagree about how a run is recorded.
+        match run_google_sync_for_tenant(repo, &config).await {
+            Ok(()) => tracing::info!("Google sync completed"),
+            Err(e) => tracing::error!(error = %e, "Google sync failed"),
         }
     });
 
@@ -3199,12 +3150,8 @@ async fn sso_partners_create(
     State(state): State<Arc<AppState>>,
     axum::Form(form): axum::Form<SsoPartnerForm>,
 ) -> Redirect {
-    let protocol = match form.protocol.as_str() {
-        "oidc" => chalk_core::models::sso::SsoProtocol::Oidc,
-        "clever_compat" => chalk_core::models::sso::SsoProtocol::CleverCompat,
-        "classlink_compat" => chalk_core::models::sso::SsoProtocol::ClassLinkCompat,
-        _ => chalk_core::models::sso::SsoProtocol::Saml,
-    };
+    let protocol = parse_partner_protocol(&form.protocol)
+        .unwrap_or(chalk_core::models::sso::SsoProtocol::Saml);
 
     // For Clever/ClassLink compat partners the form doesn't expose the OIDC
     // fields, but the upstream `clever_compat::find_partner` lookup keys off
@@ -3371,12 +3318,11 @@ async fn sso_partners_update(
         ));
     }
 
-    let protocol = match form.protocol.as_str() {
-        "oidc" => chalk_core::models::sso::SsoProtocol::Oidc,
-        "clever_compat" => chalk_core::models::sso::SsoProtocol::CleverCompat,
-        "classlink_compat" => chalk_core::models::sso::SsoProtocol::ClassLinkCompat,
-        _ => chalk_core::models::sso::SsoProtocol::Saml,
-    };
+    // A value the form does not offer (a `link` tile has no radio button,
+    // so none is checked and none is sent) keeps the partner's protocol. It
+    // used to fall through to SAML, silently converting a launcher tile.
+    let protocol =
+        parse_partner_protocol(&form.protocol).unwrap_or_else(|| existing.protocol.clone());
 
     // Same compat-credential auto-mint as the create handler: preserve any
     // existing values from the DB if the (hidden) form fields are blank, then
@@ -3431,7 +3377,11 @@ async fn sso_partners_update(
         source: existing.source,
         tenant_id: existing.tenant_id,
         roles,
-        audience: None,
+        // Not on the form, so not the form's to change: an edit used to
+        // reset the audience to None, widening a marketplace app's
+        // section-scoped tile to every student, and to drop a link tile's
+        // destination.
+        audience: existing.audience,
         saml_entity_id: if form.saml_entity_id.is_empty() {
             None
         } else {
@@ -3453,7 +3403,7 @@ async fn sso_partners_update(
             Some(form.oidc_client_secret)
         },
         oidc_redirect_uris: redirect_uris,
-        launch_url: None,
+        launch_url: existing.launch_url,
         created_at: existing.created_at,
         updated_at: chrono::Utc::now(),
     };

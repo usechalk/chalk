@@ -1,0 +1,375 @@
+--------------------------- MODULE ChangeSetLifecycle ---------------------------
+(***************************************************************************)
+(* Diff-preview-then-commit: plan -> preview (strike rows out, discard) ->  *)
+(* commit (claim, apply local items one atom at a time, then Google items  *)
+(* grouped, record every outcome) -> re-arm what failed.                   *)
+(*                                                                         *)
+(* Models: crates/core/src/models/change_set.rs (set and item statuses,    *)
+(* RETRYABLE, the derived display status), crates/core/src/change_plan.rs  *)
+(* (a plan is items, all `pending`, under one set), crates/core/src/       *)
+(* change_commit.rs (claim, the local pass over a page snapshot, the       *)
+(* remote pass, finish, and the re-arm guard), crates/core/src/            *)
+(* remote_write.rs (three outcomes per device, never two),                 *)
+(* crates/console/src/preview.rs (exclude, discard, commit = enqueue),     *)
+(* crates/cli/src/commands/changeset.rs (`retry-failed`).                  *)
+(*                                                                         *)
+(* Concurrency: two console tabs act on any set and any item id (a form    *)
+(* names an item id the server must scope), two commit workers race for   *)
+(* queued jobs, a worker can crash mid-commit leaving the set             *)
+(* `committing`, a device can be deleted under a plan, and the CLI re-arms *)
+(* while a commit may still be live.                                       *)
+(*                                                                         *)
+(* Abstractions: two sets, three items (a local and a Google item in S1,  *)
+(* a local item in S2). Time is one flag per set: is the claim still      *)
+(* inside the liveness window. `writes` counts effects that reached the   *)
+(* asset or Google (an indeterminate outcome counts: it may have landed). *)
+(*                                                                         *)
+(* Properties: at most one live committer per set; a confirmed-applied     *)
+(* item never changes again; a local item is written at most once; a      *)
+(* discarded set is never written; a committed set has no item left       *)
+(* `pending`; a struck-out item is never written while struck out; the    *)
+(* display status says `interrupted` only for a stale claim; and a live   *)
+(* commit always finishes.                                                 *)
+(***************************************************************************)
+\* @covers crates/core/src/models/change_set.rs
+\* @covers crates/core/src/change_plan.rs
+\* @covers crates/core/src/change_commit.rs
+\* @covers crates/core/src/remote_write.rs
+\* @covers crates/console/src/preview.rs
+\* @covers crates/cli/src/commands/changeset.rs
+EXTENDS Naturals, FiniteSets
+
+\* ---- Conformance definitions: literal, and read by the Rust tests --------
+SetStatuses == {"planned", "committing", "committed", "discarded"}
+\* claim, discard, finish, and the human re-arm (from a finished commit, or
+\* from one whose worker is gone).
+SetTransitions == { <<"planned", "committing">>,
+                    <<"planned", "discarded">>,
+                    <<"committing", "committed">>,
+                    <<"committed", "planned">>,
+                    <<"committing", "planned">> }
+ItemStatuses == {"pending", "applied", "failed", "indeterminate", "skipped"}
+\* ChangeSetItemStatus::RETRYABLE: what a re-arm moves back to pending.
+RetryableItemStatuses == {"pending", "failed", "indeterminate"}
+\* ChangeSetItemStatus::is_terminal: never revisited by a commit.
+SettledItemStatuses == {"applied", "skipped"}
+\* change_commit::outcome_status: what each per-device answer records.
+\* `silent` is Google saying nothing about a device: never consent.
+OutcomeStatus == [applied |-> "applied", failed |-> "failed",
+                  indeterminate |-> "indeterminate", silent |-> "indeterminate"]
+DisplayStatuses == {"planned", "committing", "committed", "partial",
+                    "interrupted", "discarded"}
+
+CONSTANTS S1, S2,                          \* change sets
+          LocalA, RemoteA, LocalB,         \* items: S1 local, S1 Google, S2 local
+          Workers,                         \* commit workers
+          MaxQueued, MaxCrashes
+
+Sets        == {S1, S2}
+Items       == {LocalA, RemoteA, LocalB}
+RemoteItems == {RemoteA}
+LocalItems  == Items \ RemoteItems
+Owner(i)    == IF i = LocalB THEN S2 ELSE S1
+ItemsOf(s)  == {i \in Items : Owner(i) = s}
+NoSet       == "none"
+
+VARIABLES
+    set,         \* change_sets.status
+    item,        \* change_set_items.status
+    writes,      \* ghost: effects that reached the asset or Google (saturates at 2)
+    confirmed,   \* ghost: the item has been confirmed applied
+    wroteStruck, \* ghost: something was written to a struck-out item
+    assetGone,   \* the asset row was deleted under the plan (asset_id NULL)
+    claimFresh,  \* the claim is inside the liveness window
+    claimedOnce, \* claimed_at is set: some commit has claimed this set
+    queued,      \* commit jobs waiting per set
+    wpc,         \* worker: idle | local | remote | dead
+    wset,        \* the set a worker claimed
+    snap,        \* the local pass's page snapshot of pending items
+    remote,      \* Google items held back for the grouped remote pass
+    jobRunning,  \* the worker's commit job row is still `running`
+    crashes
+
+vars == <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh,
+          claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
+
+TypeOK ==
+    /\ set \in [Sets -> SetStatuses]
+    /\ item \in [Items -> ItemStatuses]
+    /\ writes \in [Items -> 0..2]
+    /\ confirmed \in [Items -> BOOLEAN]
+    /\ wroteStruck \in BOOLEAN
+    /\ assetGone \in [Items -> BOOLEAN]
+    /\ claimFresh \in [Sets -> BOOLEAN]
+    /\ claimedOnce \in [Sets -> BOOLEAN]
+    /\ queued \in [Sets -> 0..MaxQueued]
+    /\ wpc \in [Workers -> {"idle", "local", "remote", "dead"}]
+    /\ wset \in [Workers -> Sets \cup {NoSet}]
+    /\ snap \in [Workers -> SUBSET Items]
+    /\ remote \in [Workers -> SUBSET Items]
+    /\ jobRunning \in [Workers -> BOOLEAN]
+    /\ crashes \in 0..MaxCrashes
+
+\* plan_change: one set per plan, every item pending.
+Init ==
+    /\ set = [s \in Sets |-> "planned"]
+    /\ item = [i \in Items |-> "pending"]
+    /\ writes = [i \in Items |-> 0]
+    /\ confirmed = [i \in Items |-> FALSE]
+    /\ wroteStruck = FALSE
+    /\ assetGone = [i \in Items |-> FALSE]
+    /\ claimFresh = [s \in Sets |-> FALSE]
+    /\ claimedOnce = [s \in Sets |-> FALSE]
+    /\ queued = [s \in Sets |-> 0]
+    /\ wpc = [w \in Workers |-> "idle"]
+    /\ wset = [w \in Workers |-> NoSet]
+    /\ snap = [w \in Workers |-> {}]
+    /\ remote = [w \in Workers |-> {}]
+    /\ jobRunning = [w \in Workers |-> FALSE]
+    /\ crashes = 0
+
+MoveSet(s, to) ==
+    /\ <<set[s], to>> \in SetTransitions
+    /\ set' = [set EXCEPT ![s] = to]
+
+Inc(n) == IF n >= 2 THEN 2 ELSE n + 1
+
+\* Record one effect on an item that is being written now.
+Write(i) ==
+    /\ writes' = [writes EXCEPT ![i] = Inc(@)]
+    /\ wroteStruck' = (wroteStruck \/ item[i] = "skipped")
+
+Live(w)  == wpc[w] \in {"local", "remote"}
+\* A commit job for s is still `running` in the jobs table: its worker is
+\* alive, or died and has not been swept yet.
+RunningCommitJob(s) == \E w \in Workers : jobRunning[w] /\ wset[w] = s
+
+\* ---- Console tabs (preview.rs) -------------------------------------------
+
+\* exclude_item: one conditional UPDATE -- the item belongs to THIS set, is
+\* still pending, and the set is still planned. The form names any item id.
+Exclude(s, i) ==
+    /\ set[s] = "planned"
+    /\ Owner(i) = s
+    /\ item[i] = "pending"
+    /\ item' = [item EXCEPT ![i] = "skipped"]
+    /\ UNCHANGED <<set, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   queued, wpc, wset, snap, remote, jobRunning, crashes>>
+
+\* discard_change_set: planned AND never claimed. A re-armed set is planned
+\* again but some of it may have landed -- "Discarded. Nothing was changed."
+\* would be false, so it is refused.
+Discard(s) ==
+    /\ ~claimedOnce[s]
+    /\ MoveSet(s, "discarded")
+    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   queued, wpc, wset, snap, remote, jobRunning, crashes>>
+
+\* commit: enqueue a change_set_commit job. Two tabs may both do this.
+Enqueue(s) ==
+    /\ set[s] = "planned"
+    /\ queued[s] < MaxQueued
+    /\ queued' = [queued EXCEPT ![s] = @ + 1]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   wpc, wset, snap, remote, jobRunning, crashes>>
+
+\* ---- The commit worker (change_commit.rs) --------------------------------
+
+\* The job is dequeued and claim_for_commit runs: one conditional UPDATE
+\* planned -> committing, stamping claimed_at. A loser's job is refused.
+\* The local pass then reads a page: its snapshot of what is still pending.
+Claim(w, s) ==
+    /\ wpc[w] = "idle"
+    /\ queued[s] > 0
+    /\ queued' = [queued EXCEPT ![s] = @ - 1]
+    /\ IF set[s] = "planned"
+          THEN /\ MoveSet(s, "committing")
+               /\ claimFresh' = [claimFresh EXCEPT ![s] = TRUE]
+               /\ claimedOnce' = [claimedOnce EXCEPT ![s] = TRUE]
+               /\ wpc' = [wpc EXCEPT ![w] = "local"]
+               /\ wset' = [wset EXCEPT ![w] = s]
+               /\ snap' = [snap EXCEPT ![w] = {i \in ItemsOf(s) : item[i] = "pending"}]
+               /\ jobRunning' = [jobRunning EXCEPT ![w] = TRUE]
+          ELSE UNCHANGED <<set, claimFresh, claimedOnce, wpc, wset, snap, jobRunning>>
+    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, remote, crashes>>
+
+\* apply_one over the snapshot: a Google item is held back; a device whose
+\* asset row is gone is failed with a reason; anything else is the atom
+\* (asset write + audit event + item applied, one transaction).
+ApplyLocal(w, i) ==
+    /\ wpc[w] = "local"
+    /\ i \in snap[w]
+    /\ snap' = [snap EXCEPT ![w] = @ \ {i}]
+    /\ IF i \in RemoteItems
+          THEN /\ remote' = [remote EXCEPT ![w] = @ \cup {i}]
+               /\ UNCHANGED <<item, writes, confirmed, wroteStruck>>
+          ELSE IF assetGone[i]
+                  THEN /\ item' = [item EXCEPT ![i] = "failed"]
+                       /\ UNCHANGED <<writes, confirmed, wroteStruck, remote>>
+                  ELSE /\ item' = [item EXCEPT ![i] = "applied"]
+                       /\ Write(i)
+                       /\ confirmed' = [confirmed EXCEPT ![i] = TRUE]
+                       /\ UNCHANGED remote
+    /\ UNCHANGED <<set, assetGone, claimFresh, claimedOnce, queued, wpc, wset, jobRunning, crashes>>
+
+LocalPassDone(w) ==
+    /\ wpc[w] = "local"
+    /\ snap[w] = {}
+    /\ wpc' = [wpc EXCEPT ![w] = "remote"]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   queued, wset, snap, remote, jobRunning, crashes>>
+
+\* apply_remote: the writer answers per device. `failed` provably did not
+\* change; every other answer may have reached Google.
+RemoteOutcome(w, i, o) ==
+    /\ wpc[w] = "remote"
+    /\ i \in remote[w]
+    /\ remote' = [remote EXCEPT ![w] = @ \ {i}]
+    /\ item' = [item EXCEPT ![i] = OutcomeStatus[o]]
+    /\ IF o = "failed" THEN UNCHANGED <<writes, wroteStruck>> ELSE Write(i)
+    /\ confirmed' = [confirmed EXCEPT ![i] = @ \/ OutcomeStatus[o] = "applied"]
+    /\ UNCHANGED <<set, assetGone, claimFresh, claimedOnce, queued, wpc, wset, snap, jobRunning, crashes>>
+
+\* finish_commit: committing -> committed, conditional on still committing.
+Finish(w) ==
+    LET s == wset[w] IN
+    /\ wpc[w] = "remote"
+    /\ remote[w] = {}
+    /\ IF set[s] = "committing" THEN MoveSet(s, "committed") ELSE UNCHANGED set
+    /\ wpc' = [wpc EXCEPT ![w] = "idle"]
+    /\ wset' = [wset EXCEPT ![w] = NoSet]
+    /\ jobRunning' = [jobRunning EXCEPT ![w] = FALSE]
+    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   queued, snap, remote, crashes>>
+
+\* The process dies mid-commit, or the commit returns a database error: the
+\* set is left `committing`, per-item truth records what landed.
+Crash(w) ==
+    /\ Live(w)
+    /\ crashes < MaxCrashes
+    /\ wpc' = [wpc EXCEPT ![w] = "dead"]
+    /\ snap' = [snap EXCEPT ![w] = {}]
+    /\ remote' = [remote EXCEPT ![w] = {}]
+    /\ crashes' = crashes + 1
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   queued, wset, jobRunning>>
+
+\* The job queue's sweep fails the dead worker's job (JobQueue.tla), and a
+\* fresh process takes its place. The set is NOT resumed: never automatic.
+Recover(w) ==
+    /\ wpc[w] = "dead"
+    /\ wpc' = [wpc EXCEPT ![w] = "idle"]
+    /\ wset' = [wset EXCEPT ![w] = NoSet]
+    /\ jobRunning' = [jobRunning EXCEPT ![w] = FALSE]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   queued, snap, remote, crashes>>
+
+\* ---- The world ------------------------------------------------------------
+
+\* The liveness window since the claim runs out.
+Age(s) ==
+    /\ set[s] = "committing"
+    /\ claimFresh[s]
+    /\ claimFresh' = [claimFresh EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimedOnce, queued,
+                   wpc, wset, snap, remote, jobRunning, crashes>>
+
+\* Someone deletes the device; change_set_items.asset_id goes NULL.
+DeleteAsset(i) ==
+    /\ i \in LocalItems
+    /\ ~assetGone[i]
+    /\ assetGone' = [assetGone EXCEPT ![i] = TRUE]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, claimFresh, claimedOnce, queued,
+                   wpc, wset, snap, remote, jobRunning, crashes>>
+
+\* ---- `chalk devices changeset retry-failed` ------------------------------
+
+\* change_commit::rearm_for_retry: only a set whose status may become
+\* `planned` again (a finished commit, or a stuck `committing` one), and only
+\* when no commit job for it is still running. Then the failed, unknown and
+\* never-attempted items go back to pending and a commit job is queued.
+Rearm(s) ==
+    /\ <<set[s], "planned">> \in SetTransitions
+    /\ ~RunningCommitJob(s)
+    /\ \E i \in ItemsOf(s) : item[i] \in RetryableItemStatuses
+    /\ MoveSet(s, "planned")
+    /\ item' = [i \in Items |->
+                  IF Owner(i) = s /\ item[i] \in RetryableItemStatuses
+                     THEN "pending" ELSE item[i]]
+    /\ queued' = [queued EXCEPT ![s] = IF @ < MaxQueued THEN @ + 1 ELSE @]
+    /\ UNCHANGED <<writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+                   wpc, wset, snap, remote, jobRunning, crashes>>
+
+WorkerStep(w) ==
+    \/ \E s \in Sets : Claim(w, s)
+    \/ \E i \in Items : ApplyLocal(w, i)
+    \/ LocalPassDone(w)
+    \/ \E i \in Items, o \in DOMAIN OutcomeStatus : RemoteOutcome(w, i, o)
+    \/ Finish(w)
+    \/ Recover(w)
+
+Next ==
+    \/ \E s \in Sets : Discard(s) \/ Enqueue(s) \/ Age(s) \/ Rearm(s)
+    \/ \E s \in Sets, i \in Items : Exclude(s, i)
+    \/ \E i \in Items : DeleteAsset(i)
+    \/ \E w \in Workers : WorkerStep(w) \/ Crash(w)
+
+Spec == Init /\ [][Next]_vars /\ \A w \in Workers : WF_vars(WorkerStep(w))
+
+\* ---- The derived display status (ChangeSetProgress::display_status) -------
+
+Unresolved(s) == \E i \in ItemsOf(s) : item[i] \in {"pending", "failed", "indeterminate"}
+
+Display(s) ==
+    CASE set[s] = "planned"    -> "planned"
+      [] set[s] = "discarded"  -> "discarded"
+      [] set[s] = "committing" -> IF claimFresh[s] THEN "committing" ELSE "interrupted"
+      [] set[s] = "committed"  -> IF Unresolved(s) THEN "partial" ELSE "committed"
+
+\* ---- Safety ----------------------------------------------------------------
+
+\* The claim plus the re-arm guard: never two live committers of one set.
+OneCommitterPerSet ==
+    \A s \in Sets : Cardinality({w \in Workers : Live(w) /\ wset[w] = s}) <= 1
+
+\* Audit truth: once confirmed applied, an item stays applied -- no exclude,
+\* outcome or re-arm may overwrite it.
+ConfirmedStaysApplied == \A i \in Items : confirmed[i] => item[i] = "applied"
+
+\* A local item's atom runs once. (A Google item re-armed from
+\* `indeterminate` may be sent again by design: both operations are
+\* idempotent, and the CLI says so before acting.)
+LocalWrittenAtMostOnce == \A i \in LocalItems : writes[i] <= 1
+
+\* The operator's "no" is honoured.
+StruckOutNeverWritten == ~wroteStruck
+
+DiscardedUntouched ==
+    \A s \in Sets : set[s] = "discarded" => \A i \in ItemsOf(s) : writes[i] = 0
+
+\* A commit that ran to completion decided every item it snapshotted.
+CommittedLeavesNothingPending ==
+    \A s \in Sets : set[s] = "committed" => \A i \in ItemsOf(s) : item[i] # "pending"
+
+\* A settled item is never moved by anything.
+SettledItemsStay ==
+    [][\A i \in Items : item[i] \in SettledItemStatuses => item'[i] = item[i]]_vars
+
+DisplayIsKnown == \A s \in Sets : Display(s) \in DisplayStatuses
+
+\* `interrupted` is shown only once the claim (not the plan) is stale.
+InterruptedOnlyWhenStale ==
+    \A s \in Sets : Display(s) = "interrupted" => (set[s] = "committing" /\ ~claimFresh[s])
+
+\* The cfg turns TLC's deadlock check off: once every set is decided and no
+\* job is waiting, nothing is left to do, which is the intended end. This
+\* puts the check back for every other state.
+Quiet == /\ \A w \in Workers : wpc[w] = "idle"
+         /\ \A s \in Sets : queued[s] = 0
+OnlyQuietStops == ~Quiet => ENABLED Next
+
+\* ---- Liveness --------------------------------------------------------------
+
+\* A live commit always runs to the end (or its worker dies).
+LiveCommitsFinish == \A w \in Workers : Live(w) ~> (wpc[w] \in {"idle", "dead"})
+=============================================================================

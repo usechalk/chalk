@@ -103,7 +103,7 @@ VARIABLES
     driver,     \* which driver this behaviour runs on
     pc,         \* [Requests -> {"idle", "read", "done"}]
     op,         \* [Requests -> Ops]
-    snap,       \* [Requests -> Nat \cup BOOLEAN] what the first read saw
+    snap,       \* [Requests -> Nat] what the first read saw (a guard reads 0/1)
     snapVer,    \* [Requests -> Nat] the row version that read saw
     outcome,    \* [Requests -> Outcomes]
     counter,    \* next ticket number
@@ -124,7 +124,7 @@ TypeOK ==
     /\ driver \in Drivers
     /\ pc \in [Requests -> {"idle", "read", "done"}]
     /\ op \in [Requests -> Ops]
-    /\ snap \in [Requests -> Nat \cup BOOLEAN]
+    /\ snap \in [Requests -> Nat]
     /\ snapVer \in [Requests -> Nat]
     /\ outcome \in [Requests -> Outcomes]
     /\ counter \in Nat /\ numbers \in [Requests -> Nat]
@@ -155,7 +155,7 @@ Init ==
 
 Read(o) ==
     CASE Shape[o] = "counter" -> counter
-      [] Shape[o] = "guard"   -> used[o]
+      [] Shape[o] = "guard"   -> IF used[o] THEN 1 ELSE 0
       [] Shape[o] = "budget"  -> consumed[o]
 
 \* Apply operation o for request r, deciding on the value `seen`. When the
@@ -170,7 +170,7 @@ Write(r, o, seen) ==
               /\ outcome' = [outcome EXCEPT ![r] = "won"]
               /\ UNCHANGED <<used, wins, consumed>>
          [] Shape[o] = "guard" ->
-              /\ IF ~seen
+              /\ IF seen = 0
                  THEN /\ used' = [used EXCEPT ![o] = TRUE]
                       /\ wins' = [wins EXCEPT ![o] = @ + 1]
                       /\ outcome' = [outcome EXCEPT ![r] = "won"]
@@ -215,7 +215,6 @@ Complete(r) ==
 
 \* ---- The change-set status machine ----------------------------------------
 
-Allowed(o, from) == <<o, from, CHOOSE t \in CsStatuses : <<o, from, t>> \in CommitTransitions>> \in CommitTransitions
 Target(o, from)  == CHOOSE t \in CsStatuses : <<o, from, t>> \in CommitTransitions
 Movable(o, from) == \E t \in CsStatuses : <<o, from, t>> \in CommitTransitions
 
@@ -289,6 +288,9 @@ NoSpuriousAbort == \A r \in Requests : outcome[r] # "aborted"
 OneCommitLoop ==
     /\ Cardinality({w \in Workers : loop[w] = "alive"}) <= 1
     /\ (\E w \in Workers : loop[w] = "alive") => cs = "committing"
+
+\* A discarded change set is never brought back.
+DiscardedIsFinal == [][cs = "discarded" => cs' = "discarded"]_vars
 
 \* Every request gets its answer.
 RequestsFinish == <>(\A r \in Requests : pc[r] = "done")
