@@ -1863,27 +1863,36 @@ async fn settle_abandoned_sync_run(
     }
 }
 
-/// Mark Failed the Google runs a crashed sync left Running: the runner's
-/// own row and the engine's (the guard means they belong to that crash).
-async fn settle_abandoned_google_runs(repo: &dyn chalk_core::db::repository::ChalkRepository) {
+/// Mark Failed the Google run a crashed sync left Running. The row is the
+/// one the button opened and handed to the worker, so a crash settles
+/// exactly that run, never a sync another process (the CLI's cron) has in
+/// flight. Counts the engine recorded before the crash are kept.
+async fn settle_abandoned_google_run(
+    repo: &dyn chalk_core::db::repository::ChalkRepository,
+    run_id: i64,
+) {
     use chalk_core::models::google_sync::GoogleSyncRunStatus;
-    for run in repo.list_google_sync_runs(2).await.unwrap_or_default() {
-        if run.status == GoogleSyncRunStatus::Running {
-            if let Err(e) = repo
-                .update_google_sync_run(
-                    run.id,
-                    GoogleSyncRunStatus::Failed,
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some("the sync task crashed"),
-                )
-                .await
-            {
-                tracing::error!("could not settle abandoned google run {}: {e}", run.id);
-            }
+    let run = match repo.get_google_sync_run(run_id).await {
+        Ok(Some(run)) if run.status == GoogleSyncRunStatus::Running => run,
+        Ok(_) => return,
+        Err(e) => {
+            tracing::error!("could not read abandoned google run {run_id}: {e}");
+            return;
         }
+    };
+    if let Err(e) = repo
+        .update_google_sync_run(
+            run.id,
+            GoogleSyncRunStatus::Failed,
+            run.users_created,
+            run.users_updated,
+            run.users_suspended,
+            run.ous_created,
+            Some("the sync task crashed"),
+        )
+        .await
+    {
+        tracing::error!("could not settle abandoned google run {}: {e}", run.id);
     }
 }
 
@@ -2075,82 +2084,100 @@ fn full_sync_changeset(
 /// Records a `google_sync_runs` row up front so failures during engine
 /// init (bad service-account key, missing admin_email, etc.) surface in
 /// the History tab as a Failed run rather than vanishing into the logs.
+/// The engine then adopts that same row ([`run_google_sync_on_row`]).
 /// Returns `Ok(())` on engine success and `Err(ChalkError)` otherwise —
 /// the caller can decide whether to propagate.
 pub async fn run_google_sync_for_tenant(
     repo: std::sync::Arc<dyn chalk_core::db::repository::ChalkRepository>,
     config: &chalk_core::config::ChalkConfig,
 ) -> Result<(), chalk_core::error::ChalkError> {
+    let run = repo.create_google_sync_run(false).await?;
+    run_google_sync_on_row(repo, config, run.id).await
+}
+
+/// Run a live Google sync on a row the caller opened with
+/// `create_google_sync_run(false)`. Every outcome lands on that one row.
+///
+/// This runner used to open its row and then call `run_sync`, which opened
+/// a second one; the engine's single-live-run guard then saw the runner's
+/// row as another sync in progress and refused, so every console and
+/// hosted Google sync failed. `run_sync_in` adopts the row instead
+/// (GoogleSyncRunGuard `RefusedOnlyByAnotherRun`).
+async fn run_google_sync_on_row(
+    repo: std::sync::Arc<dyn chalk_core::db::repository::ChalkRepository>,
+    config: &chalk_core::config::ChalkConfig,
+    run_id: i64,
+) -> Result<(), chalk_core::error::ChalkError> {
+    let engine = google_sync_engine(repo.clone(), config).await;
+    drive_google_sync_on_row(repo.as_ref(), engine, run_id).await
+}
+
+/// The engine a console or hosted Google sync runs, built from the tenant's
+/// settings: the service-account key, the admin to impersonate, a token.
+async fn google_sync_engine(
+    repo: std::sync::Arc<dyn chalk_core::db::repository::ChalkRepository>,
+    config: &chalk_core::config::ChalkConfig,
+) -> Result<
+    chalk_google_sync::sync::GoogleSyncEngine<dyn chalk_core::db::repository::ChalkRepository>,
+    chalk_core::error::ChalkError,
+> {
     use chalk_core::error::ChalkError;
+    let key_path = config
+        .google_sync
+        .service_account_key_path
+        .as_deref()
+        .ok_or_else(|| ChalkError::GoogleSync("service_account_key_path not configured".into()))?;
+    let admin_email = config
+        .google_sync
+        .admin_email
+        .as_deref()
+        .ok_or_else(|| ChalkError::GoogleSync("admin_email not configured".into()))?;
+    let auth = chalk_google_sync::auth::GoogleAuth::from_service_account(
+        key_path,
+        admin_email,
+        &[
+            "https://www.googleapis.com/auth/admin.directory.user",
+            "https://www.googleapis.com/auth/admin.directory.orgunit",
+        ],
+    )
+    .await?;
+    let client = chalk_google_sync::client::GoogleAdminClient::new(auth.token(), "my_customer");
+    Ok(chalk_google_sync::sync::GoogleSyncEngine::new(
+        repo,
+        client,
+        config.google_sync.clone(),
+    ))
+}
 
-    let pre_run = repo.create_google_sync_run(false).await;
-
-    // The configuration checks live inside the block whose error marks the
-    // run Failed. They used to `?` out before it, leaving a Running row
-    // behind on every scheduled tick of a half-configured tenant
-    // (ConsoleSyncTrigger `RunsSettle`).
-    let result = async {
-        let key_path = config
-            .google_sync
-            .service_account_key_path
-            .as_deref()
-            .ok_or_else(|| {
-                ChalkError::GoogleSync("service_account_key_path not configured".into())
-            })?;
-        let admin_email = config
-            .google_sync
-            .admin_email
-            .as_deref()
-            .ok_or_else(|| ChalkError::GoogleSync("admin_email not configured".into()))?;
-        let auth = chalk_google_sync::auth::GoogleAuth::from_service_account(
-            key_path,
-            admin_email,
-            &[
-                "https://www.googleapis.com/auth/admin.directory.user",
-                "https://www.googleapis.com/auth/admin.directory.orgunit",
-            ],
-        )
-        .await?;
-        let client = chalk_google_sync::client::GoogleAdminClient::new(auth.token(), "my_customer");
-        let engine = chalk_google_sync::sync::GoogleSyncEngine::new(
-            repo.clone(),
-            client,
-            config.google_sync.clone(),
-        );
-        engine.run_sync(false).await
-    }
-    .await;
-
-    match result {
-        Ok(summary) => {
-            if let Ok(run) = pre_run {
-                let _ = repo
-                    .update_google_sync_run(
-                        run.id,
-                        chalk_core::models::google_sync::GoogleSyncRunStatus::Completed,
-                        summary.users_created,
-                        summary.users_updated,
-                        summary.users_suspended,
-                        summary.ous_created,
-                        None,
-                    )
-                    .await;
-            }
-            Ok(())
-        }
+/// Settle `run_id` with the failure to build the engine, or hand the row to
+/// the engine, which records the rest. Building comes after the row exists,
+/// so a missing setting or bad key marks it Failed: the checks used to `?`
+/// out first, leaving a Running row behind on every scheduled tick of a
+/// half-configured tenant (ConsoleSyncTrigger `RunsSettle`).
+async fn drive_google_sync_on_row(
+    repo: &dyn chalk_core::db::repository::ChalkRepository,
+    engine: Result<
+        chalk_google_sync::sync::GoogleSyncEngine<dyn chalk_core::db::repository::ChalkRepository>,
+        chalk_core::error::ChalkError,
+    >,
+    run_id: i64,
+) -> Result<(), chalk_core::error::ChalkError> {
+    match engine {
+        Ok(engine) => engine.run_sync_in(run_id, false).await.map(|_| ()),
         Err(e) => {
-            if let Ok(run) = pre_run {
-                let _ = repo
-                    .update_google_sync_run(
-                        run.id,
-                        chalk_core::models::google_sync::GoogleSyncRunStatus::Failed,
-                        0,
-                        0,
-                        0,
-                        0,
-                        Some(&e.to_string()),
-                    )
-                    .await;
+            if let Err(record_err) = repo
+                .update_google_sync_run(
+                    run_id,
+                    chalk_core::models::google_sync::GoogleSyncRunStatus::Failed,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(&e.to_string()),
+                )
+                .await
+            {
+                tracing::error!(run_id, error = %record_err, "could not record the failed Google sync run");
             }
             Err(e)
         }
@@ -3157,18 +3184,26 @@ async fn google_sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTe
     tokio::spawn(async move {
         let _guard = guard;
         tracing::info!("Background Google Workspace sync started");
-        // The same runner the hosted scheduler uses, so the button and the
-        // cron cannot disagree about how a run is recorded. Its own task, so
-        // a panic surfaces here and the rows it opened are settled.
+        // The row is opened here, outside the worker, so a panic settles
+        // exactly this run. The worker is the same runner the hosted
+        // scheduler uses, so the button and the cron cannot disagree about
+        // how a run is recorded.
+        let run_id = match repo.create_google_sync_run(false).await {
+            Ok(run) => run.id,
+            Err(e) => {
+                tracing::error!(error = %e, "could not record a Google sync run; not starting");
+                return;
+            }
+        };
         let worker_repo = repo.clone();
         let worker =
-            tokio::spawn(async move { run_google_sync_for_tenant(worker_repo, &config).await });
+            tokio::spawn(async move { run_google_sync_on_row(worker_repo, &config, run_id).await });
         match worker.await {
             Ok(Ok(())) => tracing::info!("Google sync completed"),
             Ok(Err(e)) => tracing::error!(error = %e, "Google sync failed"),
             Err(panicked) => {
                 tracing::error!("Google sync task ended abnormally: {panicked}");
-                settle_abandoned_google_runs(&*repo).await;
+                settle_abandoned_google_run(&*repo, run_id).await;
             }
         }
     });
@@ -6709,6 +6744,78 @@ pub(crate) mod tests {
         let run = sync(&[]).await;
         assert_eq!(run.warning, None);
         assert_eq!(status("u1").await, Status::Active);
+    }
+
+    /// Regression (GoogleSyncRunGuard `RefusedOnlyByAnotherRun`): the
+    /// console runner opened its row, then the engine opened a second one
+    /// and refused because of the first, so every "Sync to Google" click
+    /// and every hosted scheduled run failed as "still running". The engine
+    /// now runs on the runner's row: one row, Completed.
+    #[tokio::test]
+    async fn a_console_google_sync_runs_on_the_row_it_opened() {
+        use chalk_core::models::google_sync::GoogleSyncRunStatus;
+        let state = test_state().await;
+        let mut google = state.config.google_sync.clone();
+        google.workspace_domain = Some("example.org".into());
+        // Empty roster, so nothing is sent: an unreachable API proves it.
+        let client = chalk_google_sync::client::GoogleAdminClient::new("t", "my_customer")
+            .with_base_url("http://127.0.0.1:9");
+        let engine =
+            chalk_google_sync::sync::GoogleSyncEngine::new(state.repo.clone(), client, google);
+        let run = state.repo.create_google_sync_run(false).await.unwrap();
+
+        drive_google_sync_on_row(state.repo.as_ref(), Ok(engine), run.id)
+            .await
+            .expect("a run is never refused because of its own row");
+
+        let runs = state.repo.list_google_sync_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 1, "one row per run: {runs:?}");
+        assert_eq!(runs[0].id, run.id);
+        assert_eq!(runs[0].status, GoogleSyncRunStatus::Completed);
+    }
+
+    /// A tenant missing a Google setting gets one Failed row that says
+    /// which, in the History tab.
+    #[tokio::test]
+    async fn a_half_configured_google_sync_records_one_failed_row() {
+        use chalk_core::models::google_sync::GoogleSyncRunStatus;
+        let state = test_state().await;
+        let mut config = state.config.clone();
+        config.google_sync.service_account_key_path = None;
+        let err = run_google_sync_for_tenant(state.repo.clone(), &config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("service_account_key_path"), "{err}");
+
+        let runs = state.repo.list_google_sync_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].status, GoogleSyncRunStatus::Failed);
+        assert!(runs[0]
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("service_account_key_path"));
+    }
+
+    /// A crashed button task settles the row it opened and leaves another
+    /// process's live run alone (it used to fail the latest two Running
+    /// rows, whoever owned them).
+    #[tokio::test]
+    async fn a_crashed_google_sync_settles_only_its_own_row() {
+        use chalk_core::models::google_sync::GoogleSyncRunStatus;
+        let state = test_state().await;
+        let cron = state.repo.create_google_sync_run(false).await.unwrap();
+        let ours = state.repo.create_google_sync_run(false).await.unwrap();
+
+        settle_abandoned_google_run(state.repo.as_ref(), ours.id).await;
+
+        let status = |id| {
+            let repo = state.repo.clone();
+            async move { repo.get_google_sync_run(id).await.unwrap().unwrap().status }
+        };
+        assert_eq!(status(ours.id).await, GoogleSyncRunStatus::Failed);
+        assert_eq!(status(cron.id).await, GoogleSyncRunStatus::Running);
     }
 
     /// Regression: the Google and AD "sync now" buttons had no in-flight
