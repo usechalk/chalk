@@ -1,25 +1,30 @@
 //! ClassLink-compatible OAuth2 endpoints for Chalk IDP.
 //!
 //! Implements a ClassLink-compatible OAuth2 flow with user info endpoint.
-//! This module is self-contained and exposes an Axum router that can
-//! be nested under `/idp/classlink/` in the main IDP router.
+//! This module is self-contained and exposes an Axum router that is merged
+//! at the server root, where ClassLink's own paths live.
 
 use std::sync::Arc;
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Form, Json, Router,
 };
 
-use crate::compat_common::{extract_client_credentials, extract_cookie, generate_random_hex};
+use crate::compat_common::{
+    append_query, authorize_decision, client_secret_matches, extract_client_credentials,
+    find_client, generate_random_hex, issue_access_token, mint_authorization_code,
+    redeem_authorization_code, resolve_bearer, AuthorizeDecision, ACCESS_TOKEN_TTL_SECS,
+    GRANT_TYPE_AUTHORIZATION_CODE,
+};
 use chalk_core::db::repository::ChalkRepository;
 use chalk_core::error::ChalkError;
 use chalk_core::models::common::RoleType;
-use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoProtocol};
-use chrono::{Duration, Utc};
+use chalk_core::models::sso::{SsoPartner, SsoProtocol};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 /// Shared state for ClassLink-compatible routes.
@@ -48,13 +53,15 @@ impl ClassLinkCompatState {
 
     /// Find a ClassLink-compatible partner by client_id.
     fn find_partner(&self, client_id: &str) -> Option<&SsoPartner> {
-        self.partners.iter().find(|p| {
-            p.protocol == SsoProtocol::ClassLinkCompat
-                && p.enabled
-                && p.oidc_client_id.as_deref() == Some(client_id)
-        })
+        find_client(&self.partners, SsoProtocol::ClassLinkCompat, client_id)
     }
 }
+
+/// Where this router serves its endpoints. It is merged at the server root,
+/// so these are also the public paths (ClassLink's own).
+const AUTHORIZE_PATH: &str = "/oauth2/v2/auth";
+const TOKEN_PATH: &str = "/oauth2/v2/token";
+const MY_INFO_PATH: &str = "/v2/my/info";
 
 // -- Authorization Endpoint (GET) --
 
@@ -91,80 +98,57 @@ async fn classlink_authorize(
         return Err(ClassLinkError::bad_request("invalid redirect_uri"));
     }
 
-    // Check for portal session cookie
-    let session_id = extract_cookie(&headers, "chalk_portal");
-    let portal_session = if let Some(sid) = session_id {
-        state
-            .repo
-            .get_portal_session(&sid)
-            .await
-            .map_err(classlink_db_err)?
-    } else {
-        None
-    };
+    let decision = authorize_decision(state.repo.as_ref(), &headers, partner, Utc::now())
+        .await
+        .map_err(classlink_db_err)?;
 
-    // Filter out expired sessions
-    let portal_session = portal_session.filter(|s| s.expires_at > Utc::now());
-
-    match portal_session {
-        None => {
+    match decision {
+        AuthorizeDecision::Login => {
             // Redirect to login, preserving all params
             let return_path = build_authorize_return_url(&state.public_url, &params);
             let login_url = format!("/idp/login?redirect={}", urlencoding::encode(&return_path));
             Ok(Redirect::temporary(&login_url).into_response())
         }
-        Some(session) => {
+        AuthorizeDecision::Denied => Ok(Redirect::temporary(&append_query(
+            &params.redirect_uri,
+            &[
+                ("error", "access_denied"),
+                ("state", params.state.as_deref().unwrap_or("")),
+            ],
+        ))
+        .into_response()),
+        AuthorizeDecision::Granted(user) => {
             // Instant SSO — no consent page. Generate auth code and redirect.
-            let code = generate_random_hex(32);
-            let now = Utc::now();
-
-            let oidc_code = OidcAuthorizationCode {
-                code: code.clone(),
-                client_id: params.client_id,
-                user_sourced_id: session.user_sourced_id,
-                redirect_uri: params.redirect_uri.clone(),
-                scope: params.scope,
-                nonce: None,
-                created_at: now,
-                expires_at: now + Duration::minutes(10),
-            };
-
-            state
-                .repo
-                .create_oidc_code(&oidc_code)
-                .await
-                .map_err(classlink_db_err)?;
-
-            // Redirect with code and state
-            let mut redirect_url = format!(
-                "{}?code={}",
-                params.redirect_uri,
-                urlencoding::encode(&code)
-            );
-            if let Some(ref s) = params.state {
-                if !s.is_empty() {
-                    redirect_url.push_str(&format!("&state={}", urlencoding::encode(s)));
-                }
-            }
-
-            Ok(Redirect::temporary(&redirect_url).into_response())
+            let url = mint_authorization_code(
+                state.repo.as_ref(),
+                generate_random_hex(32),
+                &params.client_id,
+                &user.sourced_id,
+                &params.redirect_uri,
+                &params.scope,
+                None,
+                params.state.as_deref(),
+                Utc::now(),
+            )
+            .await
+            .map_err(classlink_db_err)?;
+            Ok(Redirect::temporary(&url).into_response())
         }
     }
 }
 
 fn build_authorize_return_url(public_url: &str, params: &AuthorizeParams) -> String {
-    let mut url = format!(
-        "{}/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type={}&scope={}",
-        public_url,
-        urlencoding::encode(&params.client_id),
-        urlencoding::encode(&params.redirect_uri),
-        urlencoding::encode(&params.response_type),
-        urlencoding::encode(&params.scope),
-    );
-    if let Some(ref s) = params.state {
-        url.push_str(&format!("&state={}", urlencoding::encode(s)));
-    }
-    url
+    let base = format!("{public_url}{AUTHORIZE_PATH}");
+    append_query(
+        &base,
+        &[
+            ("client_id", &params.client_id),
+            ("redirect_uri", &params.redirect_uri),
+            ("response_type", &params.response_type),
+            ("scope", &params.scope),
+            ("state", params.state.as_deref().unwrap_or("")),
+        ],
+    )
 }
 
 // -- Token Endpoint --
@@ -192,98 +176,56 @@ async fn classlink_token(
     headers: HeaderMap,
     Form(form): Form<TokenRequest>,
 ) -> Result<Json<TokenResponse>, ClassLinkError> {
-    if form.grant_type != "authorization_code" {
+    if form.grant_type != GRANT_TYPE_AUTHORIZATION_CODE {
         return Err(ClassLinkError::token_error(
             "unsupported_grant_type",
             "only authorization_code is supported",
         ));
     }
 
-    // Extract client credentials
+    // Authenticate the client before the code is touched.
     let (client_id, client_secret) = extract_client_credentials(
         &headers,
         form.client_id.as_deref(),
         form.client_secret.as_deref(),
     )
     .ok_or_else(|| ClassLinkError::token_error("invalid_client", "client credentials required"))?;
-
-    // Look up the authorization code
-    let oidc_code = state
-        .repo
-        .get_oidc_code(&form.code)
-        .await
-        .map_err(classlink_db_err)?
-        .ok_or_else(|| {
-            ClassLinkError::token_error("invalid_grant", "authorization code not found")
-        })?;
-
-    // Validate code hasn't expired
-    if oidc_code.expires_at < Utc::now() {
-        return Err(ClassLinkError::token_error(
-            "invalid_grant",
-            "authorization code expired",
-        ));
-    }
-
-    // Validate client_id matches
-    if oidc_code.client_id != client_id {
-        return Err(ClassLinkError::token_error(
-            "invalid_grant",
-            "client_id mismatch",
-        ));
-    }
-
-    // Validate client_secret
     let partner = state
         .find_partner(&client_id)
         .ok_or_else(|| ClassLinkError::token_error("invalid_client", "unknown client_id"))?;
-
-    if partner.oidc_client_secret.as_deref() != Some(&client_secret) {
+    if !client_secret_matches(partner, &client_secret) {
         return Err(ClassLinkError::token_error(
             "invalid_client",
             "invalid client_secret",
         ));
     }
 
-    // Validate redirect_uri
-    if oidc_code.redirect_uri != form.redirect_uri {
-        return Err(ClassLinkError::token_error(
-            "invalid_grant",
-            "redirect_uri mismatch",
-        ));
-    }
-
-    // Delete the code (single use) — after all validations pass
-    state
-        .repo
-        .delete_oidc_code(&form.code)
-        .await
-        .map_err(classlink_db_err)?;
-
-    // Generate access token and store it
     let now = Utc::now();
-    let access_token = generate_random_hex(64);
-    let access_code = OidcAuthorizationCode {
-        code: access_token.clone(),
-        client_id,
-        user_sourced_id: oidc_code.user_sourced_id,
-        redirect_uri: String::new(),
-        scope: format!("access_token {}", oidc_code.scope),
-        nonce: None,
-        created_at: now,
-        expires_at: now + Duration::hours(1),
-    };
+    let oidc_code = redeem_authorization_code(
+        state.repo.as_ref(),
+        &form.code,
+        &client_id,
+        &form.redirect_uri,
+        now,
+    )
+    .await
+    .map_err(classlink_db_err)?
+    .map_err(|r| ClassLinkError::token_error("invalid_grant", r.description()))?;
 
-    state
-        .repo
-        .create_oidc_code(&access_code)
-        .await
-        .map_err(classlink_db_err)?;
+    let access = issue_access_token(
+        state.repo.as_ref(),
+        &client_id,
+        &oidc_code.user_sourced_id,
+        &oidc_code.scope,
+        now,
+    )
+    .await
+    .map_err(classlink_db_err)?;
 
     Ok(Json(TokenResponse {
-        access_token,
+        access_token: access.token,
         token_type: "Bearer".to_string(),
-        expires_in: 3600,
+        expires_in: ACCESS_TOKEN_TTL_SECS,
     }))
 }
 
@@ -345,30 +287,12 @@ async fn classlink_my_info(
     State(state): State<Arc<ClassLinkCompatState>>,
     headers: HeaderMap,
 ) -> Result<Json<ClassLinkUserInfo>, ClassLinkError> {
-    // Extract Bearer token
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or_else(|| ClassLinkError::unauthorized("Bearer token required"))?;
-
-    // Look up the access token
-    let token_record = state
-        .repo
-        .get_oidc_code(bearer)
-        .await
-        .map_err(classlink_db_err)?
-        .ok_or_else(|| ClassLinkError::unauthorized("invalid access token"))?;
-
-    // Verify it's an access token
-    if !token_record.scope.starts_with("access_token") {
-        return Err(ClassLinkError::unauthorized("invalid access token"));
-    }
-
-    // Check expiry
-    if token_record.expires_at < Utc::now() {
-        return Err(ClassLinkError::unauthorized("access token expired"));
-    }
+    let token_record = resolve_bearer(state.repo.as_ref(), &headers, Utc::now(), |client| {
+        state.find_partner(client).is_some()
+    })
+    .await
+    .map_err(classlink_db_err)?
+    .map_err(|r| ClassLinkError::unauthorized(r.description()))?;
 
     // Look up user
     let user = state
@@ -432,33 +356,13 @@ async fn classlink_my_info(
 
 // -- Router --
 
-/// Build the ClassLink-compatible router. Mount at `/idp/classlink`.
+/// Build the ClassLink-compatible router. Merged at the server root.
 pub fn classlink_compat_router(state: Arc<ClassLinkCompatState>) -> Router {
     Router::new()
-        .route("/oauth2/v2/auth", get(classlink_authorize))
-        .route("/oauth2/v2/token", post(classlink_token))
-        .route("/v2/my/info", get(classlink_my_info))
+        .route(AUTHORIZE_PATH, get(classlink_authorize))
+        .route(TOKEN_PATH, post(classlink_token))
+        .route(MY_INFO_PATH, get(classlink_my_info))
         .with_state(state)
-}
-
-// -- Helpers --
-
-/// URL-encoding helper (minimal, self-contained).
-mod urlencoding {
-    pub fn encode(input: &str) -> String {
-        let mut result = String::with_capacity(input.len() * 3);
-        for byte in input.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    result.push(byte as char);
-                }
-                _ => {
-                    result.push_str(&format!("%{:02X}", byte));
-                }
-            }
-        }
-        result
-    }
 }
 
 // -- Error types --
