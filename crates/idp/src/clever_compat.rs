@@ -1114,9 +1114,11 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use chalk_core::db::repository::OidcCodeRepository;
+    use base64::Engine;
+    use chalk_core::db::repository::{AccessTokenRepository, OidcCodeRepository};
     use chalk_core::db::sqlite::SqliteRepository;
-    use chalk_core::models::sso::{SsoPartner, SsoPartnerSource, SsoProtocol};
+    use chalk_core::models::access_token::AccessToken;
+    use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol};
     use chrono::Utc;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use tower::ServiceExt;
@@ -1226,20 +1228,21 @@ mod tests {
     }
 
     async fn create_access_token(repo: &SqliteRepository) -> String {
-        let now = Utc::now();
-        let access_token = "test-access-token-123abc";
-        let access_code = OidcAuthorizationCode {
-            code: access_token.to_string(),
-            client_id: "test-clever-client".to_string(),
-            user_sourced_id: "user-1".to_string(),
-            redirect_uri: String::new(),
-            scope: "access_token openid".to_string(),
-            nonce: None,
-            created_at: now,
-            expires_at: now + Duration::hours(1),
-        };
-        repo.create_oidc_code(&access_code).await.unwrap();
-        access_token.to_string()
+        token_for(repo, "test-access-token-123abc", "test-clever-client", "user-1").await
+    }
+
+    async fn token_for(repo: &SqliteRepository, token: &str, client: &str, user: &str) -> String {
+        repo.create_access_token(&AccessToken::issue(
+            token.to_string(),
+            client,
+            user,
+            "openid",
+            Utc::now(),
+            3600,
+        ))
+        .await
+        .unwrap();
+        token.to_string()
     }
 
     #[tokio::test]
@@ -1773,5 +1776,374 @@ mod tests {
         // Same key, different encoding -> identical JWK modulus / exponent.
         assert_eq!(jwk1["n"], jwk8["n"]);
         assert_eq!(jwk1["e"], jwk8["e"]);
+    }
+
+    // -- Scoping regressions --
+
+    use chalk_core::db::repository::{
+        ClassRepository, CourseRepository, EnrollmentRepository, ExternalIdRepository,
+        OrgRepository, UserRepository,
+    };
+    use chalk_core::models::class::Class;
+    use chalk_core::models::common::{ClassType, OrgType};
+    use chalk_core::models::course::Course;
+    use chalk_core::models::org::Org;
+
+    fn person(id: &str, role: RoleType) -> User {
+        User {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: id.to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: id.to_string(),
+            family_name: "X".to_string(),
+            middle_name: None,
+            role,
+            identifier: None,
+            email: Some(format!("{id}@school.edu")),
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["org-1".to_string()],
+            grades: vec![],
+        }
+    }
+
+    fn enrollment(id: &str, user: &str, class: &str, role: EnrollmentRole) -> Enrollment {
+        Enrollment {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            user: user.to_string(),
+            class: class.to_string(),
+            school: "org-1".to_string(),
+            role,
+            primary: None,
+            begin_date: None,
+            end_date: None,
+        }
+    }
+
+    /// A teacher, their student, a stranger in another class, each with a
+    /// Clever id and a token issued to the Clever partner.
+    async fn roster() -> Arc<CleverCompatState> {
+        let repo = test_repo().await;
+        repo.upsert_org(&Org {
+            sourced_id: "org-1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: "School".to_string(),
+            org_type: OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+        repo.upsert_course(&Course {
+            sourced_id: "course-1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            title: "Course".to_string(),
+            school_year: None,
+            course_code: None,
+            org: "org-1".to_string(),
+            grades: vec![],
+            subjects: vec![],
+        })
+        .await
+        .unwrap();
+        for class in ["class-a", "class-b"] {
+            repo.upsert_class(&Class {
+                sourced_id: class.to_string(),
+                status: Status::Active,
+                date_last_modified: Utc::now(),
+                metadata: None,
+                title: class.to_string(),
+                class_code: None,
+                class_type: ClassType::Scheduled,
+                location: None,
+                grades: vec![],
+                subjects: vec![],
+                course: "course-1".to_string(),
+                school: "org-1".to_string(),
+                terms: vec![],
+                periods: vec![],
+            })
+            .await
+            .unwrap();
+        }
+        for (id, role) in [
+            ("teacher", RoleType::Teacher),
+            ("student", RoleType::Student),
+            ("stranger", RoleType::Student),
+        ] {
+            repo.upsert_user(&person(id, role)).await.unwrap();
+            let mut ids = serde_json::Map::new();
+            ids.insert(
+                CLEVER_ID_KEY.to_string(),
+                serde_json::Value::String(format!("cid-{id}")),
+            );
+            repo.set_external_ids(id, &ids).await.unwrap();
+            token_for(&repo, &format!("tok-{id}"), "test-clever-client", id).await;
+        }
+        for e in [
+            enrollment("e1", "teacher", "class-a", EnrollmentRole::Teacher),
+            enrollment("e2", "student", "class-a", EnrollmentRole::Student),
+            enrollment("e3", "stranger", "class-b", EnrollmentRole::Student),
+        ] {
+            repo.upsert_enrollment(&e).await.unwrap();
+        }
+        // No id_token is signed here; skip the slow RSA key generation.
+        test_state(repo, vec![])
+    }
+
+    async fn get(state: &Arc<CleverCompatState>, token: &str, uri: &str) -> (StatusCode, serde_json::Value) {
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[test]
+    fn conforms_to_tla_clever_classlink_compat() {
+        let spec = chalk_formal::Spec::load("CleverClassLinkCompat");
+        spec.assert_mapping(
+            "CleverReadable",
+            CleverResource::ALL,
+            |r| r.as_str(),
+            |r| {
+                chalk_formal::Value::Set(
+                    Relation::ALL
+                        .iter()
+                        .filter(|rel| r.readable_by(**rel))
+                        .map(|rel| chalk_formal::Value::from(rel.as_str()))
+                        .collect(),
+                )
+            },
+        );
+        // ClassLink's /v2/my/info resolves only the token's own user.
+        spec.assert_strings("ClassLinkReadable", [Relation::SelfUser.as_str()]);
+        spec.assert_value("CleverIdKey", CLEVER_ID_KEY);
+        spec.assert_int("CleverIdHexLength", CLEVER_ID_HEX_LEN as i64);
+        assert_eq!(derive_clever_id("u").len(), CLEVER_ID_HEX_LEN);
+    }
+
+    /// Any valid token used to read any user. Now: yourself, or (for the
+    /// record only) a teacher/student you share a class with; anyone else is
+    /// a 404, the same answer as for an id that names nobody.
+    #[tokio::test]
+    async fn a_token_reads_only_itself_and_related_users() {
+        let state = roster().await;
+        let (s, _) = get(&state, "tok-student", "/v3.0/users/cid-stranger").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "a stranger's record");
+        let (s, _) = get(&state, "tok-student", "/v3.0/users/cid-stranger/sections").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "a stranger's sections");
+        let (s, body) = get(&state, "tok-student", "/v3.0/users/cid-teacher").await;
+        assert_eq!(s, StatusCode::OK, "their own teacher: {body}");
+        let (s, _) = get(&state, "tok-teacher", "/v3.0/users/cid-student").await;
+        assert_eq!(s, StatusCode::OK, "their own student");
+        let (s, _) = get(&state, "tok-teacher", "/v3.0/users/cid-stranger").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "someone else's student");
+        // Related users see each other's record, not what hangs off it.
+        let (s, _) = get(&state, "tok-student", "/v3.0/users/cid-teacher/mystudents").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "the teacher's roster");
+        let (s, _) = get(&state, "tok-teacher", "/v3.0/users/cid-student/schools").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    /// The listings are "my teachers" for a student and "my students" for a
+    /// teacher, active enrollments only, never the caller themself; and
+    /// every id they hand out resolves with the same token.
+    #[tokio::test]
+    async fn listings_return_related_users_whose_links_resolve() {
+        let state = roster().await;
+        let (s, body) = get(&state, "tok-student", "/v3.0/users/cid-student/myteachers").await;
+        assert_eq!(s, StatusCode::OK);
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["data"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cid-teacher"]);
+        for id in ids {
+            let (s, _) = get(&state, "tok-student", &format!("/v3.0/users/{id}")).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let (_, body) = get(&state, "tok-teacher", "/v3.0/users/cid-teacher/mystudents").await;
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["data"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cid-student"], "not the stranger, not the teacher");
+        // A student has no students: classmates are not listed.
+        let (_, body) = get(&state, "tok-student", "/v3.0/users/cid-student/mystudents").await;
+        assert!(body["data"].as_array().unwrap().is_empty());
+    }
+
+    /// A token issued to an OIDC client, or to a Clever partner since
+    /// disabled, is not a Clever API credential.
+    #[tokio::test]
+    async fn api_refuses_tokens_of_other_protocols_and_disabled_partners() {
+        let repo = test_repo().await;
+        create_test_user(&repo).await;
+        token_for(&repo, "oidc-tok", "some-oidc-client", "user-1").await;
+        token_for(&repo, "off-tok", "off-clever-client", "user-1").await;
+        let mut oidc = test_partner();
+        oidc.protocol = SsoProtocol::Oidc;
+        oidc.oidc_client_id = Some("some-oidc-client".to_string());
+        let mut off = test_partner();
+        off.enabled = false;
+        off.oidc_client_id = Some("off-clever-client".to_string());
+        let state = Arc::new(CleverCompatState {
+            repo: Arc::new(repo),
+            partners: vec![test_partner(), oidc, off],
+            signing_key: vec![],
+            public_url: "https://chalk.school.edu".to_string(),
+            district_id: "district-001".to_string(),
+            district_name: "D".to_string(),
+        });
+        for tok in ["oidc-tok", "off-tok"] {
+            for uri in ["/v3.0/me", "/userinfo"] {
+                let (s, _) = get(&state, tok, uri).await;
+                assert_eq!(s, StatusCode::UNAUTHORIZED, "{tok} {uri}");
+            }
+        }
+    }
+
+    /// Two requests minting a user's Clever id at once used to write two
+    /// different random ids, leaving the first caller's naming nobody. The id
+    /// is derived from the sourcedId now, so racing mints agree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_minting_hands_out_one_stable_id() {
+        let repo = test_repo().await;
+        create_test_user(&repo).await;
+        let token = create_access_token(&repo).await;
+        let state = test_state(repo, vec![]);
+        let (a, b) = tokio::join!(get(&state, &token, "/v3.0/me"), get(&state, &token, "/v3.1/me"));
+        let id_a = a.1["data"]["id"].as_str().unwrap().to_string();
+        let id_b = b.1["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(id_a, id_b);
+        assert_eq!(id_a, derive_clever_id("user-1"));
+        let (s, _) = get(&state, &token, &format!("/v3.0/users/{id_a}")).await;
+        assert_eq!(s, StatusCode::OK, "the handed-out id resolves");
+        assert_ne!(derive_clever_id("user-1"), derive_clever_id("user-2"));
+    }
+
+    /// The router is merged at the server root; every endpoint the discovery
+    /// document advertises must be one it serves. It used to advertise
+    /// `/idp/clever/...`, where nothing is mounted, and sent a user who had to
+    /// log in first back to `/idp/clever/oauth/authorize`, a 404.
+    #[tokio::test]
+    async fn discovery_endpoints_and_the_login_return_url_are_served() {
+        let state = test_state(test_repo().await, vec![]);
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/oauth/authorize?client_id=test-clever-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fclever%2Fcallback")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login = resp.headers()["location"].to_str().unwrap().to_string();
+        let return_url = urlencoding::decode(login.split("redirect=").nth(1).unwrap())
+            .unwrap()
+            .into_owned();
+        let mut urls: Vec<(String, &str)> = ["authorization_endpoint", "userinfo_endpoint", "jwks_uri"]
+            .iter()
+            .map(|k| (doc[*k].as_str().unwrap().to_string(), "GET"))
+            .collect();
+        urls.push((doc["token_endpoint"].as_str().unwrap().to_string(), "POST"));
+        urls.push((return_url, "GET"));
+        for (url, method) in urls {
+            let path = url
+                .strip_prefix("https://chalk.school.edu")
+                .unwrap_or_else(|| panic!("{url} is not on this server"));
+            let resp = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+        }
+    }
+
+    /// The token endpoint used to check a code and delete it afterwards, so
+    /// two requests could both pass the checks; the second now fails.
+    #[tokio::test]
+    async fn a_clever_code_is_single_use() {
+        let repo = test_repo().await;
+        create_test_user(&repo).await;
+        let now = Utc::now();
+        repo.create_oidc_code(&OidcAuthorizationCode {
+            code: "c1".to_string(),
+            client_id: "test-clever-client".to_string(),
+            user_sourced_id: "user-1".to_string(),
+            redirect_uri: "https://app.example.com/clever/callback".to_string(),
+            scope: "openid".to_string(),
+            nonce: None,
+            created_at: now,
+            expires_at: now + Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+        let state = test_state(repo, test_signing_key());
+        let body = "grant_type=authorization_code&code=c1&redirect_uri=https%3A%2F%2Fapp.example.com%2Fclever%2Fcallback&client_id=test-clever-client&client_secret=test-clever-secret";
+        let mut statuses = vec![];
+        for _ in 0..2 {
+            let resp = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/oauth/tokens")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            statuses.push(resp.status());
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
     }
 }

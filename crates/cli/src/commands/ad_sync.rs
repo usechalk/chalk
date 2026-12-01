@@ -5,6 +5,7 @@ use chalk_core::config::ChalkConfig;
 use chalk_core::db::repository::{AdSyncRunRepository, AdSyncStateRepository};
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
+use chalk_core::models::ad_sync::AdSyncUserState;
 use tracing::info;
 
 use super::common;
@@ -90,25 +91,49 @@ pub async fn run(
     // Export passwords as CSV if requested
     if export_passwords {
         let states = repo.list_ad_sync_states().await?;
-        let has_passwords = states.iter().any(|s| s.initial_password.is_some());
-        if has_passwords {
-            println!();
-            println!("sourced_id,sam_account_name,password");
-            for state in &states {
-                if let Some(ref pw) = state.initial_password {
-                    println!(
-                        "{},{},{}",
-                        state.user_sourced_id, state.ad_sam_account_name, pw
-                    );
-                }
-            }
-        } else {
-            println!();
-            println!("No initial passwords found in sync state.");
+        println!();
+        match password_export_csv(&states) {
+            Some(csv) => print!("{csv}"),
+            None => println!("No initial passwords found in sync state."),
         }
     }
 
     Ok(())
+}
+
+/// The `--export-passwords` CSV: one row per account with an initial
+/// password, or `None` when there are none. Fields are quoted per RFC 4180
+/// when they need it: a pattern like `{lastName}{birthYear}` puts the
+/// family name in the password, and "Hill, Jr." used to split the row into
+/// an extra column (a quote broke it the same way).
+fn password_export_csv(states: &[AdSyncUserState]) -> Option<String> {
+    let rows: Vec<String> = states
+        .iter()
+        .filter_map(|state| {
+            let pw = state.initial_password.as_deref()?;
+            Some(format!(
+                "{},{},{}\n",
+                csv_field(&state.user_sourced_id),
+                csv_field(&state.ad_sam_account_name),
+                csv_field(pw)
+            ))
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "sourced_id,sam_account_name,password\n{}",
+        rows.concat()
+    ))
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 async fn show_status(repo: &SqliteRepository) -> anyhow::Result<()> {
@@ -166,5 +191,43 @@ mod tests {
     async fn ad_sync_requires_config_file() {
         let result = run("/nonexistent/chalk.toml", true, false, false, false, false).await;
         assert!(result.is_err());
+    }
+
+    fn state(id: &str, password: Option<&str>) -> AdSyncUserState {
+        let now = chrono::Utc::now();
+        AdSyncUserState {
+            user_sourced_id: id.into(),
+            ad_dn: format!("CN={id},DC=x"),
+            ad_sam_account_name: format!("sam-{id}"),
+            ad_upn: None,
+            ad_ou: "DC=x".into(),
+            field_hash: String::new(),
+            sync_status: chalk_core::models::ad_sync::AdSyncStatus::Synced,
+            initial_password: password.map(str::to_string),
+            last_synced_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Regression: passwords were printed unquoted, so one containing a
+    /// comma or a quote (a family name in the pattern) broke its row.
+    #[test]
+    fn the_password_export_is_valid_csv() {
+        let csv = password_export_csv(&[
+            state("u1", Some("Plain2010!")),
+            state("u2", None),
+            state("u3", Some("Hill, Jr.2011")),
+            state("u4", Some("O\"Brien")),
+        ])
+        .unwrap();
+        assert_eq!(
+            csv,
+            "sourced_id,sam_account_name,password\n\
+             u1,sam-u1,Plain2010!\n\
+             u3,sam-u3,\"Hill, Jr.2011\"\n\
+             u4,sam-u4,\"O\"\"Brien\"\n"
+        );
+        assert_eq!(password_export_csv(&[state("u2", None)]), None);
     }
 }

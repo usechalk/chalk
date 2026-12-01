@@ -604,7 +604,10 @@ mod tests {
         let out = SkywardMapper::normalize(raw).unwrap();
         let ids: Vec<&str> = out.users.iter().map(|u| u.sourced_id.as_str()).collect();
         assert_eq!(ids, vec!["kid-1", "parent-1"]);
-        assert!(out.users[1].agents.is_empty(), "agent ref to the dropped user removed");
+        assert!(
+            out.users[1].agents.is_empty(),
+            "agent ref to the dropped user removed"
+        );
         let enrolled: Vec<&str> = out.enrollments.iter().map(|e| e.user.as_str()).collect();
         assert_eq!(enrolled, vec!["kid-1"]);
     }

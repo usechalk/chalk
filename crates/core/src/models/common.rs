@@ -341,7 +341,11 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            (enrollment.user.as_str(), enrollment.class.as_str(), enrollment.school.as_str()),
+            (
+                enrollment.user.as_str(),
+                enrollment.class.as_str(),
+                enrollment.school.as_str()
+            ),
             ("u1", "c1", "s1")
         );
         assert_eq!(enrollment.primary, Some(false));
@@ -353,7 +357,10 @@ mod tests {
             "school": guid("s1", "org"), "terms": [guid("t1", "academicSession")]
         }))
         .unwrap();
-        assert_eq!((class.course.as_str(), class.terms.clone()), ("k1", vec!["t1".to_string()]));
+        assert_eq!(
+            (class.course.as_str(), class.terms.clone()),
+            ("k1", vec!["t1".to_string()])
+        );
 
         let org: crate::models::org::Org = serde_json::from_value(serde_json::json!({
             "sourcedId": "s1", "status": "active",
@@ -388,9 +395,11 @@ mod tests {
 
     #[test]
     fn chalk_shapes_still_round_trip_unchanged() {
-        let user: User =
-            serde_json::from_value(user_json(serde_json::json!(false), serde_json::json!(["o"])))
-                .unwrap();
+        let user: User = serde_json::from_value(user_json(
+            serde_json::json!(false),
+            serde_json::json!(["o"]),
+        ))
+        .unwrap();
         let out = serde_json::to_value(&user).unwrap();
         assert_eq!(out["enabledUser"], serde_json::json!(false));
         assert_eq!(out["orgs"], serde_json::json!(["o"]));
@@ -438,9 +447,13 @@ mod tests {
         spec.assert_strings("Providers", PROVIDERS);
         spec.assert_strings(
             "Statuses",
-            [Status::Active, Status::ToBeDeleted]
-                .iter()
-                .map(|s| serde_json::to_value(s).unwrap().as_str().unwrap().to_string()),
+            [Status::Active, Status::ToBeDeleted].iter().map(|s| {
+                serde_json::to_value(s)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }),
         );
         spec.assert_predicate(
             "DropsNamelessUsers",
@@ -472,8 +485,9 @@ mod tests {
             |p| {
                 ["absent", "empty"].iter().all(|form| {
                     let ident = (*form == "empty").then_some("");
-                    let out = normalize_with(p, vec![mapping_user("t1", "T", RoleType::Teacher, ident)])
-                        .unwrap();
+                    let out =
+                        normalize_with(p, vec![mapping_user("t1", "T", RoleType::Teacher, ident)])
+                            .unwrap();
                     out.users[0].identifier.as_deref() == Some("t1")
                 })
             },
@@ -484,25 +498,46 @@ mod tests {
             ("id", serde_json::json!(["org-1"])),
             ("guidRef", serde_json::json!([guid("org-1", "org")])),
         ];
-        spec.assert_predicate("DecodesRefForms", ref_forms.clone(), |(n, _)| *n, |(_, v)| {
-            serde_json::from_value::<User>(user_json(serde_json::json!(true), v.clone()))
-                .is_ok_and(|u| u.orgs == vec!["org-1"])
-        });
-        let bool_forms = [("bool", serde_json::json!(true)), ("string", serde_json::json!("TRUE"))];
-        spec.assert_predicate("DecodesBoolForms", bool_forms.clone(), |(n, _)| *n, |(_, v)| {
-            serde_json::from_value::<User>(user_json(v.clone(), serde_json::json!(["o"])))
-                .is_ok_and(|u| u.enabled_user)
-        });
+        spec.assert_predicate(
+            "DecodesRefForms",
+            ref_forms.clone(),
+            |(n, _)| *n,
+            |(_, v)| {
+                serde_json::from_value::<User>(user_json(serde_json::json!(true), v.clone()))
+                    .is_ok_and(|u| u.orgs == vec!["org-1"])
+            },
+        );
+        let bool_forms = [
+            ("bool", serde_json::json!(true)),
+            ("string", serde_json::json!("TRUE")),
+        ];
+        spec.assert_predicate(
+            "DecodesBoolForms",
+            bool_forms.clone(),
+            |(n, _)| *n,
+            |(_, v)| {
+                serde_json::from_value::<User>(user_json(v.clone(), serde_json::json!(["o"])))
+                    .is_ok_and(|u| u.enabled_user)
+            },
+        );
         spec.assert_strings("SentRefForms", ref_forms.iter().map(|(n, _)| *n));
         spec.assert_strings("SentBoolForms", bool_forms.iter().map(|(n, _)| *n));
 
         // The id rules on the spec's samples.
         for (raw, want) in spec.pairs("TrimSamples") {
             let out = normalize_with(PS, vec![mapping_user(&raw, "Jo", RoleType::Student, None)]);
-            assert_eq!(out.unwrap().users[0].sourced_id, want, "trim rule on {raw:?}");
+            assert_eq!(
+                out.unwrap().users[0].sourced_id,
+                want,
+                "trim rule on {raw:?}"
+            );
         }
         for (raw, want) in spec.pairs("SanitizeSamples") {
-            assert_eq!(InfiniteCampusMapper::sanitize_string(&raw), want, "sanitize on {raw:?}");
+            assert_eq!(
+                InfiniteCampusMapper::sanitize_string(&raw),
+                want,
+                "sanitize on {raw:?}"
+            );
         }
     }
 

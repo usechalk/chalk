@@ -13828,12 +13828,20 @@ mod tests {
     async fn rearm_clears_error_and_applied_at_on_failed_items() {
         let repo = asset_setup().await;
         let ids = change_set_fixture(&repo).await;
+        // Re-arm is for a set whose commit ran (or was interrupted): claim
+        // it, record the outcomes, finish — then re-arm.
+        assert!(repo
+            .claim_for_commit("cs-1", "hash-1", 3)
+            .await
+            .unwrap()
+            .is_claimed());
         repo.mark_item_outcome(ids[0], ChangeSetItemStatus::Failed, Some("429"))
             .await
             .unwrap();
         repo.mark_item_outcome(ids[1], ChangeSetItemStatus::Indeterminate, Some("timeout"))
             .await
             .unwrap();
+        repo.finish_commit("cs-1").await.unwrap();
 
         assert_eq!(repo.rearm_failed_items("cs-1").await.unwrap(), 3);
         let items = repo

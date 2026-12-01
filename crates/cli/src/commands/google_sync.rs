@@ -48,17 +48,10 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
 
     info!(admin_email, dry_run, "Starting Google Workspace sync");
 
-    let auth = chalk_google_sync::auth::GoogleAuth::from_service_account(
-        key_path,
-        admin_email,
-        &[
-            "https://www.googleapis.com/auth/admin.directory.user",
-            "https://www.googleapis.com/auth/admin.directory.orgunit",
-        ],
-    )
-    .await?;
-
-    let client = GoogleAdminClient::new(auth.token(), "my_customer");
+    // A refreshing token source, not one token fetched up front: a first
+    // provisioning of a whole district outlasts a token's hour.
+    let client =
+        GoogleAdminClient::from_service_account_file(key_path, admin_email, "my_customer").await?;
     let engine = GoogleSyncEngine::new(repo, client, config.google_sync.clone());
 
     let summary = engine.run_sync(dry_run).await?;

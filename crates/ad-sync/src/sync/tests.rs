@@ -13,12 +13,15 @@ use chalk_core::config::{
     AdConnectionConfig, AdGroupConfig, AdOuMappingConfig, AdPasswordConfig, AdSyncOptions,
 };
 use chalk_core::db::repository::{
-    AdSyncRunRepository, AdSyncStateRepository, DemographicsRepository, UserRepository,
+    AdSyncRunRepository, AdSyncStateRepository, DemographicsRepository, OrgRepository,
+    UserRepository,
 };
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
 use chalk_core::models::ad_sync::{AdSyncRunStatus, ABANDONED_RUN_DETAILS};
+use chalk_core::models::common::OrgType;
 use chalk_core::models::demographics::Demographics;
+use chalk_core::models::org::Org;
 use chrono::{NaiveDate, TimeZone};
 
 use crate::ou::split_rdn;
@@ -323,10 +326,25 @@ const RETIRED_OU: &str = "OU=Retired,DC=example,DC=com";
 const STUDENTS_GROUP: &str = "CN=Students,OU=Groups,DC=example,DC=com";
 
 async fn repo() -> Arc<SqliteRepository> {
-    match DatabasePool::new_sqlite_memory().await.unwrap() {
+    let repo = match DatabasePool::new_sqlite_memory().await.unwrap() {
         DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
         DatabasePool::Postgres(_) => unreachable!("tests use sqlite memory"),
-    }
+    };
+    // The school the fixtures' users belong to ({school} is its sourcedId).
+    repo.upsert_org(&Org {
+        sourced_id: "Lincoln HS".into(),
+        status: Status::Active,
+        date_last_modified: Utc::now(),
+        metadata: None,
+        name: "Lincoln High School".into(),
+        org_type: OrgType::School,
+        identifier: None,
+        parent: None,
+        children: vec![],
+    })
+    .await
+    .unwrap();
+    repo
 }
 
 fn student(id: &str, given: &str, family: &str) -> User {

@@ -317,6 +317,33 @@ impl SisProvider {
         }
     }
 
+    /// Every provider, for code that must consider each one.
+    pub const ALL: [SisProvider; 4] = [
+        Self::PowerSchool,
+        Self::InfiniteCampus,
+        Self::Skyward,
+        Self::OneRosterCsv,
+    ];
+
+    /// The network connectors talk to `sis.base_url`.
+    pub fn requires_base_url(&self) -> bool {
+        matches!(
+            self,
+            Self::PowerSchool | Self::InfiniteCampus | Self::Skyward
+        )
+    }
+
+    /// Infinite Campus and Skyward cannot derive their OAuth token URL from
+    /// `base_url`, so it must be configured.
+    pub fn requires_token_url(&self) -> bool {
+        matches!(self, Self::InfiniteCampus | Self::Skyward)
+    }
+
+    /// The CSV connector reads a directory instead of an API.
+    pub fn requires_csv_dir(&self) -> bool {
+        matches!(self, Self::OneRosterCsv)
+    }
+
     /// Inverse of [`wire_name`]. Returns `None` for unknown strings.
     pub fn from_wire_name(s: &str) -> Option<Self> {
         match s {
@@ -1159,20 +1186,14 @@ impl ChalkConfig {
         // here — the runtime emits a `tracing::warn!` at startup and the
         // sync/scheduler entry points refuse to run without a provider.
         if let Some(ref provider) = self.sis.provider {
-            if self.sis.enabled
-                && matches!(
-                    provider,
-                    SisProvider::PowerSchool | SisProvider::InfiniteCampus | SisProvider::Skyward
-                )
-                && self.sis.base_url.is_empty()
-            {
+            if self.sis.enabled && provider.requires_base_url() && self.sis.base_url.is_empty() {
                 return Err(ChalkError::Config(
                     "sis.base_url is required when SIS is enabled".into(),
                 ));
             }
 
             if self.sis.enabled
-                && *provider == SisProvider::OneRosterCsv
+                && provider.requires_csv_dir()
                 && self
                     .sis
                     .csv_dir
@@ -1186,9 +1207,7 @@ impl ChalkConfig {
             }
 
             // token_url is required for IC and Skyward (not derivable from base_url)
-            if self.sis.enabled
-                && matches!(provider, SisProvider::InfiniteCampus | SisProvider::Skyward)
-                && self.sis.token_url.is_none()
+            if self.sis.enabled && provider.requires_token_url() && self.sis.token_url.is_none()
             {
                 return Err(ChalkError::Config(format!(
                     "sis.token_url is required for {provider:?} provider"
@@ -2376,6 +2395,54 @@ excluded_fields = ["demographics.birthDate"]
         assert_eq!(webhook_slug("Analytics System"), "analytics-system");
         assert_eq!(webhook_slug(" Spaces "), "spaces");
         assert_eq!(webhook_slug("!!!"), "");
+    }
+
+    #[test]
+    fn conforms_to_tla_chalk_config() {
+        let spec = chalk_formal::Spec::load("ChalkConfig");
+        spec.assert_strings("Providers", SisProvider::ALL.iter().map(|p| p.wire_name()));
+        spec.assert_predicate("NeedsBaseUrl", SisProvider::ALL, |p| p.wire_name(), |p| {
+            p.requires_base_url()
+        });
+        spec.assert_predicate("NeedsTokenUrl", SisProvider::ALL, |p| p.wire_name(), |p| {
+            p.requires_token_url()
+        });
+        spec.assert_predicate("NeedsCsvDir", SisProvider::ALL, |p| p.wire_name(), |p| {
+            p.requires_csv_dir()
+        });
+        spec.assert_strings("EntityTypeWords", EntityType::ALL.iter().map(|t| t.as_str()));
+        for (name, slug) in spec.mapping("SlugOf") {
+            assert_eq!(chalk_formal::Value::Str(webhook_slug(&name)), slug, "{name}");
+        }
+        for scheme in spec.strings("UrlSchemes") {
+            assert!(is_http_url(&format!("{scheme}hook.example/in")), "{scheme}");
+        }
+        assert!(!is_http_url("ftp://hook.example/in"));
+
+        // Every key the spec lists is accepted, and a near miss of each is
+        // refused, in both the block and the nested scoping table.
+        let base = "name = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\n";
+        let value_for = |key: &str| match key {
+            "name" | "url" | "secret" => None,
+            "security" | "security_mode" => Some("\"sign_only\"".to_string()),
+            "mode" => Some("\"batched\"".to_string()),
+            "enabled" => Some("true".to_string()),
+            "scoping" => Some("{}".to_string()),
+            _ => Some("[]".to_string()),
+        };
+        for key in spec.strings("WebhookKeys") {
+            let Some(v) = value_for(&key) else { continue };
+            let block = format!("[[webhooks]]\n{base}{key} = {v}\n");
+            assert!(with_webhooks(&block).is_ok(), "{key} should be accepted");
+            let typo = format!("[[webhooks]]\n{base}{key}x = {v}\n");
+            assert!(with_webhooks(&typo).is_err(), "{key}x should be refused");
+        }
+        for key in spec.strings("ScopingKeys") {
+            let block = format!("[[webhooks]]\n{base}[webhooks.scoping]\n{key} = []\n");
+            assert!(with_webhooks(&block).is_ok(), "scoping.{key} should be accepted");
+            let typo = format!("[[webhooks]]\n{base}[webhooks.scoping]\n{key}x = []\n");
+            assert!(with_webhooks(&typo).is_err(), "scoping.{key}x should be refused");
+        }
     }
 
     #[test]

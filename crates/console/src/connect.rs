@@ -38,7 +38,8 @@ use chalk_google_sync::chromeos::ChromeOsClient;
 use chalk_google_sync::token::{device_sync_scopes, GoogleTokenSource, ServiceAccountIdentity};
 
 use crate::sync_settings::{
-    no_tenant_config_html, opt_string, read_multipart_parts, source_label, FlashQuery, ADMIN_ACTOR,
+    no_tenant_config_html, opt_string, read_multipart_parts, source_label, upload_or_keep,
+    FlashQuery, ADMIN_ACTOR,
 };
 use crate::AppState;
 
@@ -182,6 +183,25 @@ pub async fn connect_submit(
         return Err(no_tenant_config_html());
     };
 
+    // The body first: an upload can take a while, and the stored row is read
+    // only after it, right before the write, so a key another administrator
+    // saved meanwhile is the one "keep" keeps.
+    let parts = match read_multipart_parts(multipart).await {
+        Ok(p) => p,
+        Err(e) => return Ok(redirect_err(&e)),
+    };
+
+    let clear = parts.text_or_empty("clear_key") == "true";
+    let uploaded = parts.file_bytes("service_account_key_file");
+    // Validated before it is stored. A key rejected here is one an operator
+    // can fix now, while they still have the file open — rather than one that
+    // fails at 4am inside a scheduled sync. Clearing ignores the upload.
+    if let (false, Some(bytes)) = (clear, uploaded.as_deref()) {
+        if let Err(e) = ServiceAccountIdentity::from_json(bytes) {
+            return Ok(redirect_err(&e.to_string()));
+        }
+    }
+
     let existing = repo
         .get_device_config()
         .await
@@ -192,27 +212,8 @@ pub async fn connect_submit(
         })?
         .unwrap_or_default();
 
-    let parts = match read_multipart_parts(multipart).await {
-        Ok(p) => p,
-        Err(e) => return Ok(redirect_err(&e)),
-    };
-
-    // Upload / keep / clear, the same three-way the other settings pages use.
-    let clear = parts.text_or_empty("clear_key") == "true";
-    let uploaded = parts.file_bytes("service_account_key_file");
-    let service_account_key = if clear {
-        None
-    } else if let Some(bytes) = uploaded {
-        // Validated before it is stored. A key rejected here is one an operator
-        // can fix now, while they still have the file open — rather than one
-        // that fails at 4am inside a scheduled sync.
-        if let Err(e) = ServiceAccountIdentity::from_json(&bytes) {
-            return Ok(redirect_err(&e.to_string()));
-        }
-        Some(bytes)
-    } else {
-        existing.service_account_key
-    };
+    // Upload / keep / clear, the same rule every settings page uses.
+    let service_account_key = upload_or_keep(uploaded, clear, existing.service_account_key);
 
     let record = DeviceConfigRecord {
         enabled: parts.text_or_empty("enabled") == "true",

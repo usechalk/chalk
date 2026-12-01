@@ -91,9 +91,8 @@ where
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            convert(row, &ctx).map_err(|e| {
-                ChalkError::Serialization(format!("{filename} record {}: {e}", i + 1))
-            })
+            convert(row, &ctx)
+                .map_err(|e| ChalkError::Serialization(format!("{filename} record {}: {e}", i + 1)))
         })
         .collect()
 }
@@ -360,7 +359,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_oneroster_csv(&full_payload(), dir.path()).unwrap();
         write_oneroster_csv(&SyncPayload::default(), dir.path()).unwrap();
-        assert!(dir.path().join("users.csv").exists(), "stale file still there");
+        assert!(
+            dir.path().join("users.csv").exists(),
+            "stale file still there"
+        );
 
         let loaded = read_oneroster_csv(dir.path()).unwrap();
         assert!(loaded.users.is_empty() && loaded.orgs.is_empty());
@@ -445,7 +447,12 @@ mod tests {
         let spec = chalk_formal::Spec::load("OneRosterCsvBundle");
         spec.assert_strings("BundleFiles", BUNDLE_FILES);
         spec.assert_strings("Modes", ProcessingMode::ALL.map(ProcessingMode::as_str));
-        spec.assert_predicate("ReadModes", ProcessingMode::ALL, |m| m.as_str(), |m| m.is_read());
+        spec.assert_predicate(
+            "ReadModes",
+            ProcessingMode::ALL,
+            |m| m.as_str(),
+            |m| m.is_read(),
+        );
         spec.assert_predicate(
             "MetaRequiredModes",
             ProcessingMode::ALL,
@@ -457,7 +464,10 @@ mod tests {
             .filter(|m| m.is_read() && requires_row_meta(Some(*m)) == requires_row_meta(None))
             .map(ProcessingMode::as_str)
             .collect();
-        assert_eq!(no_manifest_like, vec![spec.value("NoManifestMode").to_string().trim_matches('"')]);
+        assert_eq!(
+            no_manifest_like,
+            vec![spec.value("NoManifestMode").to_string().trim_matches('"')]
+        );
 
         // What the writer puts in the manifest for a written / unwritten file.
         let dir = tempfile::tempdir().unwrap();
@@ -468,7 +478,10 @@ mod tests {
         write_oneroster_csv(&orgs_only, dir.path()).unwrap();
         let manifest = Manifest::from_dir(dir.path()).unwrap();
         spec.assert_value("WrittenMode", manifest.mode("orgs.csv").unwrap().as_str());
-        spec.assert_value("UnwrittenMode", manifest.mode("users.csv").unwrap().as_str());
+        spec.assert_value(
+            "UnwrittenMode",
+            manifest.mode("users.csv").unwrap().as_str(),
+        );
 
         // Header forms: the writer's, and both forms the reader accepts.
         let header = std::fs::read_to_string(dir.path().join("orgs.csv")).unwrap();
@@ -479,14 +492,25 @@ mod tests {
         };
         spec.assert_value("WrittenHeaderForm", written_form);
         let forms = [
-            ("oneroster", "sourcedId,name,type,parentSourcedId\ns1,S,school,d1\n"),
-            ("chalk", "sourcedId,name,type,parent,children\ns1,S,school,d1,\n"),
+            (
+                "oneroster",
+                "sourcedId,name,type,parentSourcedId\ns1,S,school,d1\n",
+            ),
+            (
+                "chalk",
+                "sourcedId,name,type,parent,children\ns1,S,school,d1,\n",
+            ),
         ];
-        spec.assert_predicate("HeaderForms", forms, |(n, _)| *n, |(_, body)| {
-            let d = tempfile::tempdir().unwrap();
-            std::fs::write(d.path().join("orgs.csv"), body).unwrap();
-            read_oneroster_csv(d.path())
-                .is_ok_and(|p| p.orgs.len() == 1 && p.orgs[0].parent.as_deref() == Some("d1"))
-        });
+        spec.assert_predicate(
+            "HeaderForms",
+            forms,
+            |(n, _)| *n,
+            |(_, body)| {
+                let d = tempfile::tempdir().unwrap();
+                std::fs::write(d.path().join("orgs.csv"), body).unwrap();
+                read_oneroster_csv(d.path())
+                    .is_ok_and(|p| p.orgs.len() == 1 && p.orgs[0].parent.as_deref() == Some("d1"))
+            },
+        );
     }
 }

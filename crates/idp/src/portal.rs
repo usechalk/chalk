@@ -781,6 +781,7 @@ mod tests {
             partners: Vec::new(),
             signing_key: None,
             signing_cert: None,
+            throttle: crate::auth::LoginThrottle::new(),
         })
     }
 
@@ -2179,6 +2180,7 @@ mod tests {
             partners: Vec::new(),
             signing_key: None,
             signing_cert: None,
+            throttle: crate::auth::LoginThrottle::new(),
         });
         let app = test_app(state);
 
@@ -2261,5 +2263,69 @@ mod tests {
         assert!(body_str.contains("alert(&#x27;xss&#x27;)"));
         assert!(body_str.contains("&amp;"));
         assert!(body_str.contains("&quot;more&quot;"));
+    }
+
+    /// A session outlived the account it belonged to: a student disabled in
+    /// the roster kept seeing the portal and launching apps (and a disabled
+    /// teacher kept resetting passwords) until the cookie expired.
+    #[tokio::test]
+    async fn a_disabled_accounts_session_no_longer_works() {
+        let repo = test_repo().await;
+        let mut user = insert_test_user(&repo).await;
+        insert_test_partner(&repo).await;
+        let session_id = insert_portal_session(&repo, "user-1").await;
+        user.enabled_user = false;
+        repo.upsert_user(&user).await.unwrap();
+        let state = test_state(repo);
+        for uri in ["/", "/launch/partner-test"] {
+            let response = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("cookie", format!("chalk_portal={session_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT, "{uri}");
+            assert!(response.headers()["location"]
+                .to_str()
+                .unwrap()
+                .starts_with("/idp/login"));
+        }
+    }
+
+    /// The QR a teacher prints encodes the badge payload the QR login
+    /// accepts, and that payload signs the student in.
+    #[tokio::test]
+    async fn a_teacher_printed_badge_payload_authenticates_the_student() {
+        let repo = test_repo().await;
+        insert_teacher(&repo).await;
+        insert_class(&repo, "class-1", "Math 101").await;
+        insert_student(&repo, "student-1", "alice").await;
+        insert_enrollment(&repo, "enr-t1", "teacher-1", "class-1", EnrollmentRole::Teacher).await;
+        insert_enrollment(&repo, "enr-s1", "student-1", "class-1", EnrollmentRole::Student).await;
+        let session_id = insert_portal_session(&repo, "teacher-1").await;
+        let state = test_state(repo);
+        let response = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/my-classes/class-1/generate-badge/student-1")
+                    .header("cookie", format!("chalk_portal={session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let badges = state.repo.list_badges_for_user("student-1").await.unwrap();
+        assert_eq!(badges.len(), 1);
+        let payload = crate::qr::badge_qr_payload(&badges[0].badge_token);
+        let user = crate::auth::authenticate_qr_badge(state.repo.as_ref(), &payload)
+            .await
+            .expect("the printed payload must sign the student in");
+        assert_eq!(user.sourced_id, "student-1");
     }
 }

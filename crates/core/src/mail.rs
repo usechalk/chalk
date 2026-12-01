@@ -386,6 +386,23 @@ mod smtp_tests {
     }
 
     #[test]
+    fn conforms_to_tla_helpdesk_notifications_smtp() {
+        let spec = chalk_formal::Spec::load("HelpdeskNotifications");
+        let spellings: Vec<(&str, SmtpSecurity)> = SmtpSecurity::ALL
+            .iter()
+            .flat_map(|mode| mode.spellings().iter().map(move |s| (*s, *mode)))
+            .collect();
+        spec.assert_mapping(
+            "SmtpSpellings",
+            spellings.iter(),
+            |(spelling, _)| *spelling,
+            |(_, mode)| mode.as_str(),
+        );
+        spec.assert_value("DefaultSmtpSecurity", default_smtp_security());
+        spec.assert_int("DefaultSmtpPort", i64::from(default_smtp_port()));
+    }
+
+    #[test]
     fn the_defaults_are_the_submission_port_and_starttls() {
         let config: SmtpConfig = toml::from_str(
             r#"

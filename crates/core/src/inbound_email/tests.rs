@@ -461,7 +461,7 @@ fn a_postmark_payload_becomes_a_message() {
         "Headers": [
             {"Name": "In-Reply-To", "Value": "<parent-1@example.com>"},
             {"Name": "References", "Value": "<older@x> <parent-1@example.com>"},
-            {"Name": "Received-SPF", "Value": "Pass (sender is authorized)"}
+            {"Name": "Received-SPF", "Value": "Pass (sender is authorized) identity=mailfrom; envelope-from=lisa@example.edu"}
         ],
         "Attachments": [{"Name": "photo.png", "Content": "aGVsbG8="}]
     }"#;
@@ -494,14 +494,15 @@ fn a_first_postmark_message_uses_the_full_body() {
 
 /// A forwarded message often fails SPF while keeping a valid DKIM signature.
 /// Requiring both would leave everyone behind a forwarder permanently
-/// unattributed.
+/// unattributed — but each counts only when it vouches for the From domain.
 #[test]
 fn either_spf_or_dkim_is_enough_to_attribute_a_sender() {
     let spf_only = br#"{"MessageID":"a","From":"a@b.c","Subject":"s","TextBody":"t",
-        "Headers":[{"Name":"Received-SPF","Value":"pass"}]}"#;
+        "Headers":[{"Name":"Received-SPF",
+                    "Value":"Pass (sender SPF authorized) identity=mailfrom; envelope-from=a@b.c; receiver=x"}]}"#;
     let dkim_only = br#"{"MessageID":"a","From":"a@b.c","Subject":"s","TextBody":"t",
         "Headers":[{"Name":"Received-SPF","Value":"fail"},
-                   {"Name":"DKIM-Signature","Value":"v=1; a=rsa-sha256;"}]}"#;
+                   {"Name":"X-Spam-Tests","Value":"DKIM_SIGNED,DKIM_VALID,DKIM_VALID_AU,SPF_FAIL"}]}"#;
     let neither = br#"{"MessageID":"a","From":"a@b.c","Subject":"s","TextBody":"t",
         "Headers":[{"Name":"Received-SPF","Value":"fail"}]}"#;
 
@@ -517,6 +518,47 @@ fn either_spf_or_dkim_is_enough_to_attribute_a_sender() {
         PostmarkInbound.parse(neither).unwrap().authentication,
         Authentication::Unverified
     );
+}
+
+/// Regression: an SPF pass for the attacker's *own* envelope domain bound a
+/// forged `From: superintendent@district` to the superintendent. SPF only
+/// authenticates the envelope sender, so it must be aligned with From.
+#[test]
+fn an_spf_pass_for_another_domain_does_not_attribute_the_from_address() {
+    let forged = br#"{"MessageID":"a","From":"Superintendent <super@district.org>",
+        "Subject":"s","TextBody":"t",
+        "Headers":[{"Name":"Received-SPF",
+                    "Value":"Pass (sender SPF authorized) identity=mailfrom; envelope-from=x@evil.example"}]}"#;
+    assert_eq!(
+        PostmarkInbound.parse(forged).unwrap().authentication,
+        Authentication::Unverified
+    );
+}
+
+/// Regression: the mere presence of a `DKIM-Signature` header counted as
+/// DKIM passing. Anybody can paste one into a forged message; only
+/// Postmark's own verification (DKIM_VALID_AU) is evidence.
+#[test]
+fn a_pasted_dkim_signature_header_is_not_authentication() {
+    let forged = br#"{"MessageID":"a","From":"super@district.org","Subject":"s","TextBody":"t",
+        "Headers":[{"Name":"Received-SPF","Value":"fail"},
+                   {"Name":"DKIM-Signature","Value":"v=1; a=rsa-sha256; d=district.org; b=junk"},
+                   {"Name":"X-Spam-Tests","Value":"DKIM_SIGNED,SPF_FAIL"}]}"#;
+    assert_eq!(
+        PostmarkInbound.parse(forged).unwrap().authentication,
+        Authentication::Unverified
+    );
+}
+
+#[test]
+fn alignment_is_the_same_domain_or_a_subdomain_at_a_label_boundary() {
+    use super::providers::domains_aligned;
+    assert!(domains_aligned("district.org", "District.ORG"));
+    assert!(domains_aligned("bounces.district.org", "district.org"));
+    assert!(domains_aligned("district.org", "mail.district.org"));
+    assert!(!domains_aligned("district.org.evil.example", "district.org"));
+    assert!(!domains_aligned("notdistrict.org", "district.org"));
+    assert!(!domains_aligned("", "district.org"));
 }
 
 #[test]
@@ -672,4 +714,179 @@ async fn a_redelivered_reply_is_recognised_rather_than_erroring() {
         1,
         "and it must not have been appended twice"
     );
+}
+
+
+// ---------------------------------------------------------------------------
+// InboundEmailThreading (formal/tla/InboundEmailThreading.tla)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_inbound_email_threading() {
+    let spec = chalk_formal::Spec::load("InboundEmailThreading");
+    spec.assert_strings("Providers", super::providers::PROVIDERS.iter().copied());
+    spec.assert_strings("AutomaticHeaders", AUTOMATIC_HEADERS.iter().copied());
+    spec.assert_predicate(
+        "AutomaticPrecedence",
+        ["bulk", "junk", "auto_reply", "list", "normal", "first-class", ""],
+        |v| *v,
+        |v| precedence_is_automatic(v),
+    );
+    spec.assert_strings("DropReasons", DropReason::ALL.iter().map(|r| r.as_str()));
+    spec.assert_value(
+        "DkimAlignedTest",
+        super::providers::DKIM_ALIGNED_TEST,
+    );
+}
+
+/// The spec's `NoSpoofedAttribution` and `GenuineSendersAttributed`, over
+/// the same scenarios, asked of the real Postmark rule: what the claimed
+/// From domain is, what the sender really controls, which envelope domain
+/// they chose, and whether they pasted in a signature header.
+#[test]
+fn postmark_attribution_matches_the_spec_scenarios() {
+    use super::providers::postmark_authentication;
+    let spec = chalk_formal::Spec::load("InboundEmailThreading");
+    let au = match spec.value("DkimAlignedTest") {
+        chalk_formal::Value::Str(s) => s,
+        v => panic!("DkimAlignedTest is {v}"),
+    };
+    let domains = ["district.org", "evil.example"];
+    for from in domains {
+        for controls in domains {
+            for env in domains {
+                for sig in [false, true] {
+                    // SPF passes only for a domain the sender controls; a
+                    // valid signature only the From domain's owner can make.
+                    let spf = if env == controls {
+                        format!("Pass identity=mailfrom; envelope-from=bounce@{env}; receiver=x")
+                    } else {
+                        format!("Fail identity=mailfrom; envelope-from=bounce@{env}")
+                    };
+                    let tests = if sig && from == controls {
+                        format!("DKIM_SIGNED,{au}")
+                    } else if sig {
+                        "DKIM_SIGNED".to_string()
+                    } else {
+                        String::new()
+                    };
+                    let got = postmark_authentication(&format!("Name <someone@{from}>"), &spf, &tests);
+                    let genuine = from == controls;
+                    if got == Authentication::Passed {
+                        assert!(genuine, "spoof attributed: from={from} controls={controls} env={env} sig={sig}");
+                    }
+                    if genuine && (env == from || sig) {
+                        assert_eq!(got, Authentication::Passed, "genuine sender refused: env={env} sig={sig}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Regression: a reply whose only parent is an earlier *mailed reply* (the
+/// requester answering their own follow-up, with no ticket number in the
+/// subject) raised a brand-new ticket instead of threading.
+#[tokio::test]
+async fn a_reply_to_an_earlier_mailed_reply_threads_onto_the_same_ticket() {
+    let repo = repo().await;
+    let ing = ingestor(repo.clone());
+
+    let Ingested::Raised(id) = ing.ingest(message("root@x", "Wifi down", "No signal.")).await.unwrap() else {
+        panic!("the first message raises a ticket");
+    };
+    let mut follow_up = message("second@x", "Wifi still down", "Any news?");
+    follow_up.in_reply_to = vec!["root@x".into()];
+    assert_eq!(ing.ingest(follow_up).await.unwrap(), Ingested::Replied(id.clone()));
+
+    // References trimmed to the direct parent only, and no [#N] in the subject.
+    let mut third = message("third@x", "Wifi", "It is back now, thanks.");
+    third.in_reply_to = vec!["second@x".into()];
+    assert_eq!(ing.ingest(third).await.unwrap(), Ingested::Replied(id));
+    assert_eq!(
+        repo.count_tickets(&Default::default(), &crate::models::ticket::TicketScope::Unrestricted)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// Regression: the requester's own emailed follow-up stamped
+/// `first_response_at` (the requester being NULL on a mailed-in ticket made
+/// the "not the requester" test pass), clearing the unanswered marker. And
+/// "reply and it will come back to IT" now holds for mail too.
+#[tokio::test]
+async fn the_requesters_mailed_reply_reopens_but_is_not_a_first_response() {
+    let repo = repo().await;
+    let ing = ingestor(repo.clone());
+
+    let mut first = message("p1@x", "Laptop", "It will not boot.");
+    first.from = "parent@home.example".into();
+    first.authentication = Authentication::Unverified;
+    let Ingested::Raised(id) = ing.ingest(first).await.unwrap() else {
+        panic!("raised");
+    };
+    repo.update_ticket(
+        &id,
+        &crate::models::ticket::TicketPatch::status_change(
+            crate::models::ticket::TicketStatus::Open,
+            crate::models::ticket::TicketStatus::Resolved,
+            Utc::now(),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let mut again = message("p2@x", "Re: Laptop", "Broken again.");
+    again.from = "Parent <Parent@Home.example>".into();
+    again.authentication = Authentication::Unverified;
+    again.in_reply_to = vec!["p1@x".into()];
+    assert_eq!(ing.ingest(again).await.unwrap(), Ingested::Replied(id.clone()));
+
+    let t = repo.get_ticket(&id).await.unwrap().unwrap();
+    assert!(t.first_response_at.is_none(), "the requester answering themselves is not IT answering");
+    assert_eq!(t.status, crate::models::ticket::TicketStatus::Open, "it came back to IT");
+    assert!(t.resolved_at.is_none());
+}
+
+/// A colleague copied on the thread replying does not reopen somebody
+/// else's finished ticket, and is not IT's first response either.
+#[tokio::test]
+async fn a_third_partys_mailed_reply_neither_reopens_nor_counts_as_an_answer() {
+    let repo = repo().await;
+    let ing = ingestor(repo.clone());
+    let Ingested::Raised(id) = ing.ingest(message("q1@x", "Printer", "Jammed.")).await.unwrap() else {
+        panic!("raised");
+    };
+    repo.update_ticket(
+        &id,
+        &crate::models::ticket::TicketPatch::status_change(
+            crate::models::ticket::TicketStatus::Open,
+            crate::models::ticket::TicketStatus::Resolved,
+            Utc::now(),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut cc = message("q2@x", "Re: Printer", "Thanks all!");
+    cc.from = "colleague@example.edu".into();
+    cc.in_reply_to = vec!["q1@x".into()];
+    assert_eq!(ing.ingest(cc).await.unwrap(), Ingested::Replied(id.clone()));
+    let t = repo.get_ticket(&id).await.unwrap().unwrap();
+    assert_eq!(t.status, crate::models::ticket::TicketStatus::Resolved);
+    assert!(t.first_response_at.is_none());
+}
+
+#[test]
+fn every_outbound_subject_threads_back_to_its_ticket() {
+    let spec = chalk_formal::Spec::load("HelpdeskNotifications");
+    spec.assert_value("SubjectTagOpen", SUBJECT_TAG_OPEN);
+    spec.assert_value("SubjectTagClose", SUBJECT_TAG_CLOSE);
+    for n in [1, 42, 412, 99_999] {
+        for rest in ["Broken screen", "How did we do?", "  padded  ", "[#7] nested"] {
+            let subject = subject_for_ticket(n, rest);
+            assert_eq!(ticket_number_in_subject(&subject), Some(n), "{subject}");
+            assert_eq!(ticket_number_in_subject(&format!("Re: {subject}")), Some(n));
+        }
+    }
 }

@@ -1,0 +1,200 @@
+------------------------------ MODULE DeviceInventoryScope ------------------------------
+(***************************************************************************)
+(* What a caller may see and touch in the device inventory: the console's *)
+(* site boundary (GP-2) and the API token's school scope, across every     *)
+(* listing, count, export, by-id page and by-id write; plus the paging    *)
+(* contract of the listings that return more than one repository window.  *)
+(*                                                                         *)
+(* Models: the inventory, its counts and CSV export                        *)
+(* (crates/console/src/devices.rs); the device REST API                    *)
+(* (crates/console/src/api/devices.rs); the district history and device   *)
+(* page (crates/console/src/history.rs); the unmatched queue's page,      *)
+(* counts, resolve picker, resolve, ignore and bulk ignore                 *)
+(* (crates/console/src/unmatched.rs).                                      *)
+(*                                                                         *)
+(* A principal sees a device iff its school is inside the principal's     *)
+(* scope (the unassigned pool, school NULL, only with that grant). Lists   *)
+(* push the scope into SQL so counts agree with rows; a by-id handler      *)
+(* loads its target and answers not-found when it is out of scope, the    *)
+(* same answer as for an id that does not exist. Writes record the        *)
+(* principal who made them.                                                *)
+(*                                                                         *)
+(* Repository listings are clamped to Cap rows; anything that promises     *)
+(* more (the export, an API page up to its documented limit) reads         *)
+(* windows until it has them. Abstraction: Cap = 2 stands for 500, and the *)
+(* limits scale with it.                                                   *)
+(*                                                                         *)
+(* TLC found, against the code as it was: the district history, the       *)
+(* resolve picker, resolve, ignore and bulk ignore had no site check at    *)
+(* all (NoCrossSiteRead, NoCrossSiteWrite); the queue's "N of M attached"  *)
+(* and the inventory's unmatched and first-run counts were district-wide   *)
+(* (CountsStayInScope); every queue write was attributed to               *)
+(* "console:admin" whoever made it (WritesNameTheirAuthor); the export     *)
+(* stopped at one window (ExportIsComplete); and the API answered a       *)
+(* limit above the window with one window, which ends the walk of a        *)
+(* client that stops at a short page (ApiClientsSeeEverything).            *)
+(***************************************************************************)
+\* @covers crates/console/src/devices.rs
+\* @covers crates/console/src/api/devices.rs
+\* @covers crates/console/src/history.rs
+\* @covers crates/console/src/unmatched.rs
+EXTENDS Naturals, FiniteSets
+
+\* ---- Conformance definitions: literal, and read by the Rust tests --------
+\* Every handler that takes a device id, loads it, and must answer
+\* not-found when it is outside the caller's scope.
+ByIdHandlers   == {"device_detail", "resolve_picker", "resolve_submit", "ignore_submit",
+                   "bulk_ignore", "api_get_device", "api_device_events"}
+\* Every listing that must return only in-scope rows.
+ScopedListings == {"inventory", "export", "unmatched_queue", "history", "api_devices"}
+\* Every count rendered beside those listings.
+ScopedCounts   == {"inventory_total_unfiltered", "inventory_matched", "inventory_unmatched",
+                   "queue_total_devices", "queue_matched_devices"}
+\* Handlers that write, and so must record who did it.
+WritingHandlers == {"resolve_submit", "ignore_submit", "bulk_ignore"}
+
+CONSTANTS Cap,          \* rows one repository listing returns
+          ExportMax,    \* rows an export carries
+          ApiMaxLimit   \* largest API page
+
+NoSchool == "none"
+\* A small district: two schools and the unassigned pool.
+School  == [d1 |-> "A", d2 |-> "B", d3 |-> NoSchool, d4 |-> "A", d5 |-> "A"]
+Matched == {"d1", "d2"}
+Devices == DOMAIN School
+Ids     == Devices \cup {"ghost"}               \* "ghost" does not exist
+\* Principals: the district, a site technician, one also granted the pool,
+\* and a technician whose grant names no school.
+Scope == [district |-> {"A", "B", NoSchool}, site |-> {"A"},
+          sitepool |-> {"A", NoSchool}, nobody |-> {}]
+Principals == DOMAIN Scope
+
+Visible(p) == {d \in Devices: School[d] \in Scope[p]}
+
+Min(a, b) == IF a <= b THEN a ELSE b
+Remaining(n, offset) == IF offset >= n THEN 0 ELSE n - offset
+
+\* fetch_window over a result set of n rows: listings of at most Cap rows
+\* from `offset`, until `want` rows have come back or one comes back short.
+RECURSIVE Served(_, _, _)
+Served(n, offset, want) ==
+    LET w   == Min(want, Cap)
+        got == Min(w, Remaining(n, offset))
+    IN IF got < w \/ got = want THEN got ELSE got + Served(n, offset + got, want - got)
+
+\* The actor an audit row records for a write by principal p
+\* (principal.actor.audit_actor()).
+RecordedActor(p) == p
+
+VARIABLES resp,      \* the last response: what was shown, to whom
+          written,   \* device -> the actors recorded on its audit rows
+          writers,   \* device -> the principals who actually wrote to it
+          client     \* an API client's walk: rows collected, done?
+
+vars == <<resp, written, writers, client>>
+
+NoResp == [principal |-> "district", kind |-> "none", rows |-> {}, count |-> 0, found |-> FALSE]
+
+TypeOK ==
+    /\ resp.principal \in Principals
+    /\ resp.rows \subseteq Devices
+    /\ written \in [Devices -> SUBSET Principals]
+    /\ writers \in [Devices -> SUBSET Principals]
+    /\ client \in [principal: Principals, limit: 1..ApiMaxLimit, offset: 0..Cardinality(Devices) + ApiMaxLimit,
+                   got: 0..Cardinality(Devices), done: BOOLEAN]
+
+Init ==
+    /\ resp = NoResp
+    /\ written = [d \in Devices |-> {}]
+    /\ writers = [d \in Devices |-> {}]
+    /\ client = [principal |-> "district", limit |-> 1, offset |-> 0, got |-> 0, done |-> TRUE]
+
+\* ---- Listings and counts ------------------------------------------------
+List(p, l) ==
+    /\ l \in ScopedListings
+    /\ LET rows == CASE l = "unmatched_queue" -> Visible(p) \ Matched
+                     [] l = "history"         -> \* one granted school at a time
+                                                 IF Scope[p] = {} THEN {}
+                                                 ELSE {d \in Visible(p): School[d] = "A" \/ p = "district"}
+                     [] OTHER                 -> Visible(p)
+           k     == IF l = "export" THEN Served(Cardinality(rows), 0, ExportMax)
+                    ELSE Cardinality(rows)
+           shown == CHOOSE S \in SUBSET rows: Cardinality(S) = k
+       IN resp' = [principal |-> p, kind |-> l, rows |-> shown, count |-> Cardinality(shown), found |-> FALSE]
+    /\ UNCHANGED <<written, writers, client>>
+
+Count(p, c) ==
+    /\ c \in ScopedCounts
+    /\ LET n == CASE c \in {"inventory_matched", "queue_matched_devices"} -> Cardinality(Visible(p) \cap Matched)
+                  [] c = "inventory_unmatched" -> Cardinality(Visible(p) \ Matched)
+                  [] OTHER -> Cardinality(Visible(p))
+       IN resp' = [principal |-> p, kind |-> c, rows |-> {}, count |-> n, found |-> FALSE]
+    /\ UNCHANGED <<written, writers, client>>
+
+\* ---- By id --------------------------------------------------------------
+ById(p, h, id) ==
+    /\ h \in ByIdHandlers
+    /\ LET found == id \in Devices /\ School[id] \in Scope[p] IN
+       /\ resp' = [principal |-> p, kind |-> h, rows |-> IF found THEN {id} ELSE {},
+                   count |-> 0, found |-> found]
+       /\ IF found /\ h \in WritingHandlers
+          THEN /\ written' = [written EXCEPT ![id] = @ \cup {RecordedActor(p)}]
+               /\ writers' = [writers EXCEPT ![id] = @ \cup {p}]
+          ELSE UNCHANGED <<written, writers>>
+    /\ UNCHANGED client
+
+\* ---- An API client walking every page -----------------------------------
+ApiStart(p, limit) ==
+    /\ client.done
+    /\ client' = [principal |-> p, limit |-> limit, offset |-> 0, got |-> 0, done |-> FALSE]
+    /\ UNCHANGED <<resp, written, writers>>
+
+\* One request: the server reads windows of Cap until it has `limit` rows;
+\* the client stops at the first short page.
+ApiPage ==
+    /\ ~client.done
+    /\ LET n    == Cardinality(Visible(client.principal))
+           page == Served(n, client.offset, client.limit)
+       IN client' = [client EXCEPT !.got = @ + page, !.offset = @ + client.limit,
+                                   !.done = page < client.limit]
+    /\ UNCHANGED <<resp, written, writers>>
+
+Next ==
+    \/ \E p \in Principals:
+          \/ \E l \in ScopedListings: List(p, l)
+          \/ \E c \in ScopedCounts: Count(p, c)
+          \/ \E h \in ByIdHandlers, id \in Ids: ById(p, h, id)
+          \/ \E lim \in 1..ApiMaxLimit: ApiStart(p, lim)
+    \/ ApiPage
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(ApiPage)
+
+\* ---- Properties ---------------------------------------------------------
+
+NoCrossSiteRead == resp.rows \subseteq Visible(resp.principal)
+
+\* A count is a count of what the caller may see, never more.
+CountsStayInScope == resp.kind \in ScopedCounts => resp.count <= Cardinality(Visible(resp.principal))
+
+\* Only a principal who may see a device has ever written to it.
+NoCrossSiteWrite == \A d \in Devices: \A p \in writers[d]: d \in Visible(p)
+
+\* An out-of-scope device answers exactly like a missing one.
+OutOfScopeIsNotFound ==
+    resp.kind \in ByIdHandlers => (resp.found <=> resp.rows # {})
+
+\* The audit rows name the principals who made the changes, not one shared
+\* administrator for everyone.
+WritesNameTheirAuthor == \A d \in Devices: written[d] = writers[d]
+
+ExportIsComplete ==
+    resp.kind = "export" /\ Cardinality(Visible(resp.principal)) <= ExportMax
+        => resp.rows = Visible(resp.principal)
+
+\* A client that pages with any limit up to the documented maximum and stops
+\* at the first short page has, when it stops, every row it may see.
+ApiClientsSeeEverything ==
+    client.done => client.got = Cardinality(Visible(client.principal)) \/ client.offset = 0
+
+ApiWalksEnd == []<>client.done
+=============================================================================

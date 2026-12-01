@@ -268,7 +268,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(OUS))
-            .and(body_partial_json(serde_json::json!({"orgUnitPath": "/Staff"})))
+            .and(body_partial_json(
+                serde_json::json!({"orgUnitPath": "/Staff"}),
+            ))
             .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
                 "error": {"code": 409, "message": "Invalid Ou Id",
                           "errors": [{"reason": "duplicate", "message": "exists"}]}

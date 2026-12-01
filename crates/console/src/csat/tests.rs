@@ -234,3 +234,73 @@ async fn no_public_url_means_no_survey() {
     post(state.clone(), "/tickets/t-1/status", "status=resolved").await;
     assert!(notifier.sent.lock().unwrap().is_empty(), "nothing sent");
 }
+
+// ---------------------------------------------------------------------------
+// HelpdeskNotifications (formal/tla/HelpdeskNotifications.tla)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_helpdesk_notifications() {
+    let spec = chalk_formal::Spec::load("HelpdeskNotifications");
+    spec.assert_int("CsatMin", CSAT_MIN);
+    spec.assert_int("CsatMax", CSAT_MAX);
+    // The scale the endpoint accepts is exactly CsatMin..CsatMax.
+    for s in (CSAT_MIN - 2)..=(CSAT_MAX + 2) {
+        assert_eq!(valid_score(s), (CSAT_MIN..=CSAT_MAX).contains(&s));
+    }
+}
+
+/// The survey's subject carries the ticket number the inbound side reads
+/// back, so "Thanks, all good!" in reply lands on the same ticket.
+#[tokio::test]
+async fn the_survey_subject_threads_a_reply_back_to_its_ticket() {
+    let f = fixture().await;
+    let t = ticket(&f, "t-9").await;
+    post(
+        f.state.clone(),
+        &format!("/tickets/{}/status", t.id),
+        "status=resolved",
+    )
+    .await;
+    let sent = f.notifier.sent.lock().unwrap();
+    let subject = &sent.last().expect("a survey").subject;
+    assert_eq!(
+        chalk_core::inbound_email::ticket_number_in_subject(subject),
+        Some(t.number),
+        "{subject}"
+    );
+}
+
+/// Re-submitting "Resolved" on a resolved ticket writes nothing, so it
+/// cannot re-stamp `resolved_at` or ask for a second survey.
+#[tokio::test]
+async fn resubmitting_resolved_keeps_the_original_resolution_time() {
+    let f = fixture().await;
+    let t = ticket(&f, "t-10").await;
+    let uri = format!("/tickets/{}/status", t.id);
+    post(f.state.clone(), &uri, "status=resolved").await;
+    let first = f
+        .state
+        .tickets
+        .as_ref()
+        .unwrap()
+        .get_ticket(&t.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .resolved_at;
+    assert!(first.is_some());
+    post(f.state.clone(), &uri, "status=resolved").await;
+    let again = f
+        .state
+        .tickets
+        .as_ref()
+        .unwrap()
+        .get_ticket(&t.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .resolved_at;
+    assert_eq!(again, first, "when it was fixed does not move");
+    assert_eq!(f.notifier.sent.lock().unwrap().len(), 1);
+}

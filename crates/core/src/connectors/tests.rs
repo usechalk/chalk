@@ -168,8 +168,16 @@ async fn skyward_full_sync_keeps_the_payload_referentially_intact() {
     .await;
     let connector = SkywardConnector::new(&config(&server, &server.uri())).unwrap();
     let payload = connector.full_sync().await.unwrap();
-    let users: Vec<&str> = payload.users.iter().map(|u| u.sourced_id.as_str()).collect();
-    let enrolled: Vec<&str> = payload.enrollments.iter().map(|e| e.user.as_str()).collect();
+    let users: Vec<&str> = payload
+        .users
+        .iter()
+        .map(|u| u.sourced_id.as_str())
+        .collect();
+    let enrolled: Vec<&str> = payload
+        .enrollments
+        .iter()
+        .map(|e| e.user.as_str())
+        .collect();
     assert_eq!(users, vec!["stu-1"]);
     assert_eq!(enrolled, vec!["stu-1"]);
 }

@@ -1,10 +1,9 @@
-//! ChromeOS device reads against the Google Admin Directory API.
-//!
-//! **This module is read-only by construction.** There is no `patch_device`,
-//! no `batchChangeStatus`, no `moveDevicesToOu` and no `issueCommand` — not
-//! behind a flag, not unrouted. Write-back is a separate pass with its own
-//! authorization review, and until it lands the only scopes this client needs
-//! are the `.readonly` variants in [`crate::token`].
+//! ChromeOS devices against the Google Admin Directory API: the fleet reads,
+//! and the write-back calls (`moveDevicesToOu`, `batchChangeStatus`, the
+//! annotation `PATCH`) that only run for a tenant that enabled write-back and
+//! requested the read/write scope in [`crate::token`]. There is still no
+//! `issueCommand`. `formal/tla/ChromeOsDeviceWrites.tla` models the chunked
+//! writes and what they report per device.
 //!
 //! Two design decisions are load-bearing and both are deliberate departures
 //! from the incumbent add-on studied in `plans/CHROMEBOOK_GETTER_STUDY.md`:
@@ -515,6 +514,38 @@ impl GoogleWireValue for ChangeStatusAction {
     }
 }
 
+/// How a 2xx answer to a chunked write is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuccessBody {
+    /// The call answers for the whole chunk at once (`moveDevicesToOu`).
+    WholeChunk,
+    /// The body carries one result per device (`batchChangeStatus`).
+    PerDevice,
+}
+
+/// The body of a successful `batchChangeStatus`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct BatchChangeStatusResponse {
+    change_chrome_os_device_status_results: Vec<DeviceStatusResult>,
+}
+
+/// One device's result inside a `batchChangeStatus` answer.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct DeviceStatusResult {
+    device_id: String,
+    /// Present when the change failed for this device (a `google.rpc.Status`).
+    error: Option<RpcStatus>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RpcStatus {
+    code: Option<i64>,
+    message: Option<String>,
+}
+
 /// What happened to one chunk of devices.
 ///
 /// Chunk-granular on purpose: `moveDevicesToOu` and `batchChangeStatus` answer
@@ -529,6 +560,18 @@ pub enum ChunkResult {
     /// The outcome is unknown — a timeout, or a failure after the request was
     /// sent. Never retried automatically; the UI says "may have applied".
     Indeterminate { detail: String },
+}
+
+impl ChunkResult {
+    /// `"applied"`, `"failed"` or `"indeterminate"`, the outcome names
+    /// `formal/tla/ChromeOsDeviceWrites.tla` uses.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Failed { .. } => "failed",
+            Self::Indeterminate { .. } => "indeterminate",
+        }
+    }
 }
 
 /// One chunk and its outcome.
@@ -633,6 +676,7 @@ impl ChromeOsClient {
             device_ids,
             MOVE_OU_CHUNK_MAX,
             "move devices to OU",
+            SuccessBody::WholeChunk,
             |chunk| {
                 self.http
                     .post(&url)
@@ -661,6 +705,7 @@ impl ChromeOsClient {
             device_ids,
             CHANGE_STATUS_CHUNK_MAX,
             "change device status",
+            SuccessBody::PerDevice,
             |chunk| {
                 self.http.post(&url).json(&ChangeStatusBody {
                     device_ids: chunk,
@@ -710,6 +755,7 @@ impl ChromeOsClient {
         device_ids: &[String],
         chunk_max: usize,
         operation: &str,
+        success: SuccessBody,
         build: F,
     ) -> BatchOutcome
     where
@@ -722,20 +768,96 @@ impl ChromeOsClient {
                 .retry
                 .execute(OperationKind::Write, operation, || build(chunk))
                 .await;
-            outcome.chunks.push(ChunkOutcome {
-                device_ids: chunk.to_vec(),
-                result: classify_chunk(result),
-            });
+            match (result, success) {
+                (Ok(resp), SuccessBody::PerDevice) => {
+                    let body = resp.text().await.map_err(|e| e.to_string());
+                    outcome.chunks.extend(per_device_outcomes(chunk, body));
+                }
+                (result, _) => outcome.chunks.push(ChunkOutcome {
+                    device_ids: chunk.to_vec(),
+                    result: classify_chunk(result),
+                }),
+            }
         }
         outcome
     }
 }
 
+/// Read a 200 from `batchChangeStatus` device by device.
+///
+/// The call succeeds as a whole while individual devices fail: each result
+/// carries either a `response` or an `error`. Treating the 200 as "every
+/// device applied" reported refused deprovisions as done. A device Google
+/// reports an error for did not change (`Failed`); one it does not mention
+/// is unknown (`Indeterminate`); a body that lists no results at all is the
+/// whole chunk accepted. A body that cannot be read leaves the chunk
+/// indeterminate rather than guessed at.
+fn per_device_outcomes(
+    chunk: &[String],
+    body: std::result::Result<String, String>,
+) -> Vec<ChunkOutcome> {
+    let whole = |result: ChunkResult| {
+        vec![ChunkOutcome {
+            device_ids: chunk.to_vec(),
+            result,
+        }]
+    };
+    let parsed = body.and_then(|b| {
+        if b.trim().is_empty() {
+            return Ok(BatchChangeStatusResponse::default());
+        }
+        serde_json::from_str::<BatchChangeStatusResponse>(&b).map_err(|e| e.to_string())
+    });
+    let response = match parsed {
+        Ok(r) => r,
+        Err(e) => {
+            return whole(ChunkResult::Indeterminate {
+                detail: format!("change device status: unreadable response: {e}"),
+            })
+        }
+    };
+    let results = response.change_chrome_os_device_status_results;
+    if results.is_empty() {
+        return whole(ChunkResult::Applied);
+    }
+
+    let mut outcomes: Vec<ChunkOutcome> = Vec::new();
+    for id in chunk {
+        let result = match results.iter().find(|r| &r.device_id == id) {
+            Some(DeviceStatusResult {
+                error: Some(err), ..
+            }) => ChunkResult::Failed {
+                reason: err
+                    .code
+                    .map_or_else(|| "device error".to_string(), |c| format!("rpc code {c}")),
+                message: err.message.clone().unwrap_or_default(),
+            },
+            Some(_) => ChunkResult::Applied,
+            None => ChunkResult::Indeterminate {
+                detail: "Google's response did not mention this device".to_string(),
+            },
+        };
+        match outcomes.last_mut() {
+            Some(last) if last.result == result => last.device_ids.push(id.clone()),
+            _ => outcomes.push(ChunkOutcome {
+                device_ids: vec![id.clone()],
+                result,
+            }),
+        }
+    }
+    outcomes
+}
+
 /// Turn one chunk's transport result into per-device truth.
 fn classify_chunk(result: std::result::Result<reqwest::Response, GoogleApiError>) -> ChunkResult {
-    let Err(e) = result else {
-        return ChunkResult::Applied;
-    };
+    match result {
+        Ok(_) => ChunkResult::Applied,
+        Err(e) => classify_error(&e),
+    }
+}
+
+/// What a failed chunk write means for every device in it.
+fn classify_error(e: &GoogleApiError) -> ChunkResult {
     match &e.class {
         // Google answered and refused before touching anything, so the devices
         // are provably unchanged and a retry is safe.
@@ -1387,5 +1509,134 @@ mod tests {
         let before = client.api_calls();
         client.move_devices_to_ou("/Students", &ids(120)).await;
         assert_eq!(client.api_calls() - before, 3);
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-device results and the formal model
+    // -----------------------------------------------------------------------
+
+    /// Regression for `RejectedNeverApplied`: a 200 from batchChangeStatus
+    /// was recorded as applied for every device, including the ones Google's
+    /// per-device results said failed.
+    #[tokio::test]
+    async fn per_device_errors_in_a_200_are_failures_not_applied() {
+        let (server, client) = setup().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "changeChromeOsDeviceStatusResults": [
+                    {"deviceId": "dev-000", "response": {}},
+                    {"deviceId": "dev-001", "error": {"code": 9, "message": "device is not disabled"}},
+                    {"deviceId": "dev-002", "response": {}}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = client
+            .batch_change_status(
+                ChangeStatusAction::Deprovision(DeprovisionReason::RetiringDevice),
+                &ids(4),
+            )
+            .await;
+        assert_eq!(outcome.applied_ids(), vec!["dev-000", "dev-002"]);
+        assert_eq!(outcome.failed_ids(), vec!["dev-001"]);
+        assert_eq!(
+            outcome.indeterminate_ids(),
+            vec!["dev-003"],
+            "a device the response does not mention is unknown"
+        );
+        assert!(!outcome.is_complete());
+        let failed = outcome
+            .chunks
+            .iter()
+            .find(|c| c.device_ids == ["dev-001"])
+            .unwrap();
+        assert_eq!(
+            failed.result,
+            ChunkResult::Failed {
+                reason: "rpc code 9".into(),
+                message: "device is not disabled".into()
+            }
+        );
+    }
+
+    #[test]
+    fn per_device_outcomes_group_runs_and_handle_odd_bodies() {
+        let chunk = ids(3);
+        // No results listed: the whole chunk was accepted.
+        let all = per_device_outcomes(&chunk, Ok("{}".into()));
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].result, ChunkResult::Applied);
+        let all = per_device_outcomes(&chunk, Ok(String::new()));
+        assert_eq!(all[0].result, ChunkResult::Applied);
+        // An unreadable body is not guessed at.
+        let garbled = per_device_outcomes(&chunk, Ok("<html>".into()));
+        assert_eq!(garbled.len(), 1);
+        assert_eq!(garbled[0].result.kind(), "indeterminate");
+        let unread = per_device_outcomes(&chunk, Err("connection reset".into()));
+        assert_eq!(unread[0].result.kind(), "indeterminate");
+        // Consecutive successes share one outcome.
+        let body = serde_json::json!({"changeChromeOsDeviceStatusResults": [
+            {"deviceId": "dev-000"}, {"deviceId": "dev-001"}, {"deviceId": "dev-002"}
+        ]})
+        .to_string();
+        let grouped = per_device_outcomes(&chunk, Ok(body));
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].device_ids, chunk);
+    }
+
+    #[test]
+    fn conforms_to_tla_chromeos_device_writes() {
+        let spec = chalk_formal::Spec::load("ChromeOsDeviceWrites");
+        spec.assert_int("MoveChunkMax", i64::try_from(MOVE_OU_CHUNK_MAX).unwrap());
+        spec.assert_int(
+            "ChangeStatusChunkMax",
+            i64::try_from(CHANGE_STATUS_CHUNK_MAX).unwrap(),
+        );
+
+        // classify_chunk for every error class, plus the 2xx path ("ok").
+        let mut answers: Vec<(String, &'static str)> = GoogleErrorClass::samples()
+            .into_iter()
+            .map(|class| {
+                let err = GoogleApiError {
+                    status: None,
+                    reason: None,
+                    message: String::new(),
+                    operation: "op".into(),
+                    attempts: 1,
+                    class: class.clone(),
+                };
+                (class.name().to_string(), classify_error(&err).kind())
+            })
+            .collect();
+        answers.push(("ok".into(), ChunkResult::Applied.kind()));
+        spec.assert_mapping(
+            "ChunkClassification",
+            answers,
+            |(n, _)| n.clone(),
+            |(_, k)| *k,
+        );
+
+        let limits = [
+            ("annotatedUser", MAX_ANNOTATED_USER_LEN),
+            ("annotatedAssetId", MAX_ANNOTATED_ASSET_ID_LEN),
+            ("annotatedLocation", MAX_ANNOTATED_LOCATION_LEN),
+            ("notes", MAX_NOTES_LEN),
+        ];
+        spec.assert_mapping(
+            "AnnotationLimits",
+            limits,
+            |(f, _)| *f,
+            |(_, n)| i64::try_from(*n).unwrap(),
+        );
+        // ...and each builder enforces exactly its limit.
+        let at = |n: usize| "x".repeat(n);
+        assert!(AnnotatedFields::new()
+            .with_annotated_asset_id(at(MAX_ANNOTATED_ASSET_ID_LEN))
+            .is_ok());
+        assert!(AnnotatedFields::new()
+            .with_annotated_asset_id(at(MAX_ANNOTATED_ASSET_ID_LEN + 1))
+            .is_err());
     }
 }

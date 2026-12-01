@@ -284,9 +284,13 @@ mod tests {
         let sources = [MigrationSource::Clever, MigrationSource::ClassLink];
         spec.assert_strings(
             "Sources",
-            sources
-                .iter()
-                .map(|s| serde_json::to_value(s).unwrap().as_str().unwrap().to_string()),
+            sources.iter().map(|s| {
+                serde_json::to_value(s)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }),
         );
         for source in &sources {
             let steps = generate_cutover_steps(source);

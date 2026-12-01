@@ -359,12 +359,8 @@ pub async fn google_sync_settings_submit(
         Some(r) => r.clone(),
         None => return Err(no_tenant_config_html()),
     };
-    let existing = repo
-        .get_google_sync_config()
-        .await
-        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
-        .unwrap_or_default();
-
+    // The body before the stored row: read the row right before the write,
+    // so "keep" keeps a key saved meanwhile rather than an older one.
     let parts = match read_multipart_parts(multipart).await {
         Ok(p) => p,
         Err(e) => {
@@ -374,16 +370,17 @@ pub async fn google_sync_settings_submit(
             )))
         }
     };
+    let existing = repo
+        .get_google_sync_config()
+        .await
+        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
+        .unwrap_or_default();
 
-    let new_key = parts.file_bytes("service_account_key_file");
-    let clear = parts.text_or_empty("clear_service_account_key") == "true";
-    let service_account_key = if clear {
-        None
-    } else if let Some(bytes) = new_key {
-        Some(bytes)
-    } else {
-        existing.service_account_key
-    };
+    let service_account_key = upload_or_keep(
+        parts.file_bytes("service_account_key_file"),
+        parts.text_or_empty("clear_service_account_key") == "true",
+        existing.service_account_key,
+    );
 
     let record = GoogleSyncConfigRecord {
         enabled: parts.text_or_empty("enabled") == "true",
@@ -474,12 +471,6 @@ pub async fn identity_settings_submit(
         Some(r) => r.clone(),
         None => return Err(no_tenant_config_html()),
     };
-    let existing = repo
-        .get_idp_config()
-        .await
-        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
-        .unwrap_or_default();
-
     let parts = match read_multipart_parts(multipart).await {
         Ok(p) => p,
         Err(e) => {
@@ -489,6 +480,11 @@ pub async fn identity_settings_submit(
             )))
         }
     };
+    let existing = repo
+        .get_idp_config()
+        .await
+        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
+        .unwrap_or_default();
 
     let saml_cert = upload_or_keep(
         parts.file_bytes("saml_cert_file"),
@@ -540,10 +536,11 @@ pub async fn identity_settings_submit(
     }
 }
 
-/// File-upload variant of `secret_field_bytes`: prefer the uploaded bytes,
-/// otherwise honour `clear`, otherwise fall back to the previously stored
-/// value.
-fn upload_or_keep(
+/// File-upload variant of `secret_field_bytes`: `clear` wins, then a
+/// non-empty upload, then the previously stored value. Every key-bearing form
+/// (these settings pages and the Google connect page) resolves through this
+/// one rule; `formal/tla/FirstRunConnect.tla` holds it as `KeyResolution`.
+pub(crate) fn upload_or_keep(
     uploaded: Option<Vec<u8>>,
     clear: bool,
     previous: Option<Vec<u8>>,
@@ -668,12 +665,6 @@ pub async fn ad_sync_settings_submit(
         Some(r) => r.clone(),
         None => return Err(no_tenant_config_html()),
     };
-    let existing = repo
-        .get_ad_sync_config()
-        .await
-        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
-        .unwrap_or_default();
-
     let parts = match read_multipart_parts(multipart).await {
         Ok(p) => p,
         Err(e) => {
@@ -683,6 +674,11 @@ pub async fn ad_sync_settings_submit(
             )))
         }
     };
+    let existing = repo
+        .get_ad_sync_config()
+        .await
+        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
+        .unwrap_or_default();
 
     let bind_password = {
         let new_pw = parts.text_or_empty("bind_password");
@@ -1259,6 +1255,35 @@ mod tests {
             upload_or_keep(None, false, Some(b"p".to_vec())),
             Some(b"p".to_vec())
         );
+    }
+
+    /// The three-way rule every key-bearing form uses, against the spec.
+    #[test]
+    fn conforms_to_tla_first_run_connect_key_resolution() {
+        let spec = chalk_formal::Spec::load("FirstRunConnect");
+        let previous = Some(b"previous".to_vec());
+        let new = Some(b"new".to_vec());
+        spec.assert_mapping(
+            "KeyResolution",
+            ["clear", "upload", "blank"],
+            |c| *c,
+            |c| {
+                let (uploaded, clear) = match *c {
+                    "clear" => (new.clone(), true),
+                    "upload" => (new.clone(), false),
+                    _ => (None, false),
+                };
+                match upload_or_keep(uploaded, clear, previous.clone()) {
+                    None => "none",
+                    Some(v) if v == b"new" => "new",
+                    Some(_) => "previous",
+                }
+            },
+        );
+        // The text-field twin agrees: blank keeps, a value replaces, clear
+        // removes — and clear wins over a value.
+        assert_eq!(secret_field_bytes("  ", false, previous.clone()), previous);
+        assert_eq!(secret_field_bytes("new", true, previous.clone()), None);
     }
 
     #[test]

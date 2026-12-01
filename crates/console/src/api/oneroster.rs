@@ -1764,11 +1764,18 @@ mod tests {
         let state = test_state().await;
         seed_orgs(
             &state,
-            &[("m", OrgType::School), ("b", OrgType::School), ("x", OrgType::School)],
+            &[
+                ("m", OrgType::School),
+                ("b", OrgType::School),
+                ("x", OrgType::School),
+            ],
         )
         .await;
         let response = get(api_router(state.clone()), "/api/oneroster/v1p1/orgs").await;
-        assert_eq!(ids_of(&get_json(response).await, "orgs"), vec!["b", "m", "x"]);
+        assert_eq!(
+            ids_of(&get_json(response).await, "orgs"),
+            vec!["b", "m", "x"]
+        );
     }
 
     /// Regression: `offset + limit` overflowed for an offset near usize::MAX

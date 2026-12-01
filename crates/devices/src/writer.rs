@@ -46,18 +46,7 @@ fn per_device(outcome: BatchOutcome) -> Vec<RemoteOutcome> {
         .chunks
         .into_iter()
         .flat_map(|chunk| {
-            let result = match &chunk.result {
-                ChunkResult::Applied => RemoteResult::Applied,
-                ChunkResult::Failed { reason, message } => RemoteResult::Failed {
-                    // Both, because they answer different questions: the reason
-                    // is what to fix (`forbidden` means delegation), and the
-                    // message is what Google actually said.
-                    message: format!("{reason}: {message}"),
-                },
-                ChunkResult::Indeterminate { detail } => RemoteResult::Indeterminate {
-                    detail: detail.clone(),
-                },
-            };
+            let result = chunk_verdict(&chunk.result);
             chunk
                 .device_ids
                 .into_iter()
@@ -67,6 +56,42 @@ fn per_device(outcome: BatchOutcome) -> Vec<RemoteOutcome> {
                 })
         })
         .collect()
+}
+
+/// One chunk's answer, as every device in it will hear it. Never narrowed:
+/// an unknown chunk is unknown for each of its devices.
+pub(crate) fn chunk_verdict(result: &ChunkResult) -> RemoteResult {
+    match result {
+        ChunkResult::Applied => RemoteResult::Applied,
+        ChunkResult::Failed { reason, message } => RemoteResult::Failed {
+            // Both, because they answer different questions: the reason
+            // is what to fix (`forbidden` means delegation), and the
+            // message is what Google actually said.
+            message: format!("{reason}: {message}"),
+        },
+        ChunkResult::Indeterminate { detail } => RemoteResult::Indeterminate {
+            detail: detail.clone(),
+        },
+    }
+}
+
+/// One annotated-field PATCH's answer.
+///
+/// The client's error for a PATCH covers a refusal *and* a timeout or server
+/// error after the request went out; its class is gone by the time it
+/// reaches here. `failed` promises the device provably did not change, and
+/// nothing here can keep that promise, so every error from Google is
+/// `indeterminate` — "may have applied, verify" — with Google's words in the
+/// detail. (Reporting them `failed` was the bug: a timed-out write read as
+/// safe to re-arm.) Only refusals this writer makes itself, before sending,
+/// are `failed`.
+pub(crate) fn field_verdict(result: chalk_core::error::Result<()>) -> RemoteResult {
+    match result {
+        Ok(()) => RemoteResult::Applied,
+        Err(e) => RemoteResult::Indeterminate {
+            detail: e.to_string(),
+        },
+    }
 }
 
 #[async_trait]
@@ -123,12 +148,7 @@ impl RemoteWriter for ChromeOsWriter {
         // a failed device must not cancel the ones behind it.
         let mut out = Vec::with_capacity(device_ids.len());
         for id in device_ids {
-            let result = match self.client.update_annotated_fields(id, &fields).await {
-                Ok(()) => RemoteResult::Applied,
-                Err(e) => RemoteResult::Failed {
-                    message: e.to_string(),
-                },
-            };
+            let result = field_verdict(self.client.update_annotated_fields(id, &fields).await);
             out.push(RemoteOutcome {
                 device_id: id.clone(),
                 result,

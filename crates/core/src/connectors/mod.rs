@@ -150,10 +150,8 @@ pub async fn fetch_oneroster_payload<N: RosterNormalizer>(
         users: fetch_collection(client, users, |r: UsersResponse| r.users).await?,
         courses: fetch_collection(client, courses, |r: CoursesResponse| r.courses).await?,
         classes: fetch_collection(client, classes, |r: ClassesResponse| r.classes).await?,
-        enrollments: fetch_collection(client, enrollments, |r: EnrollmentsResponse| {
-            r.enrollments
-        })
-        .await?,
+        enrollments: fetch_collection(client, enrollments, |r: EnrollmentsResponse| r.enrollments)
+            .await?,
         demographics: fetch_collection(client, demographics, |r: DemographicsListResponse| {
             r.demographics
         })

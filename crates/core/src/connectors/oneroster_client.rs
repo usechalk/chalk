@@ -161,9 +161,12 @@ impl OneRosterClient {
     /// The `Authorization` header value for the current token.
     async fn bearer(&self) -> Result<String> {
         let token = self.access_token.read().await;
-        token.as_ref().map(|t| format!("Bearer {t}")).ok_or_else(|| {
-            ChalkError::Sync("Not authenticated. Call authenticate() first.".to_string())
-        })
+        token
+            .as_ref()
+            .map(|t| format!("Bearer {t}"))
+            .ok_or_else(|| {
+                ChalkError::Sync("Not authenticated. Call authenticate() first.".to_string())
+            })
     }
 
     /// GET `url` with the current token. A 401 re-authenticates and retries,

@@ -121,7 +121,10 @@ fn field_selection_keeps_sourced_id_always() {
 #[test]
 fn non_ascii_filters_parse_instead_of_panicking() {
     let f = parse_filter("givenName~José and role='student'").unwrap();
-    assert!(matches(&json!({"givenName": "José Luis", "role": "student"}), &f));
+    assert!(matches(
+        &json!({"givenName": "José Luis", "role": "student"}),
+        &f
+    ));
     let f = parse_filter("familyName='İnan' AND role='student'").unwrap();
     let s = json!({"familyName": "İnan", "role": "student"});
     assert!(matches(&s, &f));
@@ -144,5 +147,14 @@ fn sorting_mixed_types_is_a_total_order() {
     ];
     sort_items(&mut items, "metadata.k", false);
     let ids: Vec<_> = items.iter().map(|v| v["sourcedId"].clone()).collect();
-    assert_eq!(ids, vec![json!("t"), json!("n1"), json!("n2"), json!("s1"), json!("s2")]);
+    assert_eq!(
+        ids,
+        vec![
+            json!("t"),
+            json!("n1"),
+            json!("n2"),
+            json!("s1"),
+            json!("s2")
+        ]
+    );
 }

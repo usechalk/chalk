@@ -41,7 +41,9 @@ IntunePageSize == 200
 JamfStopsOn    == {"empty_page", "total_reached"}
 \* What a Graph page's next link may be, and which of them the walk follows.
 LinkKinds      == {"none", "onwards", "off_host", "repeat"}
-FollowedLinks  == {"onwards"}
+\* follows_from: a link is followed iff it stays on the Graph host. A repeat
+\* is on the host, so it is followed, and the visited check refuses it.
+FollowedLinks  == {"onwards", "repeat"}
 
 CONSTANTS NumDevices,    \* devices in the fleet (both consoles)
           MaxFailures    \* transient request failures available
@@ -125,29 +127,37 @@ IntunePage ==
             intune' = [intune EXCEPT !.phase = "failed"] /\ UNCHANGED failures
        ELSE \/ /\ failures' = failures
                /\ \E link \in LinkKinds:
+                    \* Graph's chain is the only record of what exists: it
+                    \* ends exactly at the last page (a truncated chain is
+                    \* indistinguishable from a small fleet to any client).
                     /\ (link = "onwards" => p < NumDevices)
+                    /\ (link = "none" => p = NumDevices)
                     /\ (link = "repeat" => p > 1)
                     /\ LET seen == intune.visited \cup {p}
                            got  == intune.got \cup {p}
                        IN CASE link = "none" ->
                                  intune' = [intune EXCEPT !.visited = seen, !.got = got, !.phase = "done"]
                             [] link \in FollowedLinks ->
-                                 intune' = [intune EXCEPT !.visited = seen, !.got = got, !.page = p + 1]
-                            [] link = "repeat" ->
-                                 \* follows_from passes (same host); the visited
-                                 \* check stops it on the next step.
-                                 intune' = [intune EXCEPT !.visited = seen, !.got = got, !.page = 1]
-                            [] link = "off_host" ->
-                                 \* follows_from fails: refused, never requested.
+                                 \* The next request goes wherever the link points.
+                                 intune' = [intune EXCEPT !.visited = seen, !.got = got,
+                                                          !.page = IF link = "repeat" \/ p = NumDevices
+                                                                   THEN 1 ELSE p + 1,
+                                                          !.offHost = @ \/ link = "off_host"]
+                            [] OTHER ->
+                                 \* Refused, never requested.
                                  intune' = [intune EXCEPT !.visited = seen, !.phase = "failed"]
             \/ Fail /\ intune' = [intune EXCEPT !.phase = "failed"]
     /\ UNCHANGED jamf
 
-Next == JamfToken \/ JamfPage \/ IntuneToken \/ IntunePage
+Terminal == jamf.phase \in {"done", "failed"} /\ intune.phase \in {"done", "failed"}
+
+\* Both fetches have returned: the intended end (deadlock checking stays on
+\* for every other state, so a walk stuck mid-fleet is still caught).
+Returned == Terminal /\ UNCHANGED vars
+
+Next == JamfToken \/ JamfPage \/ IntuneToken \/ IntunePage \/ Returned
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(JamfToken \/ JamfPage) /\ WF_vars(IntuneToken \/ IntunePage)
-
-Terminal == jamf.phase \in {"done", "failed"} /\ intune.phase \in {"done", "failed"}
 
 \* ---- Properties ---------------------------------------------------------
 

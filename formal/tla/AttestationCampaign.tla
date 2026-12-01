@@ -36,24 +36,31 @@ Conditions   == {"good", "fair", "poor", "broken"}
 HaveAnswers  == {"yes", "no"}
 MaxNoteChars == 500
 
-CONSTANTS Principals, Scope, Loans, SchoolOf, MaxAsks
+CONSTANTS MaxAsks
+
+\* The model's world: the district (no boundary) and a technician granted
+\* school A; one loan at each school.
+Principals == {"district", "tech"}
+Scope      == [district |-> {"sA", "sB"}, tech |-> {"sA"}]
+Loans      == {"l1", "l2"}
+SchoolOf   == [l1 |-> "sA", l2 |-> "sB"]
 
 VARIABLES
     open,       \* loan -> still checked out?
     asks,       \* ask id -> [loan, answered, has, condition, note, openAtCreate]
     nextAsk,
     emailed,    \* ghost: <<principal, loan>> for every ask a principal created or re-sent
-    firstAnswer,\* ghost: ask id -> the first answer recorded, or "none"
+    firstAnswer,\* ghost: ask id -> the first answer recorded, or Unanswered
     pc          \* principal -> loans its running campaign still has to visit
 
 vars == <<open, asks, nextAsk, emailed, firstAnswer, pc>>
 
 AskIds == 1..MaxAsks
-NoteLens == {0, MaxNoteChars + 1}     \* empty, and one character too many
 \* attest_submit trims the note to MaxNoteChars characters.
 Stored(n) == IF n > MaxNoteChars THEN MaxNoteChars ELSE n
 
 InScope(p, l) == SchoolOf[l] \in Scope[p]
+Unanswered == <<"none", "none">>
 Pending(l) == {a \in DOMAIN asks : asks[a].loan = l /\ ~asks[a].answered}
 
 TypeOK ==
@@ -65,7 +72,7 @@ TypeOK ==
                       openAtCreate: BOOLEAN]
     /\ nextAsk \in 1..(MaxAsks + 1)
     /\ emailed \subseteq Principals \X Loans
-    /\ firstAnswer \in [DOMAIN asks -> (HaveAnswers \X Conditions) \cup {"none"}]
+    /\ firstAnswer \in [DOMAIN asks -> (HaveAnswers \cup {"none"}) \X (Conditions \cup {"none"})]
     /\ pc \in [Principals -> SUBSET Loans]
 
 Init ==
@@ -73,7 +80,7 @@ Init ==
     /\ asks = [a \in {} |-> {}]
     /\ nextAsk = 1
     /\ emailed = {}
-    /\ firstAnswer = [a \in {} |-> "none"]
+    /\ firstAnswer = [a \in {} |-> Unanswered]
     /\ pc = [p \in Principals |-> {}]
 
 \* start_campaign: snapshot of scoped_open_loans.
@@ -96,7 +103,7 @@ CreateAsk(p, l) ==
                           condition |-> "none", note |-> 0, openAtCreate |-> open[l]]
                     ELSE asks[a]]
               /\ firstAnswer' = [a \in DOMAIN firstAnswer \cup {nextAsk} |->
-                    IF a = nextAsk THEN "none" ELSE firstAnswer[a]]
+                    IF a = nextAsk THEN Unanswered ELSE firstAnswer[a]]
               /\ nextAsk' = nextAsk + 1
               /\ emailed' = emailed \cup {<<p, l>>}
          ELSE UNCHANGED <<asks, firstAnswer, nextAsk, emailed>>
@@ -127,8 +134,9 @@ CheckIn(l) ==
 Next ==
     \/ \E p \in Principals : Start(p) \/ Resend(p)
     \/ \E p \in Principals, l \in Loans : CreateAsk(p, l)
-    \/ \E a \in AskIds, h \in HaveAnswers, c \in {"good", "broken"}, n \in NoteLens :
-         Respond(a, h, c, n)
+    \* Two different answers are enough to catch an overwrite; the over-long
+    \* note exercises the trim.
+    \/ \E a \in AskIds, h \in HaveAnswers : Respond(a, h, "broken", MaxNoteChars + 1)
     \/ \E l \in Loans : CheckIn(l)
 
 Spec == Init /\ [][Next]_vars

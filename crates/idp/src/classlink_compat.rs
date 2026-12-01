@@ -428,14 +428,15 @@ fn classlink_db_err(e: ChalkError) -> ClassLinkError {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
-    use chalk_core::db::repository::OidcCodeRepository;
+    use axum::http::{header, Request};
+    use chalk_core::db::repository::{AccessTokenRepository, OidcCodeRepository};
     use chalk_core::db::sqlite::SqliteRepository;
+    use chalk_core::models::access_token::AccessToken;
     use chalk_core::models::common::{OrgType, RoleType, Status};
     use chalk_core::models::org::Org;
-    use chalk_core::models::sso::{SsoPartner, SsoPartnerSource, SsoProtocol};
+    use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol};
     use chalk_core::models::user::User;
-    use chrono::Utc;
+    use chrono::{Duration, Utc};
     use tower::ServiceExt;
 
     fn test_partner() -> SsoPartner {
@@ -524,19 +525,21 @@ mod tests {
     }
 
     async fn create_access_token(repo: &SqliteRepository) -> String {
-        let now = Utc::now();
+        token_for(repo, "test-client").await
+    }
+
+    async fn token_for(repo: &SqliteRepository, client: &str) -> String {
         let token = generate_random_hex(64);
-        let access_code = OidcAuthorizationCode {
-            code: token.clone(),
-            client_id: "test-client".to_string(),
-            user_sourced_id: "user-1".to_string(),
-            redirect_uri: String::new(),
-            scope: "access_token openid".to_string(),
-            nonce: None,
-            created_at: now,
-            expires_at: now + Duration::hours(1),
-        };
-        repo.create_oidc_code(&access_code).await.unwrap();
+        repo.create_access_token(&AccessToken::issue(
+            token.clone(),
+            client,
+            "user-1",
+            "openid",
+            Utc::now(),
+            3600,
+        ))
+        .await
+        .unwrap();
         token
     }
 
@@ -841,5 +844,130 @@ mod tests {
         assert_eq!(val, sourced_id_to_integer("user-1"));
         // Value must be positive
         assert!(val > 0);
+    }
+
+    /// A token issued to some other protocol's client (or to a ClassLink
+    /// partner since disabled) is not a ClassLink credential.
+    #[tokio::test]
+    async fn my_info_refuses_tokens_of_other_clients() {
+        let repo = test_repo().await;
+        seed_org_and_user(&repo, RoleType::Student).await;
+        let foreign = token_for(&repo, "oidc-client").await;
+        let disabled = token_for(&repo, "off-client").await;
+        let mut oidc = test_partner();
+        oidc.protocol = SsoProtocol::Oidc;
+        oidc.oidc_client_id = Some("oidc-client".to_string());
+        let mut off = test_partner();
+        off.enabled = false;
+        off.oidc_client_id = Some("off-client".to_string());
+        let state = Arc::new(ClassLinkCompatState {
+            repo: Arc::new(repo),
+            partners: vec![test_partner(), oidc, off],
+            signing_key: vec![],
+            public_url: "https://chalk.school.edu".to_string(),
+        });
+        for token in [foreign, disabled] {
+            let resp = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/v2/my/info")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    /// Authorize checks the partner's role list like the portal tile does.
+    #[tokio::test]
+    async fn authorize_denies_a_role_the_partner_excludes() {
+        use chalk_core::db::repository::PortalSessionRepository;
+        use chalk_core::models::sso::PortalSession;
+        let repo = test_repo().await;
+        seed_org_and_user(&repo, RoleType::Student).await;
+        repo.create_portal_session(&PortalSession {
+            id: "ps".to_string(),
+            user_sourced_id: "user-1".to_string(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .await
+        .unwrap();
+        let mut partner = test_partner();
+        partner.roles = vec!["teacher".to_string()];
+        let state = Arc::new(ClassLinkCompatState {
+            repo: Arc::new(repo),
+            partners: vec![partner],
+            signing_key: vec![],
+            public_url: "https://chalk.school.edu".to_string(),
+        });
+        let resp = test_app(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/oauth2/v2/auth?client_id=test-client&redirect_uri=https://app.example.com/callback&response_type=code&scope=openid&state=z")
+                    .header(header::COOKIE, "chalk_portal=ps")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            resp.headers()[header::LOCATION],
+            "https://app.example.com/callback?error=access_denied&state=z"
+        );
+    }
+
+    /// The access token lands in access_tokens (not the codes table) and a
+    /// replayed code is refused.
+    #[tokio::test]
+    async fn token_exchange_is_single_use_and_issues_a_real_access_token() {
+        let repo = test_repo().await;
+        seed_org_and_user(&repo, RoleType::Student).await;
+        let now = Utc::now();
+        repo.create_oidc_code(&OidcAuthorizationCode {
+            code: "once".to_string(),
+            client_id: "test-client".to_string(),
+            user_sourced_id: "user-1".to_string(),
+            redirect_uri: "https://app.example.com/callback".to_string(),
+            scope: "openid".to_string(),
+            nonce: None,
+            created_at: now,
+            expires_at: now + Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+        let state = test_state(repo);
+        let body = "grant_type=authorization_code&code=once&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&client_id=test-client&client_secret=test-secret";
+        let send = |state: Arc<ClassLinkCompatState>| async move {
+            let resp = test_app(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/oauth2/v2/token")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+        };
+        let (status, json) = send(state.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = json["access_token"].as_str().unwrap();
+        let stored = state.repo.get_access_token(token).await.unwrap().unwrap();
+        assert_eq!(stored.client_id, "test-client");
+        assert!(state.repo.get_oidc_code(token).await.unwrap().is_none());
+        let (status, json) = send(state).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "invalid_grant");
     }
 }

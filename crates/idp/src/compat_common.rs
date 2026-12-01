@@ -605,4 +605,118 @@ mod tests {
             Some(("form-id".to_string(), "form-secret".to_string()))
         );
     }
+
+    // -- append_query --
+
+    #[test]
+    fn append_query_keeps_an_existing_query_and_skips_empty_values() {
+        assert_eq!(
+            append_query("https://a/cb", &[("code", "x"), ("state", "")]),
+            "https://a/cb?code=x"
+        );
+        assert_eq!(
+            append_query("https://a/cb?t=1", &[("code", "x"), ("state", "s t&u")]),
+            "https://a/cb?t=1&code=x&state=s%20t%26u"
+        );
+    }
+
+    // -- client secrets --
+
+    fn partner(secret: Option<&str>) -> SsoPartner {
+        SsoPartner {
+            id: "p".into(),
+            name: "P".into(),
+            logo_url: None,
+            protocol: SsoProtocol::Oidc,
+            enabled: true,
+            source: chalk_core::models::sso::SsoPartnerSource::Toml,
+            tenant_id: None,
+            roles: vec![],
+            audience: None,
+            saml_entity_id: None,
+            saml_acs_url: None,
+            oidc_client_id: Some("c".into()),
+            oidc_client_secret: secret.map(str::to_string),
+            oidc_redirect_uris: vec![],
+            launch_url: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn client_secret_must_match_exactly_and_exist() {
+        assert!(client_secret_matches(&partner(Some("s3cret")), "s3cret"));
+        assert!(!client_secret_matches(&partner(Some("s3cret")), "s3cre"));
+        assert!(!client_secret_matches(&partner(Some("s3cret")), "s3creT"));
+        assert!(!client_secret_matches(&partner(None), ""));
+    }
+
+    #[test]
+    fn find_client_matches_protocol_enabled_and_id() {
+        let mut off = partner(Some("x"));
+        off.enabled = false;
+        let partners = vec![off, partner(Some("y"))];
+        let found = find_client(&partners, SsoProtocol::Oidc, "c").unwrap();
+        assert_eq!(found.oidc_client_secret.as_deref(), Some("y"));
+        assert!(find_client(&partners, SsoProtocol::CleverCompat, "c").is_none());
+    }
+
+    // -- redemption checks --
+
+    fn code_row(now: DateTime<Utc>) -> OidcAuthorizationCode {
+        OidcAuthorizationCode {
+            code: "k".into(),
+            client_id: "c".into(),
+            user_sourced_id: "u".into(),
+            redirect_uri: "https://a/cb".into(),
+            scope: "openid".into(),
+            nonce: None,
+            created_at: now,
+            expires_at: now + Duration::minutes(CODE_TTL_MINUTES),
+        }
+    }
+
+    #[test]
+    fn redemption_checks_expiry_client_and_exact_redirect() {
+        let now = Utc::now();
+        let row = code_row(now);
+        assert_eq!(check_redemption(&row, "c", "https://a/cb", now), Ok(()));
+        assert_eq!(
+            check_redemption(&row, "c", "https://a/cb", row.expires_at),
+            Err(RedeemRejection::Expired)
+        );
+        assert_eq!(
+            check_redemption(&row, "other", "https://a/cb", now),
+            Err(RedeemRejection::ClientMismatch)
+        );
+        assert_eq!(
+            check_redemption(&row, "c", "https://a/cb/", now),
+            Err(RedeemRejection::RedirectMismatch)
+        );
+        // A row with no redirect_uri was an access token, never a code.
+        let mut legacy = code_row(now);
+        legacy.redirect_uri.clear();
+        assert_eq!(
+            check_redemption(&legacy, "c", "", now),
+            Err(RedeemRejection::RedirectMismatch)
+        );
+    }
+
+    #[test]
+    fn bearer_token_requires_the_bearer_scheme_and_a_value() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(bearer_token(&headers), None);
+        headers.insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
+        assert_eq!(bearer_token(&headers), Some("abc"));
+        headers.insert(header::AUTHORIZATION, "Bearer ".parse().unwrap());
+        assert_eq!(bearer_token(&headers), None);
+        headers.insert(header::AUTHORIZATION, "Basic abc".parse().unwrap());
+        assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[test]
+    fn escape_html_escapes_markup() {
+        assert_eq!(escape_html(r#"<a href="x">'&'</a>"#), "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;");
+    }
 }

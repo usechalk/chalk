@@ -463,3 +463,131 @@ async fn a_tampered_create_item_fails_the_staleness_guard() {
         "nothing was created"
     );
 }
+
+// ---------------------------------------------------------------------------
+// AssetCsvImportPlan
+// ---------------------------------------------------------------------------
+
+/// Regression (OneRowPerDevice): a row matched by serial and a later row
+/// matched by tag could both resolve to one device, so the outcome of the
+/// commit depended on row order.
+#[tokio::test]
+async fn a_device_named_by_serial_and_by_tag_is_claimed_by_one_row() {
+    let f = fixture().await;
+    device(&f, "a").await;
+
+    let p = plan(
+        &f,
+        b"serial_number,asset_tag,location\nSN-a,,Room 1\n,CB-a,Room 2\n",
+    )
+    .await;
+    assert_eq!(p.updated_count, 1);
+    assert_eq!(p.rejected.len(), 1);
+    assert_eq!(p.rejected[0].line, 3);
+    assert!(
+        p.rejected[0].message.contains("earlier row"),
+        "{:?}",
+        p.rejected
+    );
+    let locations: Vec<String> = items(&f, &p.change_set_id)
+        .await
+        .iter()
+        .filter_map(|i| i.new_value.clone())
+        .collect();
+    assert_eq!(locations, vec!["Room 1"]);
+}
+
+/// Regression (ItemsWithinCap): the cap was checked before each row, and one
+/// row adds an item per changed field, so a plan could end at
+/// MAX_PLAN_ITEMS + 12 -- past what the preview reads back when it counts
+/// destructive items.
+#[tokio::test]
+async fn a_multi_field_row_never_pushes_a_plan_past_the_cap() {
+    let f = fixture().await;
+    device(&f, "a").await;
+    let mut file = String::from("serial_number,location,notes\n");
+    for i in 0..(MAX_PLAN_ITEMS - 1) {
+        file.push_str(&format!("SN-new-{i},,\n"));
+    }
+    file.push_str("SN-a,Room 99,a new note\n");
+
+    let p = plan(&f, file.as_bytes()).await;
+    assert!(p.truncated);
+    assert_eq!(p.item_count, MAX_PLAN_ITEMS - 1);
+    assert_eq!(
+        p.updated_count, 0,
+        "the row that did not fit is not counted"
+    );
+}
+
+#[test]
+fn fits_in_plan_is_inclusive_of_the_cap() {
+    let cap = MAX_PLAN_ITEMS as usize;
+    assert!(fits_in_plan(cap - 2, 2));
+    assert!(!fits_in_plan(cap - 1, 2));
+    assert!(fits_in_plan(cap, 0));
+}
+
+#[tokio::test]
+async fn conforms_to_tla_asset_csv_import_plan() {
+    let spec = chalk_formal::Spec::load("AssetCsvImportPlan");
+    spec.assert_value(
+        "MatchKeyOrder",
+        chalk_formal::Value::Tuple(MATCH_KEY_ORDER.iter().map(|k| (*k).into()).collect()),
+    );
+    // match_key really tries them in that order.
+    let both = AssetCsvRow {
+        serial_number: Some("S".into()),
+        asset_tag: Some("T".into()),
+        ..Default::default()
+    };
+    let tag_only = AssetCsvRow {
+        asset_tag: Some("T".into()),
+        ..Default::default()
+    };
+    assert_eq!(both.match_key().map(|k| k.0), Some(MATCH_KEY_ORDER[0]));
+    assert_eq!(tag_only.match_key().map(|k| k.0), Some(MATCH_KEY_ORDER[1]));
+
+    // RowOutcomes: the outcome counters the plan's summary reports.
+    let f = fixture().await;
+    let p = plan(&f, b"serial_number\nSN-x\n").await;
+    let set = f
+        .sets
+        .get_change_set(&p.change_set_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let outcomes: Vec<String> = set
+        .summary
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter_map(|k| {
+            k.strip_suffix("Count")
+                .or_else(|| k.strip_suffix("Rows"))
+                .filter(|o| *o != "item")
+                .map(str::to_string)
+        })
+        .collect();
+    spec.assert_strings("RowOutcomes", outcomes);
+
+    // MaxFieldsPerRow: a row that changes every field it can.
+    let a = device(&f, "a").await;
+    let every = AssetCsvRow {
+        line: 2,
+        asset_tag: Some("CB-new".into()),
+        serial_number: Some("SN-new".into()),
+        asset_type: Some(AssetType::Tablet),
+        make: Some("Make".into()),
+        model: Some("Model".into()),
+        status: Some(AssetStatus::Repair),
+        location: Some("Room 99".into()),
+        funding_source: Some("Title I".into()),
+        vendor: Some("Vendor".into()),
+        po_number: Some("PO-1".into()),
+        purchase_date: chrono::NaiveDate::from_ymd_opt(2024, 1, 2),
+        warranty_expires: chrono::NaiveDate::from_ymd_opt(2027, 1, 2),
+        notes: Some("changed".into()),
+    };
+    spec.assert_int("MaxFieldsPerRow", update_items(&every, &a).len() as i64);
+}

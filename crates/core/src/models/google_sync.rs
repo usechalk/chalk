@@ -239,4 +239,32 @@ mod tests {
         };
         assert!(run.dry_run);
     }
+
+    #[test]
+    fn conforms_to_tla_google_sync_run_guard() {
+        let spec = chalk_formal::Spec::load("GoogleSyncRunGuard");
+        let all = GoogleSyncRunStatus::ALL;
+        spec.assert_strings("RunStatuses", all.iter().map(GoogleSyncRunStatus::as_str));
+        spec.assert_predicate(
+            "TerminalStatuses",
+            all.clone(),
+            |s| s.as_str(),
+            GoogleSyncRunStatus::is_terminal,
+        );
+        spec.assert_relation(
+            "RunTransitions",
+            all,
+            |s| s.as_str(),
+            |from, to| from.can_transition_to(to),
+        );
+    }
+
+    #[test]
+    fn conforms_to_tla_google_user_sync_statuses() {
+        let spec = chalk_formal::Spec::load("GoogleUserSync");
+        spec.assert_strings(
+            "SyncStatuses",
+            GoogleSyncStatus::ALL.iter().map(GoogleSyncStatus::as_str),
+        );
+    }
 }

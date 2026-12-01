@@ -86,7 +86,9 @@ pub fn username_base(given_name: &str, family_name: &str) -> String {
 /// the base so the whole thing fits in [`MAX_LOCAL_PART_LEN`].
 fn local_part(base: &str, suffix: Option<u32>) -> String {
     let digits = suffix.map(|n| n.to_string()).unwrap_or_default();
-    let keep = MAX_LOCAL_PART_LEN.saturating_sub(digits.len()).min(base.len());
+    let keep = MAX_LOCAL_PART_LEN
+        .saturating_sub(digits.len())
+        .min(base.len());
     // `base` is ASCII, so any byte index is a char boundary.
     format!("{}{digits}", &base[..keep])
 }
@@ -325,8 +327,7 @@ mod tests {
             let Value::Tuple(parts) = &example else {
                 panic!("{example} should be <<given, family, base>>");
             };
-            let [Value::Str(given), Value::Str(family), Value::Str(base)] = parts.as_slice()
-            else {
+            let [Value::Str(given), Value::Str(family), Value::Str(base)] = parts.as_slice() else {
                 panic!("{example} should be <<given, family, base>>");
             };
             assert_eq!(

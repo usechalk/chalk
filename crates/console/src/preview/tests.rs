@@ -703,3 +703,130 @@ async fn a_reversible_google_change_is_not_treated_as_destructive() {
     );
     assert_eq!(queued_commits(&f).await, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Regressions found while modelling formal/tla/ChangeSetLifecycle.tla and
+// formal/tla/ChangePlanPaging.tla
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_change_plan_paging() {
+    let spec = chalk_formal::Spec::load("ChangePlanPaging");
+    spec.assert_int("PageLimit", MAX_PAGE_LIMIT);
+    spec.assert_int("MaxPlanItems", PLAN_CEILING);
+}
+
+async fn item_ids(f: &Fx, id: &str) -> Vec<i64> {
+    f.repo
+        .list_items(id, None, PageRequest::new(50, 0))
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.id)
+        .collect()
+}
+
+/// The regression: exclude marked the posted item id without checking it
+/// belonged to the set in the URL, so a stale or crafted form could strike out
+/// an applied item of another, committed set — erasing what had happened.
+#[tokio::test]
+async fn excluding_an_item_of_another_set_changes_nothing() {
+    let f = fixture().await;
+    device(&f, "a").await;
+    device(&f, "b").await;
+    let done = planned(&f, "cs-done", vec![local_item("a", "active", "repair")]).await;
+    let open = planned(&f, "cs-open", vec![local_item("b", "active", "repair")]).await;
+    // Commit the first set for real, so its item is applied.
+    let sets: Arc<dyn ChangeSetRepository> = f.repo.clone();
+    chalk_core::change_commit::commit_change_set(&sets, &done, "hash", 1, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let applied = item_ids(&f, &done).await[0];
+
+    post(
+        f.state.clone(),
+        &format!("{PREVIEW_PATH}/{open}/exclude"),
+        &format!("item_id={applied}"),
+    )
+    .await;
+    let item = &f
+        .repo
+        .list_items(&done, None, PageRequest::new(5, 0))
+        .await
+        .unwrap()
+        .items[0];
+    assert_eq!(item.status, ChangeSetItemStatus::Applied);
+    assert!(item.applied_at.is_some(), "the audit truth survives");
+
+    // Its own item is still struck out normally.
+    let own = item_ids(&f, &open).await[0];
+    post(
+        f.state.clone(),
+        &format!("{PREVIEW_PATH}/{open}/exclude"),
+        &format!("item_id={own}"),
+    )
+    .await;
+    assert_eq!(f.repo.item_status_counts(&open).await.unwrap().skipped, 1);
+}
+
+/// A committed set whose items did not all land reads as partial — the
+/// derived status the CLI shows too — and a re-armed set cannot be discarded
+/// as though nothing happened.
+#[tokio::test]
+async fn a_partial_set_says_so_and_a_re_armed_set_is_not_discardable() {
+    let f = fixture().await;
+    device(&f, "a").await;
+    let id = planned(&f, "cs-p", vec![deprovision_item("a")]).await;
+    let sets: Arc<dyn ChangeSetRepository> = f.repo.clone();
+    // No writer: the Google item fails, so the set is committed but partial.
+    chalk_core::change_commit::commit_change_set(&sets, &id, "hash", 1, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, body) = get(f.state.clone(), &format!("{PREVIEW_PATH}/{id}")).await;
+    assert!(body.contains("This change set is partial."), "{body}");
+
+    sets.rearm_failed_items(&id).await.unwrap();
+    assert_eq!(
+        sets.get_change_set(&id).await.unwrap().unwrap().status,
+        ChangeSetStatus::Planned
+    );
+    post(f.state.clone(), &format!("{PREVIEW_PATH}/{id}/discard"), "").await;
+    assert_eq!(
+        sets.get_change_set(&id).await.unwrap().unwrap().status,
+        ChangeSetStatus::Planned,
+        "a set that was claimed once is never 'discarded, nothing changed'"
+    );
+}
+
+/// The regression: the preview counted destructive rows on its first page
+/// (250) and the commit handler on a request clamped to 500, so for a large
+/// deprovision the number shown was never the number demanded. Both count
+/// every row now.
+#[tokio::test]
+async fn the_confirmation_count_covers_every_page() {
+    let f = fixture().await;
+    let n = PREVIEW_PAGE_SIZE + MAX_PAGE_LIMIT + 1;
+    for i in 0..n {
+        device(&f, &format!("d{i:04}")).await;
+    }
+    let items: Vec<NewChangeSetItem> = (0..n)
+        .map(|i| deprovision_item(&format!("d{i:04}")))
+        .collect();
+    let id = planned(&f, "cs-big", items).await;
+
+    let (_, body) = get(f.state.clone(), &format!("{PREVIEW_PATH}/{id}")).await;
+    assert!(
+        body.contains(&format!("This releases {n} Chromebook")),
+        "the page states the whole count"
+    );
+    post(
+        f.state.clone(),
+        &format!("{PREVIEW_PATH}/{id}/commit"),
+        &format!("confirm={n}"),
+    )
+    .await;
+    assert_eq!(queued_commits(&f).await, 1, "the stated count is accepted");
+}

@@ -107,9 +107,9 @@ WriteRow(t) ==
           \in StatusTransitions
     /\ status' = IF toggler[t].status = "active" THEN "disabled" ELSE "active"
     /\ role' = toggler[t].role
-    /\ totpLost' = (totpLost \/ totp' # totp)
     /\ toggler' = [toggler EXCEPT ![t].pc = "idle"]
     /\ UNCHANGED <<exists, rows, totp, passLen, creator>>
+    /\ totpLost' = (totpLost \/ totp' # totp)
 
 \* The owner's security page (set_totp / confirm_totp / clear_totp).
 Enroll ==

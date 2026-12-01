@@ -13,6 +13,41 @@ pub enum SyncStatus {
     Failed,
 }
 
+impl SyncStatus {
+    pub const ALL: [SyncStatus; 4] = [
+        SyncStatus::Pending,
+        SyncStatus::Running,
+        SyncStatus::Completed,
+        SyncStatus::Failed,
+    ];
+
+    /// The stored (and serde) spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncStatus::Pending => "pending",
+            SyncStatus::Running => "running",
+            SyncStatus::Completed => "completed",
+            SyncStatus::Failed => "failed",
+        }
+    }
+
+    /// A run that will not change again.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, SyncStatus::Completed | SyncStatus::Failed)
+    }
+
+    /// The engine opens a row `running` and settles it exactly once; a
+    /// settled run is never re-settled (a completed run must not become
+    /// failed because reading it back failed). Nothing writes `pending`.
+    /// `formal/tla/SisSyncRun.tla` holds the same table.
+    pub fn can_transition_to(&self, to: &SyncStatus) -> bool {
+        matches!(
+            (self, to),
+            (SyncStatus::Running, SyncStatus::Completed) | (SyncStatus::Running, SyncStatus::Failed)
+        )
+    }
+}
+
 /// A record of a single sync operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +140,21 @@ mod tests {
             serde_json::to_string(&SyncStatus::Failed).unwrap(),
             "\"failed\""
         );
+    }
+
+    #[test]
+    fn sync_status_names_are_the_serde_names_and_terminal_is_final() {
+        for s in SyncStatus::ALL {
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+            if s.is_terminal() {
+                for to in SyncStatus::ALL {
+                    assert!(!s.can_transition_to(&to), "{s:?} -> {to:?}");
+                }
+            }
+        }
     }
 
     #[test]

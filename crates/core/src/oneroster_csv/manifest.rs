@@ -265,7 +265,10 @@ mod tests {
     fn mode_values_forgive_case_and_whitespace_but_not_typos() {
         assert_eq!(ProcessingMode::parse(" Bulk "), Some(ProcessingMode::Bulk));
         assert_eq!(ProcessingMode::parse("DELTA"), Some(ProcessingMode::Delta));
-        assert_eq!(ProcessingMode::parse("absent"), Some(ProcessingMode::Absent));
+        assert_eq!(
+            ProcessingMode::parse("absent"),
+            Some(ProcessingMode::Absent)
+        );
         assert_eq!(ProcessingMode::parse("blk"), None);
         assert_eq!(ProcessingMode::parse(""), None);
     }
@@ -273,10 +276,18 @@ mod tests {
     #[test]
     fn a_present_manifest_listing_nothing_is_still_present() {
         let dir = create_temp_dir();
-        fs::write(dir.path().join("manifest.csv"), "propertyName,value\nmanifest.version,1.0\n").unwrap();
+        fs::write(
+            dir.path().join("manifest.csv"),
+            "propertyName,value\nmanifest.version,1.0\n",
+        )
+        .unwrap();
         let manifest = Manifest::from_dir(dir.path()).unwrap();
         assert!(manifest.present);
         assert!(manifest.files.is_empty());
-        assert!(!Manifest::from_dir(create_temp_dir().path()).unwrap().present);
+        assert!(
+            !Manifest::from_dir(create_temp_dir().path())
+                .unwrap()
+                .present
+        );
     }
 }

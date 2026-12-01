@@ -379,10 +379,7 @@ pub async fn attest_submit(
     let Some(condition) = AttestCondition::parse(form.condition.trim()) else {
         return page("Pick a condition from the list.");
     };
-    let note = {
-        let n = form.note.trim();
-        (!n.is_empty()).then(|| n.chars().take(500).collect::<String>())
-    };
+    let note = chalk_core::models::attestation::stored_note(&form.note);
     match attest
         .respond_attestation(&token, has_item, condition, note.as_deref())
         .await

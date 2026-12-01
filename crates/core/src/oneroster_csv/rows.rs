@@ -779,12 +779,18 @@ impl DemographicsCsvRow {
             metadata: None,
             birth_date: csv_to_opt_date(&self.birth_date)?,
             sex,
-            american_indian_or_alaska_native: csv_to_opt_bool(&self.american_indian_or_alaska_native)?,
+            american_indian_or_alaska_native: csv_to_opt_bool(
+                &self.american_indian_or_alaska_native,
+            )?,
             asian: csv_to_opt_bool(&self.asian)?,
             black_or_african_american: csv_to_opt_bool(&self.black_or_african_american)?,
-            native_hawaiian_or_other_pacific_islander: csv_to_opt_bool(&self.native_hawaiian_or_other_pacific_islander)?,
+            native_hawaiian_or_other_pacific_islander: csv_to_opt_bool(
+                &self.native_hawaiian_or_other_pacific_islander,
+            )?,
             white: csv_to_opt_bool(&self.white)?,
-            demographic_race_two_or_more_races: csv_to_opt_bool(&self.demographic_race_two_or_more_races)?,
+            demographic_race_two_or_more_races: csv_to_opt_bool(
+                &self.demographic_race_two_or_more_races,
+            )?,
             hispanic_or_latino_ethnicity: csv_to_opt_bool(&self.hispanic_or_latino_ethnicity)?,
             country_of_birth_code: if self.country_of_birth_code.is_empty() {
                 None
@@ -1243,7 +1249,9 @@ mod tests {
             .to_model(&delta)
             .unwrap_err();
         assert!(err.to_string().contains("status"), "{err}");
-        let err = bare_org_row("tobedeleted", "").to_model(&delta).unwrap_err();
+        let err = bare_org_row("tobedeleted", "")
+            .to_model(&delta)
+            .unwrap_err();
         assert!(err.to_string().contains("dateLastModified"), "{err}");
         let org = bare_org_row("tobedeleted", "2025-01-15T12:00:00Z")
             .to_model(&delta)
@@ -1300,14 +1308,20 @@ mod tests {
         let mut rdr = csv::Reader::from_reader(courses.as_bytes());
         let row: CourseCsvRow = rdr.deserialize().next().unwrap().unwrap();
         let k = row.to_model(&ctx()).unwrap();
-        assert_eq!((k.org.as_str(), k.school_year.as_deref()), ("s1", Some("sy1")));
+        assert_eq!(
+            (k.org.as_str(), k.school_year.as_deref()),
+            ("s1", Some("sy1"))
+        );
 
         let sessions = "sourcedId,status,dateLastModified,title,type,startDate,endDate,parentSourcedId,schoolYear\n\
                         t1,,,Fall,term,2025-08-15,2025-12-20,sy1,2026\n";
         let mut rdr = csv::Reader::from_reader(sessions.as_bytes());
         let row: AcademicSessionCsvRow = rdr.deserialize().next().unwrap().unwrap();
         let t = row.to_model(&ctx()).unwrap();
-        assert_eq!((t.parent.as_deref(), t.school_year.as_str()), (Some("sy1"), "2026"));
+        assert_eq!(
+            (t.parent.as_deref(), t.school_year.as_str()),
+            (Some("sy1"), "2026")
+        );
     }
 
     #[test]
@@ -1323,7 +1337,8 @@ mod tests {
 
     #[test]
     fn an_unreadable_enabled_user_is_an_error_not_a_disabled_account() {
-        let users = "sourcedId,enabledUser,role,username,givenName,familyName\nu1,1,student,j,J,D\n";
+        let users =
+            "sourcedId,enabledUser,role,username,givenName,familyName\nu1,1,student,j,J,D\n";
         let mut rdr = csv::Reader::from_reader(users.as_bytes());
         let row: UserCsvRow = rdr.deserialize().next().unwrap().unwrap();
         let err = row.to_model(&ctx()).unwrap_err();

@@ -235,4 +235,127 @@ mod tests {
         assert!(verify_password(&hash, "").unwrap());
         assert!(!verify_password(&hash, "notempty").unwrap());
     }
+
+    #[test]
+    fn throttle_locks_after_the_limit_and_reopens_with_the_window() {
+        let t = LoginThrottle::new();
+        let now = Utc::now();
+        for _ in 0..MAX_FAILED_LOGINS {
+            drop(t.try_begin("Stu", now).expect("under the limit"));
+        }
+        assert!(t.try_begin("stu", now).is_none(), "locked, case-insensitively");
+        assert!(t.try_begin("other", now).is_some(), "per username");
+        let later = now + Duration::minutes(LOCKOUT_WINDOW_MINUTES);
+        assert!(t.try_begin("stu", later).is_some(), "a new window");
+    }
+
+    #[test]
+    fn a_success_gives_back_only_its_own_windows_slot() {
+        let t = LoginThrottle::new();
+        let now = Utc::now();
+        for _ in 0..10 {
+            let a = t.try_begin("stu", now).unwrap();
+            t.succeeded(a);
+        }
+        // A straggler from an old window must not free a slot in a new one.
+        let old = t.try_begin("stu", now).unwrap();
+        let later = now + Duration::minutes(LOCKOUT_WINDOW_MINUTES + 1);
+        for _ in 0..MAX_FAILED_LOGINS {
+            drop(t.try_begin("stu", later).unwrap());
+        }
+        t.succeeded(old);
+        assert!(t.try_begin("stu", later).is_none());
+    }
+
+    /// Check-and-count is one step: however many threads guess at once, no
+    /// more than MAX_FAILED_LOGINS get to check a credential in a window.
+    #[test]
+    fn concurrent_guessers_cannot_exceed_the_limit() {
+        let t = std::sync::Arc::new(LoginThrottle::new());
+        let now = Utc::now();
+        let admitted: u32 = (0..16)
+            .map(|_| {
+                let t = t.clone();
+                std::thread::spawn(move || u32::from(t.try_begin("stu", now).is_some()))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        assert_eq!(admitted, MAX_FAILED_LOGINS);
+    }
+
+    async fn repo_with_user(enabled: bool) -> chalk_core::db::sqlite::SqliteRepository {
+        use chalk_core::db::repository::{OrgRepository, PicturePasswordRepository, UserRepository};
+        use chalk_core::models::common::{OrgType, RoleType, Status};
+        use chalk_core::models::idp::PicturePassword;
+        let pool = chalk_core::db::DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo = match pool {
+            chalk_core::db::DatabasePool::Sqlite(p) => chalk_core::db::sqlite::SqliteRepository::new(p),
+            chalk_core::db::DatabasePool::Postgres(_) => unreachable!(),
+        };
+        repo.upsert_org(&chalk_core::models::org::Org {
+            sourced_id: "org-1".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: "S".into(),
+            org_type: OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+        repo.upsert_user(&User {
+            sourced_id: "u1".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: "kid".into(),
+            user_ids: vec![],
+            enabled_user: enabled,
+            given_name: "K".into(),
+            family_name: "D".into(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["org-1".into()],
+            grades: vec![],
+        })
+        .await
+        .unwrap();
+        repo.upsert_picture_password(&PicturePassword {
+            user_sourced_id: "u1".into(),
+            image_sequence: vec![],
+        })
+        .await
+        .unwrap();
+        repo
+    }
+
+    /// A stored empty sequence would be matched by submitting no pictures.
+    #[tokio::test]
+    async fn an_empty_picture_password_never_authenticates() {
+        let repo = repo_with_user(true).await;
+        let err = authenticate_picture_password(&repo, "kid", &[]).await.unwrap_err();
+        assert!(err.to_string().contains("no picture password"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_account_is_refused_after_the_credential() {
+        use chalk_core::db::repository::PasswordRepository;
+        let repo = repo_with_user(false).await;
+        repo.set_password_hash("u1", &hash_password("pw").unwrap())
+            .await
+            .unwrap();
+        let wrong = authenticate_password(&repo, "kid", "nope").await.unwrap_err();
+        assert!(wrong.to_string().contains("invalid credentials"), "no hint without the secret");
+        let right = authenticate_password(&repo, "kid", "pw").await.unwrap_err();
+        assert!(right.to_string().contains("disabled"), "{right}");
+    }
 }

@@ -1003,4 +1003,246 @@ mod tests {
         let result = parse_authn_request("!!!not-base64!!!");
         assert!(result.is_err());
     }
+
+    // -- Canonical form and escaping --
+
+    /// A minimal Exclusive XML Canonicalization (without comments) of one
+    /// element subtree: namespace declarations rendered where first visibly
+    /// used, attributes in canonical order, explicit end tags, c14n
+    /// escaping. Enough to check that what Chalk digests and signs is what a
+    /// Service Provider recomputes, which is the property that matters.
+    fn exc_c14n(xml: &str) -> String {
+        use quick_xml::events::{BytesStart, Event};
+        use quick_xml::reader::Reader;
+        use quick_xml::XmlVersion;
+
+        fn split(qname: &str) -> (&str, &str) {
+            qname.split_once(':').unwrap_or(("", qname))
+        }
+        fn lookup(scopes: &[Vec<(String, String)>], prefix: &str) -> Option<String> {
+            scopes
+                .iter()
+                .rev()
+                .flat_map(|s| s.iter().rev())
+                .find(|(p, _)| p == prefix)
+                .map(|(_, u)| u.clone())
+        }
+        fn open(
+            e: &BytesStart,
+            declared: &mut Vec<Vec<(String, String)>>,
+            rendered: &mut Vec<Vec<(String, String)>>,
+            out: &mut String,
+        ) -> String {
+            let name = e.name().as_ref().to_string();
+            let mut decls = Vec::new();
+            let mut attrs = Vec::new();
+            for a in e.attributes() {
+                let a = a.unwrap();
+                let key = a.key.as_ref().to_string();
+                let value = a.normalized_value(XmlVersion::Implicit1_0).unwrap().into_owned();
+                if key == "xmlns" {
+                    decls.push((String::new(), value));
+                } else if let Some(p) = key.strip_prefix("xmlns:") {
+                    decls.push((p.to_string(), value));
+                } else {
+                    attrs.push((key, value));
+                }
+            }
+            declared.push(decls);
+            let mut used = vec![split(&name).0.to_string()];
+            used.extend(
+                attrs
+                    .iter()
+                    .filter(|(k, _)| k.contains(':'))
+                    .map(|(k, _)| split(k).0.to_string()),
+            );
+            let mut ns: Vec<(String, String)> = Vec::new();
+            for prefix in used {
+                let Some(uri) = lookup(declared, &prefix) else { continue };
+                let already = lookup(rendered, &prefix).as_deref() == Some(uri.as_str());
+                if !already && !ns.iter().any(|(p, _)| *p == prefix) {
+                    ns.push((prefix, uri));
+                }
+            }
+            ns.sort();
+            let mut keyed: Vec<((String, String), String, String)> = attrs
+                .into_iter()
+                .map(|(k, v)| {
+                    let (prefix, local) = split(&k);
+                    let uri = if prefix.is_empty() {
+                        String::new()
+                    } else {
+                        lookup(declared, prefix).unwrap_or_default()
+                    };
+                    ((uri, local.to_string()), k.clone(), v)
+                })
+                .collect();
+            keyed.sort();
+            out.push('<');
+            out.push_str(&name);
+            for (prefix, uri) in &ns {
+                let attr = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+                out.push_str(&format!(" {attr}=\"{}\"", c14n_attr(uri)));
+            }
+            for (_, k, v) in keyed {
+                out.push_str(&format!(" {k}=\"{}\"", c14n_attr(&v)));
+            }
+            out.push('>');
+            rendered.push(ns);
+            name
+        }
+
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+        let mut out = String::new();
+        let mut declared: Vec<Vec<(String, String)>> = Vec::new();
+        let mut rendered: Vec<Vec<(String, String)>> = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(e) => {
+                    open(&e, &mut declared, &mut rendered, &mut out);
+                }
+                Event::Empty(e) => {
+                    let name = open(&e, &mut declared, &mut rendered, &mut out);
+                    out.push_str(&format!("</{name}>"));
+                    declared.pop();
+                    rendered.pop();
+                }
+                Event::End(e) => {
+                    out.push_str(&format!("</{}>", e.name().as_ref()));
+                    declared.pop();
+                    rendered.pop();
+                }
+                Event::Text(t) => out.push_str(&c14n_text(&t.xml_content(XmlVersion::Implicit1_0))),
+                Event::GeneralRef(r) => {
+                    let resolved = match r.resolve_char_ref().unwrap() {
+                        Some(c) => c.to_string(),
+                        None => match &*r {
+                            "amp" => "&".to_string(),
+                            "lt" => "<".to_string(),
+                            "gt" => ">".to_string(),
+                            "quot" => "\"".to_string(),
+                            "apos" => "'".to_string(),
+                            other => panic!("unknown entity {other}"),
+                        },
+                    };
+                    out.push_str(&c14n_text(&resolved));
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The canonicalizer above must itself behave like c14n, or the fixed-
+    /// point checks below prove nothing.
+    #[test]
+    fn the_test_canonicalizer_reorders_expands_and_escapes() {
+        let pretty = "<a:x xmlns:a=\"urn:a\" xmlns:b=\"urn:unused\" zz=\"1\"\n     id=\"q&quot;&gt;\"><a:y/>t&amp;&gt;</a:x>";
+        assert_eq!(
+            exc_c14n(pretty),
+            "<a:x xmlns:a=\"urn:a\" id=\"q&quot;>\" zz=\"1\"><a:y></a:y>t&amp;&gt;</a:x>"
+        );
+    }
+
+    fn element<'a>(xml: &'a str, open: &str, close: &str) -> &'a str {
+        let start = xml.find(open).expect(open);
+        let end = xml[start..].find(close).expect(close) + start + close.len();
+        &xml[start..end]
+    }
+
+    /// What a Service Provider verifies: the assertion minus its Signature,
+    /// canonicalized, must be the bytes digested; SignedInfo, canonicalized,
+    /// must be the bytes signed. Both are now c14n fixed points. The old
+    /// pretty-printed assertion (attributes on separate lines, self-closing
+    /// tags) and SignedInfo were not, so no conforming SP could verify them.
+    fn signed_bytes_are_canonical(xml: &str) -> bool {
+        let assertion = element(xml, "<saml:Assertion", "</saml:Assertion>");
+        let sig = element(assertion, "<ds:Signature", "</ds:Signature>");
+        let digested = assertion.replacen(sig, "", 1);
+        let signed_info = element(xml, "<ds:SignedInfo", "</ds:SignedInfo>");
+        exc_c14n(&digested) == digested && exc_c14n(signed_info) == signed_info
+    }
+
+    #[test]
+    fn conforms_to_tla_saml_sso() {
+        let spec = chalk_formal::Spec::load("SamlSso");
+        spec.assert_int("AssertionValidityMinutes", ASSERTION_VALIDITY_MINUTES);
+        spec.assert_value("NameIdFormat", NAME_ID_FORMAT);
+        spec.assert_value("SignatureMethod", SIGNATURE_METHOD);
+        spec.assert_value("Canonicalization", CANONICALIZATION);
+        let printable = (0x20u8..0x7f).map(char::from);
+        spec.assert_strings(
+            "EscapedInText",
+            printable
+                .clone()
+                .filter(|c| c14n_text(&c.to_string()) != c.to_string())
+                .map(String::from),
+        );
+        spec.assert_strings(
+            "EscapedInAttributes",
+            printable
+                .filter(|c| c14n_attr(&c.to_string()) != c.to_string())
+                .map(String::from),
+        );
+        let (key, cert) = generate_test_key_and_cert();
+        let xml = build_signed_saml_response(
+            "o'brien&co@example.com",
+            "https://idp.example.com",
+            "https://sp.example.com/acs?a=1&b=2",
+            "https://sp.example.com",
+            Some("_req \"1\" <x>"),
+            &key,
+            &cert,
+        )
+        .unwrap();
+        spec.assert_value("SignedFormIsCanonical", signed_bytes_are_canonical(&xml));
+    }
+
+    #[test]
+    fn the_unsigned_assertion_is_canonical_too() {
+        let xml = build_saml_response("a@b.c", "https://idp", "https://sp/acs", "sp", Some("r1"));
+        let assertion = element(&xml, "<saml:Assertion", "</saml:Assertion>");
+        assert_eq!(exc_c14n(assertion), assertion);
+    }
+
+    /// `InResponseTo` comes from the login form, which the browser controls.
+    /// Unescaped, a quote closed the attribute and the rest was parsed as
+    /// elements inside an assertion the IdP then signed.
+    #[test]
+    fn attacker_values_cannot_inject_markup() {
+        use quick_xml::events::Event;
+        use quick_xml::reader::Reader;
+        use quick_xml::XmlVersion;
+
+        let evil = r#"x"/><saml:Attribute Name="role"><saml:AttributeValue>admin</saml:AttributeValue></saml:Attribute><z a=""#;
+        let email = "a<b>&\"c\"@example.com";
+        let xml = build_saml_response(email, "https://idp", "https://sp/acs", "sp", Some(evil));
+        let mut reader = Reader::from_str(&xml);
+        let mut in_response_to = Vec::new();
+        let mut names = Vec::new();
+        loop {
+            match reader.read_event().expect("the response must stay well-formed") {
+                Event::Start(e) | Event::Empty(e) => {
+                    names.push(e.name().as_ref().to_string());
+                    for a in e.attributes() {
+                        let a = a.unwrap();
+                        if a.key.as_ref() == "InResponseTo" {
+                            in_response_to.push(
+                                a.normalized_value(XmlVersion::Implicit1_0)
+                                    .unwrap()
+                                    .into_owned(),
+                            );
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(!names.iter().any(|n| n == "saml:Attribute"), "{names:?}");
+        assert_eq!(in_response_to, [evil, evil], "Response and SubjectConfirmationData");
+        assert!(xml.contains("a&lt;b&gt;&amp;\"c\"@example.com"));
+    }
 }

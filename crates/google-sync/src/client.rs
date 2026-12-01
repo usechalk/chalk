@@ -15,7 +15,7 @@ use crate::backoff::{
     GoogleApiError, GoogleErrorClass, OperationKind, RateLimiter, RetryExecutor, RetryPolicy,
 };
 use crate::models::{GoogleOrgUnit, GoogleOrgUnitList, GoogleUser, GoogleUserList};
-use crate::token::{StaticTokenProvider, TokenProvider};
+use crate::token::{GoogleTokenSource, StaticTokenProvider, TokenProvider, USER_SYNC_SCOPES};
 
 const GOOGLE_ADMIN_API_BASE: &str = "https://admin.googleapis.com";
 
@@ -103,6 +103,25 @@ impl GoogleAdminClient {
             retry: RetryExecutor::new(auth),
             customer_id: customer_id.to_string(),
         }
+    }
+
+    /// A client for user provisioning over a service-account key: the token
+    /// is exchanged now (so bad credentials fail before any work starts) and
+    /// refreshed whenever it nears expiry or Google rejects it.
+    ///
+    /// `chalk google-sync` used to fetch one token and wrap it in a
+    /// [`StaticTokenProvider`]; any run outlasting that token's hour (a
+    /// district-sized first provisioning, paced at 500 requests a minute)
+    /// died with 401s partway through.
+    pub async fn from_service_account_file(
+        key_path: &str,
+        admin_email: &str,
+        customer_id: &str,
+    ) -> Result<Self> {
+        let source =
+            GoogleTokenSource::from_service_account_file(key_path, admin_email, USER_SYNC_SCOPES)?;
+        source.token().await?;
+        Ok(Self::with_token_provider(source.into_shared(), customer_id))
     }
 
     /// Override the base URL (for testing with wiremock).
@@ -676,5 +695,55 @@ mod tests {
     #[test]
     fn the_suspend_body_carries_only_the_suspended_flag() {
         assert_eq!(suspend_payload(), serde_json::json!({"suspended": true}));
+    }
+
+    /// Regression: the CLI's client held one token for the whole run. The
+    /// client built from a key file must refresh after a rejection.
+    #[tokio::test]
+    async fn a_client_from_a_key_file_refreshes_its_token() {
+        use crate::token::tests::{write_key_file, TEST_RSA_PRIVATE_KEY};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "first", "expires_in": 3600, "token_type": "Bearer"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "second", "expires_in": 3600, "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        let (_dir, key_path) = write_key_file(
+            &serde_json::json!({
+                "client_email": "svc@p.iam.gserviceaccount.com",
+                "private_key": TEST_RSA_PRIVATE_KEY,
+                "token_uri": format!("{}/token", server.uri()),
+            })
+            .to_string(),
+        );
+
+        let client =
+            GoogleAdminClient::from_service_account_file(&key_path, "admin@school.edu", "C1")
+                .await
+                .unwrap();
+        // The exchange happened up front.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(client.auth().token().await.unwrap(), "first");
+        client.auth().invalidate_rejected("first").await;
+        assert_eq!(client.auth().token().await.unwrap(), "second");
+    }
+
+    #[tokio::test]
+    async fn a_client_from_a_bad_key_file_fails_before_any_work() {
+        let err = GoogleAdminClient::from_service_account_file("/nonexistent.json", "a@b.c", "C1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to read service account key"), "{err}");
     }
 }

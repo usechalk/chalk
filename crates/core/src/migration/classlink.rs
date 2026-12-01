@@ -17,8 +17,8 @@ pub fn parse_classlink_export(path: &Path) -> Result<MigrationPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migration::AppConfig;
     use crate::connectors::SyncPayload;
+    use crate::migration::AppConfig;
     use crate::models::common::{OrgType, RoleType, Status};
     use crate::models::org::Org;
     use crate::models::user::User;

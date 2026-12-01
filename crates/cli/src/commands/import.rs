@@ -204,4 +204,27 @@ mod tests {
         }
         assert!(require_completed(run_with(SyncStatus::Completed)).is_ok());
     }
+
+    #[test]
+    fn conforms_to_tla_roster_migration_import() {
+        let spec = chalk_formal::Spec::load("RosterMigrationImport");
+        let all = [
+            SyncStatus::Pending,
+            SyncStatus::Running,
+            SyncStatus::Completed,
+            SyncStatus::Failed,
+        ];
+        spec.assert_predicate(
+            "RunSucceedsOn",
+            all,
+            |s| {
+                serde_json::to_value(s)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            },
+            |s| require_completed(run_with(s.clone())).is_ok(),
+        );
+    }
 }

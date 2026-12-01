@@ -182,6 +182,31 @@ impl GoogleErrorClass {
         }
     }
 
+    /// One value of every class (payloads arbitrary), for tests that must
+    /// cover the whole vocabulary.
+    #[cfg(test)]
+    pub(crate) fn samples() -> Vec<Self> {
+        vec![
+            Self::RateLimited { retry_after: None },
+            Self::Transient,
+            Self::Ambiguous {
+                detail: "timed out".into(),
+            },
+            Self::Permission {
+                reason: "forbidden".into(),
+            },
+            Self::PreconditionFailed,
+            Self::Invalid {
+                reason: "invalid".into(),
+            },
+            Self::NotFound,
+            Self::AuthExpired,
+            Self::QuotaExhausted {
+                reason: "dailyLimitExceeded".into(),
+            },
+        ]
+    }
+
     /// True when the failure should count against `throttle_events` in the
     /// sync-run record.
     pub fn is_throttle(&self) -> bool {
@@ -1503,33 +1528,10 @@ mod tests {
 
     // ---- formal model -----------------------------------------------------
 
-    /// One value of every class, payloads arbitrary.
-    fn every_class() -> Vec<GoogleErrorClass> {
-        vec![
-            GoogleErrorClass::RateLimited { retry_after: None },
-            GoogleErrorClass::Transient,
-            GoogleErrorClass::Ambiguous {
-                detail: "timed out".into(),
-            },
-            GoogleErrorClass::Permission {
-                reason: "forbidden".into(),
-            },
-            GoogleErrorClass::PreconditionFailed,
-            GoogleErrorClass::Invalid {
-                reason: "invalid".into(),
-            },
-            GoogleErrorClass::NotFound,
-            GoogleErrorClass::AuthExpired,
-            GoogleErrorClass::QuotaExhausted {
-                reason: "dailyLimitExceeded".into(),
-            },
-        ]
-    }
-
     #[test]
     fn conforms_to_tla_google_api_backoff() {
         let spec = chalk_formal::Spec::load("GoogleApiBackoff");
-        let classes = every_class();
+        let classes = GoogleErrorClass::samples();
         spec.assert_strings("Classes", classes.iter().map(GoogleErrorClass::name));
         spec.assert_predicate(
             "RetryableRead",

@@ -204,3 +204,51 @@ fn truncation_never_splits_a_character() {
     // A device tag as a district might actually write it.
     assert_eq!(truncate("CB—LIBRARY—MOBILE—CART—07", 12), "CB—LIBRARY—…");
 }
+
+/// The re-arm the command runs refuses a live commit and a discarded set,
+/// and says what to do next rather than re-arming under a running worker.
+#[test]
+fn refusals_say_what_to_do_next() {
+    let running = refusal_message(
+        "cs-1",
+        &RearmRefusal::CommitStillRunning {
+            job_id: "job-9".into(),
+        },
+    );
+    assert!(running.contains("job-9") && running.contains("re-arm after"));
+    let discarded = refusal_message(
+        "cs-1",
+        &RearmRefusal::NotRearmable {
+            shown: ChangeSetDisplayStatus::Discarded,
+        },
+    );
+    assert!(discarded.contains("is discarded"));
+}
+
+#[test]
+fn a_re_arm_with_unknown_outcomes_warns_before_it_reports() {
+    let message = rearmed_message(
+        "cs-1",
+        &Rearmed {
+            items: 3,
+            indeterminate: 1,
+            job_id: "job-1".into(),
+        },
+    );
+    let warn = message.find("unknown outcome").unwrap();
+    let done = message.find("Re-armed 3 items").unwrap();
+    assert!(warn < done);
+    assert!(message.contains("Queued commit job job-1"));
+}
+
+/// The command's re-arm is the one the spec models.
+#[test]
+fn conforms_to_tla_change_set_lifecycle_retryable_items() {
+    let spec = chalk_formal::Spec::load("ChangeSetLifecycle");
+    spec.assert_predicate(
+        "RetryableItemStatuses",
+        ChangeSetItemStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| s.is_retryable(),
+    );
+}

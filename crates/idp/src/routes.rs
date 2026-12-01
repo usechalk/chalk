@@ -810,6 +810,7 @@ mod tests {
             partners: Vec::new(),
             signing_key: None,
             signing_cert: None,
+            throttle: LoginThrottle::new(),
         })
     }
 
@@ -903,6 +904,7 @@ mod tests {
             partners,
             signing_key: None,
             signing_cert: None,
+            throttle: LoginThrottle::new(),
         })
     }
 
@@ -1022,20 +1024,29 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("Login Error"));
     }
 
+    /// `/idp/badges/...` used to mint, list and revoke QR badges for any
+    /// user with no authentication. A minted badge signs in as that user.
     #[tokio::test]
-    async fn list_badges_nonexistent_user() {
+    async fn badge_management_is_not_served_unauthenticated() {
         let state = setup_state().await;
-        let app = router(state);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/badges/user/nonexistent")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        for (method, uri) in [
+            ("GET", "/badges/user/teacher-1"),
+            ("POST", "/badges/user/teacher-1/generate"),
+            ("POST", "/badges/revoke/1"),
+        ] {
+            let response = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+        assert!(state.repo.list_badges().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1111,7 +1122,7 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("No portal session"));
+        assert!(String::from_utf8_lossy(&body).contains("No valid portal session"));
     }
 
     #[tokio::test]
@@ -1134,7 +1145,7 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("Invalid portal session"));
+        assert!(String::from_utf8_lossy(&body).contains("No valid portal session"));
     }
 
     #[tokio::test]
@@ -1159,5 +1170,444 @@ mod tests {
         // No google config, so should return None
         let resolved = resolve_partner(&state, None);
         assert!(resolved.is_none());
+    }
+
+    // -- Login protocol regressions --
+
+    use chalk_core::models::common::{OrgType, RoleType, Status};
+    use chalk_core::models::idp::{PicturePassword, QrBadge};
+    use chalk_core::models::org::Org;
+    use chalk_core::models::sso::{SsoPartnerSource, SsoProtocol};
+
+    fn roster_user(id: &str, role: RoleType) -> User {
+        User {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: id.to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "Pat".to_string(),
+            family_name: "Doe".to_string(),
+            middle_name: None,
+            role,
+            identifier: None,
+            email: Some(format!("{id}@school.edu")),
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["org-1".to_string()],
+            grades: vec![],
+        }
+    }
+
+    /// The base state with `user` on the roster, password "pw", picture
+    /// password cat,dog and badge "badge-1".
+    async fn with_user(user: &User, edit: impl FnOnce(&mut IdpState)) -> Arc<IdpState> {
+        let base = setup_state().await;
+        let repo = base.repo.clone();
+        repo.upsert_org(&Org {
+            sourced_id: "org-1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: "School".to_string(),
+            org_type: OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+        repo.upsert_user(user).await.unwrap();
+        repo.set_password_hash(&user.sourced_id, &crate::auth::hash_password("pw").unwrap())
+            .await
+            .unwrap();
+        repo.upsert_picture_password(&PicturePassword {
+            user_sourced_id: user.sourced_id.clone(),
+            image_sequence: vec!["cat".to_string(), "dog".to_string()],
+        })
+        .await
+        .unwrap();
+        repo.create_badge(&QrBadge {
+            id: 0,
+            badge_token: "badge-1".to_string(),
+            user_sourced_id: user.sourced_id.clone(),
+            is_active: true,
+            created_at: Utc::now(),
+            revoked_at: None,
+        })
+        .await
+        .unwrap();
+        let mut state = IdpState::new(repo, base.config.clone(), Vec::new(), None, None);
+        edit(&mut state);
+        Arc::new(state)
+    }
+
+    async fn post_form(state: &Arc<IdpState>, uri: &str, body: &str) -> (StatusCode, HeaderMap, String) {
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("user-agent", "test-agent")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn signed_in(headers: &HeaderMap) -> bool {
+        headers
+            .get(SET_COOKIE)
+            .is_some_and(|c| c.to_str().unwrap().starts_with("chalk_portal="))
+    }
+
+    #[test]
+    fn conforms_to_tla_idp_portal_session() {
+        let spec = chalk_formal::Spec::load("IdpPortalSession");
+        spec.assert_strings("AuthMethods", AuthMethod::ALL.iter().map(|m| m.as_str()));
+        spec.assert_mapping(
+            "LoginGate",
+            AuthMethod::ALL.iter().filter(|m| login_gate(m).is_some()),
+            |m| m.as_str(),
+            |m| login_gate(m).unwrap_or_default(),
+        );
+        // login_method_enabled reads exactly the switch LoginGate names.
+        for (qr, pic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let idp = IdpConfig {
+                qr_badge_login: qr,
+                picture_passwords: pic,
+                ..IdpConfig::default()
+            };
+            for m in AuthMethod::ALL {
+                let expected = match login_gate(&m) {
+                    Some("always") => true,
+                    Some("qr_badge_login") => qr,
+                    Some("picture_passwords") => pic,
+                    _ => false,
+                };
+                assert_eq!(login_method_enabled(&m, &idp), expected, "{m:?}");
+            }
+        }
+        spec.assert_int("MaxFailedLogins", crate::auth::MAX_FAILED_LOGINS);
+        spec.assert_int("LockoutWindowMinutes", crate::auth::LOCKOUT_WINDOW_MINUTES);
+        spec.assert_int(
+            "DefaultSessionTimeoutMinutes",
+            session_ttl_minutes(&IdpConfig {
+                session_timeout_minutes: 0,
+                ..IdpConfig::default()
+            }),
+        );
+        spec.assert_value("BadgeQrPrefix", crate::qr::BADGE_QR_PREFIX);
+        let examples = [
+            ("local_path", "/portal"),
+            ("same_origin_url", "https://chalk.test/idp/oidc/authorize?client_id=x"),
+            ("foreign_url", "https://evil.example/portal"),
+            ("scheme_relative", "//evil.example/portal"),
+            ("backslash_path", "/\\evil.example"),
+        ];
+        spec.assert_strings("RedirectShapes", examples.iter().map(|(shape, _)| *shape));
+        spec.assert_predicate(
+            "RedirectFollowed",
+            examples,
+            |(shape, _)| *shape,
+            |(_, url)| safe_local_redirect(url, "https://chalk.test").is_some(),
+        );
+    }
+
+    #[test]
+    fn safe_local_redirect_keeps_paths_and_same_origin_only() {
+        let base = "https://chalk.test";
+        assert_eq!(safe_local_redirect("/portal", base).as_deref(), Some("/portal"));
+        assert_eq!(
+            safe_local_redirect("https://chalk.test/oauth/authorize?a=1", base).as_deref(),
+            Some("/oauth/authorize?a=1")
+        );
+        assert_eq!(safe_local_redirect("https://chalk.test", base).as_deref(), Some("/"));
+        // A host that merely starts with ours is another host.
+        assert_eq!(safe_local_redirect("https://chalk.test.evil.example/x", base), None);
+        assert_eq!(safe_local_redirect("//evil.example", base), None);
+        assert_eq!(safe_local_redirect("/\\evil.example", base), None);
+        assert_eq!(safe_local_redirect("/x\r\nSet-Cookie: a=b", base), None);
+        assert_eq!(safe_local_redirect("javascript:alert(1)", base), None);
+        assert_eq!(safe_local_redirect("", base), None);
+    }
+
+    /// The `redirect` the OIDC / Clever / ClassLink authorize endpoints and
+    /// the portal send to the login page was dropped, so a person who had to
+    /// sign in first ended on "Login successful" instead of going back.
+    #[tokio::test]
+    async fn login_returns_to_the_page_that_sent_the_browser() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |_| {}).await;
+        let (status, headers, _) = post_form(
+            &state,
+            "/login/password",
+            "username=stu&password=pw&redirect=https%3A%2F%2Fchalk.test%2Fidp%2Foidc%2Fauthorize%3Fclient_id%3Dx",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers["location"], "/idp/oidc/authorize?client_id=x");
+        assert!(signed_in(&headers));
+
+        // Somewhere else entirely is not followed.
+        let (status, headers, body) = post_form(
+            &state,
+            "/login/password",
+            "username=stu&password=pw&redirect=https%3A%2F%2Fevil.example%2F",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("location").is_none());
+        assert!(body.contains("Login successful"));
+
+        // And the login page carries the redirect into its form and links.
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/login?redirect=%2Fportal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page = String::from_utf8_lossy(&bytes);
+        assert!(page.contains(r#"name="redirect" value="/portal""#), "{page}");
+        assert!(page.contains("/idp/login/qr-scan?redirect=%2Fportal"));
+    }
+
+    /// Turning QR badges or picture passwords off used to hide the link and
+    /// nothing else: the POST handlers authenticated regardless.
+    #[tokio::test]
+    async fn switched_off_methods_are_refused() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |s| {
+            s.config.idp.qr_badge_login = false;
+            s.config.idp.picture_passwords = false;
+        })
+        .await;
+        let (_, headers, body) = post_form(&state, "/login/qr", "badge_token=badge-1").await;
+        assert!(!signed_in(&headers));
+        assert!(body.contains("turned off"));
+        let (_, headers, body) =
+            post_form(&state, "/login/picture", "username=stu&image_sequence=cat,dog").await;
+        assert!(!signed_in(&headers));
+        assert!(body.contains("turned off"));
+        // Password is always available.
+        let (_, headers, _) = post_form(&state, "/login/password", "username=stu&password=pw").await;
+        assert!(signed_in(&headers));
+    }
+
+    /// A scanner types the whole QR payload, `chalk-badge:<token>`; the
+    /// lookup was for that literal string, so scanned badges never worked.
+    #[tokio::test]
+    async fn a_scanned_badge_payload_signs_in() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |_| {}).await;
+        let (_, headers, _) =
+            post_form(&state, "/login/qr", "badge_token=chalk-badge%3Abadge-1").await;
+        assert!(signed_in(&headers));
+    }
+
+    /// A student who has left (disabled, or marked tobedeleted) must not sign
+    /// in with any method, even with the right secret.
+    #[tokio::test]
+    async fn inactive_accounts_cannot_sign_in() {
+        for disable in [
+            (|u: &mut User| u.enabled_user = false) as fn(&mut User),
+            |u: &mut User| u.status = Status::ToBeDeleted,
+        ] {
+            let mut user = roster_user("stu", RoleType::Student);
+            disable(&mut user);
+            let state = with_user(&user, |_| {}).await;
+            for (uri, body) in [
+                ("/login/password", "username=stu&password=pw"),
+                ("/login/qr", "badge_token=badge-1"),
+                ("/login/picture", "username=stu&image_sequence=cat,dog"),
+            ] {
+                let (_, headers, page) = post_form(&state, uri, body).await;
+                assert!(!signed_in(&headers), "{uri}");
+                assert!(page.contains("disabled"), "{uri}: {page}");
+            }
+        }
+    }
+
+    /// Five wrong guesses lock the username for the window: the sixth
+    /// attempt is refused even with the right password. Before there was no
+    /// limit, and a picture password is a short sequence over 12 images.
+    #[tokio::test]
+    async fn repeated_failures_lock_the_username() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |_| {}).await;
+        for _ in 0..crate::auth::MAX_FAILED_LOGINS {
+            let (_, headers, _) =
+                post_form(&state, "/login/picture", "username=STU&image_sequence=dog,cat").await;
+            assert!(!signed_in(&headers));
+        }
+        let (_, headers, body) = post_form(&state, "/login/password", "username=stu&password=pw").await;
+        assert!(!signed_in(&headers));
+        assert!(body.contains("Too many failed sign-in attempts"), "{body}");
+    }
+
+    /// Successful logins give their reservation back, so a student signing in
+    /// many times is never locked out by their own successes.
+    #[tokio::test]
+    async fn successes_do_not_count_toward_the_lockout() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |_| {}).await;
+        for _ in 0..(crate::auth::MAX_FAILED_LOGINS + 2) {
+            let (_, headers, _) =
+                post_form(&state, "/login/picture", "username=stu&image_sequence=cat,dog").await;
+            assert!(signed_in(&headers));
+        }
+    }
+
+    /// `idp.session_timeout_minutes` is the session lifetime; it used to be
+    /// ignored in favour of a hard-coded 8 hours.
+    #[tokio::test]
+    async fn the_session_lifetime_follows_the_config() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |s| s.config.idp.session_timeout_minutes = 90).await;
+        let (_, headers, _) = post_form(&state, "/login/password", "username=stu&password=pw").await;
+        let cookie = headers[SET_COOKIE].to_str().unwrap().to_string();
+        assert!(cookie.contains("Max-Age=5400"), "{cookie}");
+        let id = cookie
+            .trim_start_matches("chalk_portal=")
+            .split(';')
+            .next()
+            .unwrap();
+        let session = state.repo.get_portal_session(id).await.unwrap().unwrap();
+        let minutes = (session.expires_at - session.created_at).num_minutes();
+        assert_eq!(minutes, 90);
+    }
+
+    /// Every attempt lands in the auth log the console shows. Nothing wrote
+    /// to it before, so that page was always empty.
+    #[tokio::test]
+    async fn every_attempt_is_written_to_the_auth_log() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |_| {}).await;
+        post_form(&state, "/login/password", "username=stu&password=nope").await;
+        post_form(&state, "/login/password", "username=stu&password=pw").await;
+        post_form(&state, "/login/qr", "badge_token=badge-1").await;
+        let log = state.repo.list_auth_log(10).await.unwrap();
+        assert_eq!(log.len(), 3);
+        let failed: Vec<_> = log.iter().filter(|e| !e.success).collect();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].username.as_deref(), Some("stu"));
+        assert!(log
+            .iter()
+            .any(|e| e.success && e.auth_method == AuthMethod::QrBadge
+                && e.user_sourced_id.as_deref() == Some("stu")));
+        assert!(log.iter().all(|e| e.user_agent.as_deref() == Some("test-agent")));
+    }
+
+    fn saml_partner(id: &str, roles: Vec<String>) -> SsoPartner {
+        SsoPartner {
+            id: id.to_string(),
+            name: id.to_string(),
+            logo_url: None,
+            protocol: SsoProtocol::Saml,
+            enabled: true,
+            source: SsoPartnerSource::Toml,
+            tenant_id: None,
+            roles,
+            audience: None,
+            saml_entity_id: Some(format!("https://{id}.example.com")),
+            saml_acs_url: Some(format!("https://{id}.example.com/acs")),
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_redirect_uris: vec![],
+            launch_url: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// The login form's partner_id is whatever the browser sends. Naming a
+    /// teachers-only app there used to get a student an assertion for it.
+    #[tokio::test]
+    async fn sp_initiated_login_checks_the_partner_admits_the_user() {
+        let user = roster_user("stu", RoleType::Student);
+        let state = with_user(&user, |s| {
+            s.partners = vec![
+                saml_partner("open", vec![]),
+                saml_partner("staff", vec!["teacher".to_string()]),
+            ]
+        })
+        .await;
+        let (_, headers, body) = post_form(
+            &state,
+            "/login/password",
+            "username=stu&password=pw&partner_id=staff&saml_request_id=r1",
+        )
+        .await;
+        assert!(signed_in(&headers), "the login itself succeeded");
+        assert!(!body.contains("SAMLResponse"));
+        assert!(body.contains("do not have access"));
+
+        let (_, _, body) = post_form(
+            &state,
+            "/login/password",
+            "username=stu&password=pw&partner_id=open&saml_request_id=r1",
+        )
+        .await;
+        assert!(body.contains("SAMLResponse"));
+        assert!(body.contains("https://open.example.com/acs"));
+    }
+
+    /// IdP-initiated SAML checked the role but not the audience, so an app
+    /// installed for some sections was reachable by everyone in the role.
+    #[tokio::test]
+    async fn saml_initiate_checks_the_audience_too() {
+        use chalk_core::models::sso::{PortalSession, SsoAudience};
+        let user = roster_user("stu", RoleType::Student);
+        let mut scoped = saml_partner("scoped", vec![]);
+        scoped.audience = Some(SsoAudience {
+            classes: vec!["class-not-mine".to_string()],
+            orgs: vec![],
+            grades: vec![],
+        });
+        let state = with_user(&user, |s| s.partners = vec![scoped]).await;
+        state
+            .repo
+            .create_portal_session(&PortalSession {
+                id: "ps".to_string(),
+                user_sourced_id: "stu".to_string(),
+                created_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+            })
+            .await
+            .unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/saml/initiate/scoped")
+                    .header("cookie", "chalk_portal=ps")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(!body.contains("SAMLResponse"));
+        assert!(body.contains("do not have access"));
     }
 }
