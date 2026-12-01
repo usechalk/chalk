@@ -59,6 +59,26 @@
  - Run `scripts/formal-coverage-lint.sh && scripts/tla-check.sh` before
    pushing, next to clippy and fmt. Needs Java 11+.
 
+## Architecture is declared and enforced (`architecture.json`)
+ - `architecture.json` is the map of the workspace, in Nx's vocabulary: every
+   crate is a project with tags (`layer:app` → `layer:interface` →
+   `layer:integration` → `layer:domain` → `layer:foundation`), every top-level
+   module of every crate is declared with tier/scope tags, and
+   `depConstraints` / `moduleConstraints` say who may depend on whom, plus
+   `bannedExternalImports` (no web framework in the domain, sqlx only in
+   persistence, and so on).
+ - `scripts/architecture-lint.sh` derives the crates from `cargo metadata`
+   and the module graph from the source and templates. It fails on any crate
+   or module that isn't declared, any declaration that no longer exists, any
+   forbidden edge, and any cycle. `--graph [crate]` prints the derived graph.
+ - **A new crate or module is declared in the same change that adds it**,
+   with tags that say where it sits. If it doesn't fit an existing tier or
+   scope, that is a design conversation, not a reason to widen a rule.
+ - `exceptions` is a ratchet. Each entry needs a reason that names the
+   refactor that removes it. An exception that is no longer needed fails the
+   lint as stale, so the list can only shrink. Never add one to get green
+   without that reason.
+
  ## Code Quality
  - Always unit test code that we write ALWAYS.
  - Always ensure the code is linted and or type checked

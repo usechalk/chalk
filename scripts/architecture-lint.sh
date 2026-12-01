@@ -478,19 +478,18 @@ def is_test_path(rel):
 
 
 class CrateModel:
-    def __init__(self, name, crate_dir, rel_dir):
-        self.name = name
-        self.crate_dir = crate_dir  # absolute
-        self.rel_dir = rel_dir  # relative to the workspace root, for messages
-        self.files = {}  # rel path (from workspace root) -> (module path, FileScan)
+    def __init__(self):
+        self.files = {}  # path relative to the workspace root -> (module path, FileScan)
         self.modules = {()}  # every module path (file, dir or inline), test code excluded
 
     def top_level(self):
         return {m[0] for m in self.modules if m}
 
 
-def build_crate(name, crate_dir, rel_dir):
-    cm = CrateModel(name, crate_dir, rel_dir)
+def build_crate(crate_dir, rel_dir):
+    """Scan every non-test .rs file under crate_dir/src. rel_dir (the crate
+    dir relative to the workspace root) prefixes the paths in messages."""
+    cm = CrateModel()
     src = os.path.join(crate_dir, "src")
     scans = {}
     for dirpath, dirnames, filenames in os.walk(src):
@@ -975,7 +974,7 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
         keys = set(declared)
         res.modules += len(keys)
         crate_dir = os.path.join(ws_root, crate_rel[name])
-        cm = build_crate(name, crate_dir, crate_rel[name])
+        cm = build_crate(crate_dir, crate_rel[name])
 
         # 4. completeness in both directions
         for m in sorted(cm.top_level() - keys):

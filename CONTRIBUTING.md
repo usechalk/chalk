@@ -66,6 +66,9 @@ This CLA allows AdminRemix LLC to sustain the project by operating a hosted vers
   [formal/README.md](formal/README.md). Run
   `scripts/formal-coverage-lint.sh && scripts/tla-check.sh` (needs Java 11+)
   before submitting.
+- New crates and modules are declared in `architecture.json` with their
+  layer/tier tags; `scripts/architecture-lint.sh` enforces the dependency
+  rules between them.
 - Follow existing patterns in the codebase
 
 ## Claude Code skills

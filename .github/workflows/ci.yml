@@ -91,7 +91,18 @@ jobs:
         run: python3 scripts/contrast.py
 
       - name: Shell script lint
-        run: shellcheck docker/entrypoint.sh install.sh scripts/install-test.sh scripts/tla-check.sh scripts/formal-coverage-lint.sh
+        run: shellcheck docker/entrypoint.sh install.sh scripts/install-test.sh scripts/tla-check.sh scripts/formal-coverage-lint.sh scripts/architecture-lint.sh
+
+      # architecture.json is the Nx-style map of every crate and module, with
+      # the dependency rules between them. The lint derives crates from
+      # `cargo metadata --no-deps --offline` (no network, no build) and the
+      # module graph from the source, so an undeclared crate or module, a
+      # forbidden edge, a cycle, or a stale exception fails here in ~1s.
+      - name: Architecture lint
+        run: ./scripts/architecture-lint.sh
+
+      - name: Architecture lint self-tests
+        run: python3 -m unittest discover scripts/architecture-lint-tests
 
       - name: Check formatting
         run: cargo fmt --all -- --check
