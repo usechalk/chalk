@@ -553,8 +553,9 @@ version = "1.48.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "chalk-core",
+ "chalk-db",
  "chalk-formal",
+ "chalk-model",
  "chrono",
  "ldap3",
  "rand 0.10.4",
@@ -573,8 +574,8 @@ dependencies = [
 name = "chalk-agent"
 version = "1.48.0"
 dependencies = [
- "chalk-core",
  "chalk-formal",
+ "chalk-model",
 ]
 
 [[package]]
@@ -702,8 +703,9 @@ name = "chalk-google-sync"
 version = "1.48.0"
 dependencies = [
  "async-trait",
- "chalk-core",
+ "chalk-db",
  "chalk-formal",
+ "chalk-model",
  "chrono",
  "jsonwebtoken",
  "rand 0.10.4",

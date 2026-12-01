@@ -4,7 +4,7 @@
 //! integration will be added when remix-agent-runtime is integrated in a future phase.
 //! It also provides static guidance methods for SAML and Google Sync setup.
 
-use chalk_core::config::ChalkConfig;
+use chalk_model::config::ChalkConfig;
 
 /// Trait for agent services that can diagnose sync issues and suggest configurations.
 pub trait AgentService: Send + Sync {
@@ -208,7 +208,7 @@ pub fn validate_saml_config(config: &ChalkConfig) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chalk_core::config::{
+    use chalk_model::config::{
         ChalkConfig, ChalkSection, DatabaseConfig, IdpConfig, IdpGoogleConfig, SisConfig,
     };
 

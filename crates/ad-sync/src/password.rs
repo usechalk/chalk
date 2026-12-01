@@ -1,7 +1,7 @@
 //! Password generation for Active Directory accounts.
 
-use chalk_core::config::AdPasswordConfig;
-use chalk_core::error::{ChalkError, Result};
+use chalk_model::config::AdPasswordConfig;
+use chalk_model::error::{ChalkError, Result};
 use rand::seq::SliceRandom;
 use rand::RngExt;
 

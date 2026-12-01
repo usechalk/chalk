@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use chalk_core::error::Result;
+use chalk_model::error::Result;
 
 use crate::client::GoogleAdminClient;
 use crate::models::GoogleOrgUnit;

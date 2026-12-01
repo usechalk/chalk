@@ -11,14 +11,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chalk_core::config::EntraConfig;
-use chalk_core::db::repository::ChalkRepository;
-use chalk_core::error::{ChalkError, Result};
-use chalk_core::models::ad_sync::DIRECTORY_SYNC_STALE_AFTER_HOURS;
-use chalk_core::models::common::Status;
-use chalk_core::models::entra::{EntraRunStatus, EntraSyncStatus, EntraUserState};
-use chalk_core::models::sync::UserFilter;
-use chalk_core::models::user::User;
+use chalk_model::config::EntraConfig;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::ad_sync::DIRECTORY_SYNC_STALE_AFTER_HOURS;
+use chalk_model::models::common::Status;
+use chalk_model::models::entra::{EntraRunStatus, EntraSyncStatus, EntraUserState};
+use chalk_model::models::sync::UserFilter;
+use chalk_model::models::user::User;
+use chalk_model::repository::ChalkRepository;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;

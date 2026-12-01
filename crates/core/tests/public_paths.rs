@@ -8,8 +8,11 @@
 //!
 //!     grep -rhoE 'chalk_core::[a-zA-Z_:]+' crates | sed -E 's/:+$//' | sort -u
 //!
-//! (associated items, which `use` cannot name, are referenced as values).
-//! When you add a `chalk_core::` path somewhere, re-run that and add it here.
+//! (associated items, which `use` cannot name, are referenced as values),
+//! before google-sync, ad-sync and agent moved to chalk-model paths. The
+//! list only grows: never delete an entry, since code outside this
+//! repository may still name it. `every_path_the_workspace_names_is_listed`
+//! fails when code here names a `chalk_core::` path that is not listed yet.
 #![allow(unused_imports)]
 
 use chalk_core::analytics as _;
@@ -439,5 +442,49 @@ fn reexports_are_the_original_items() {
     assert_eq!(
         TypeId::of::<dyn chalk_core::remote_write::RemoteWriter>(),
         TypeId::of::<dyn chalk_services::remote_write::RemoteWriter>()
+    );
+}
+
+/// The list above cannot fall behind the code: every `chalk_core::` path
+/// any file under crates/ names (the grep in the header, done in Rust) must
+/// be imported or referenced here.
+#[test]
+fn every_path_the_workspace_names_is_listed() {
+    let listed = include_str!("public_paths.rs").replace("::<()>", "");
+    let this_file = std::path::Path::new(file!()).file_name().unwrap();
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+    let mut missing = std::collections::BTreeSet::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.file_name() == Some(this_file) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue; // not text
+            };
+            for (at, _) in text.match_indices("chalk_core::") {
+                let rest = &text[at..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                    .unwrap_or(rest.len());
+                let named = rest[..end].trim_end_matches(':');
+                if named != "chalk_core"
+                    && !listed.contains(&format!("{named} as _;"))
+                    && !listed.contains(&format!("= {named};"))
+                {
+                    missing.insert(format!("{named} ({})", path.display()));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "chalk_core:: paths named in the workspace but not listed in public_paths.rs:\n{}",
+        missing.into_iter().collect::<Vec<_>>().join("\n")
     );
 }

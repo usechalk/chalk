@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use chalk_core::config::{AdConnectionConfig, AdSyncConfig, DirectoryKind};
-use chalk_core::error::{ChalkError, Result};
+use chalk_model::config::{AdConnectionConfig, AdSyncConfig, DirectoryKind};
+use chalk_model::error::{ChalkError, Result};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, LdapError, Mod, Scope, SearchEntry};
 use tracing::{debug, info};
 

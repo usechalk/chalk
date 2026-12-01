@@ -5,12 +5,10 @@
 
 use super::*;
 
-use chalk_core::db::repository::{
-    EntraSyncRunRepository, EntraSyncStateRepository, UserRepository,
-};
-use chalk_core::db::sqlite::SqliteRepository;
-use chalk_core::db::DatabasePool;
-use chalk_core::models::common::RoleType;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
+use chalk_model::models::common::RoleType;
+use chalk_model::repository::{EntraSyncRunRepository, EntraSyncStateRepository, UserRepository};
 use chrono::TimeZone;
 use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};

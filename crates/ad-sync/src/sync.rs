@@ -18,15 +18,15 @@ use chrono::{Datelike, Duration, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use chalk_core::config::AdSyncConfig;
-use chalk_core::db::repository::ChalkRepository;
-use chalk_core::error::{ChalkError, Result};
-use chalk_core::models::ad_sync::{
+use chalk_model::config::AdSyncConfig;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::ad_sync::{
     AdSyncRunStatus, AdSyncStatus, AdSyncUserState, DIRECTORY_SYNC_STALE_AFTER_HOURS,
 };
-use chalk_core::models::common::{RoleType, Status};
-use chalk_core::models::sync::UserFilter;
-use chalk_core::models::user::User;
+use chalk_model::models::common::{RoleType, Status};
+use chalk_model::models::sync::UserFilter;
+use chalk_model::models::user::User;
+use chalk_model::repository::ChalkRepository;
 
 use crate::client::{AdClient, CreateOutcome, Directory};
 use crate::models::AdUserAttrs;
@@ -1055,7 +1055,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
 
 /// Org sourcedId -> display name, for `{school}`. An org with a blank name
 /// is left out, so its id is used rather than an empty OU level.
-fn school_names(orgs: Vec<chalk_core::models::org::Org>) -> HashMap<String, String> {
+fn school_names(orgs: Vec<chalk_model::models::org::Org>) -> HashMap<String, String> {
     orgs.into_iter()
         .filter(|o| !o.name.trim().is_empty())
         .map(|o| (o.sourced_id, o.name))
@@ -1163,7 +1163,20 @@ mod engine_tests;
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use chalk_core::db::repository::{
+    use chalk_model::models::academic_session::AcademicSession;
+    use chalk_model::models::ad_sync::{AdSyncRun, AdSyncRunStatus};
+    use chalk_model::models::class::Class;
+    use chalk_model::models::common::Status;
+    use chalk_model::models::course::Course;
+    use chalk_model::models::demographics::Demographics;
+    use chalk_model::models::enrollment::Enrollment;
+    use chalk_model::models::google_sync::{
+        GoogleSyncRun, GoogleSyncRunStatus, GoogleSyncUserState,
+    };
+    use chalk_model::models::idp::{AuthLogEntry, IdpSession, PicturePassword, QrBadge};
+    use chalk_model::models::org::Org;
+    use chalk_model::models::sync::{SyncRun, SyncStatus, UserCounts};
+    use chalk_model::repository::{
         AcademicSessionRepository, AdSyncRunRepository, AdSyncStateRepository, ChalkRepository,
         ClassRepository, CourseRepository, DemographicsRepository, EnrollmentRepository,
         ExternalIdRepository, GoogleSyncRunRepository, GoogleSyncStateRepository,
@@ -1172,20 +1185,7 @@ mod tests {
         QrBadgeRepository, SyncRepository, UserRepository, WebhookDeliveryRepository,
         WebhookEndpointRepository,
     };
-    use chalk_core::models::academic_session::AcademicSession;
-    use chalk_core::models::ad_sync::{AdSyncRun, AdSyncRunStatus};
-    use chalk_core::models::class::Class;
-    use chalk_core::models::common::Status;
-    use chalk_core::models::course::Course;
-    use chalk_core::models::demographics::Demographics;
-    use chalk_core::models::enrollment::Enrollment;
-    use chalk_core::models::google_sync::{
-        GoogleSyncRun, GoogleSyncRunStatus, GoogleSyncUserState,
-    };
-    use chalk_core::models::idp::{AuthLogEntry, IdpSession, PicturePassword, QrBadge};
-    use chalk_core::models::org::Org;
-    use chalk_core::models::sync::{SyncRun, SyncStatus, UserCounts};
-    use chalk_core::webhooks::models::{DeliveryStatus, WebhookDelivery, WebhookEndpoint};
+    use chalk_model::webhooks::models::{DeliveryStatus, WebhookDelivery, WebhookEndpoint};
     use chrono::TimeZone;
     use std::sync::Mutex;
 
@@ -1623,17 +1623,17 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::AdminSessionRepository for MockRepo {
+    impl chalk_model::repository::AdminSessionRepository for MockRepo {
         async fn create_admin_session(
             &self,
-            _session: &chalk_core::models::audit::AdminSession,
+            _session: &chalk_model::models::audit::AdminSession,
         ) -> Result<()> {
             Ok(())
         }
         async fn get_admin_session(
             &self,
             _token: &str,
-        ) -> Result<Option<chalk_core::models::audit::AdminSession>> {
+        ) -> Result<Option<chalk_model::models::audit::AdminSession>> {
             Ok(None)
         }
         async fn delete_admin_session(&self, _token: &str) -> Result<bool> {
@@ -1645,7 +1645,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::AdminAuditRepository for MockRepo {
+    impl chalk_model::repository::AdminAuditRepository for MockRepo {
         async fn log_admin_action(
             &self,
             _action: &str,
@@ -1657,13 +1657,13 @@ mod tests {
         async fn list_admin_audit_log(
             &self,
             _limit: i64,
-        ) -> Result<Vec<chalk_core::models::audit::AdminAuditEntry>> {
+        ) -> Result<Vec<chalk_model::models::audit::AdminAuditEntry>> {
             Ok(vec![])
         }
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::ConfigRepository for MockRepo {
+    impl chalk_model::repository::ConfigRepository for MockRepo {
         async fn get_config_override(&self, _key: &str) -> Result<Option<String>> {
             Ok(None)
         }
@@ -1731,38 +1731,38 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::SsoPartnerRepository for MockRepo {
+    impl chalk_model::repository::SsoPartnerRepository for MockRepo {
         async fn upsert_sso_partner(
             &self,
-            _partner: &chalk_core::models::sso::SsoPartner,
+            _partner: &chalk_model::models::sso::SsoPartner,
         ) -> Result<()> {
             Ok(())
         }
         async fn get_sso_partner(
             &self,
             _id: &str,
-        ) -> Result<Option<chalk_core::models::sso::SsoPartner>> {
+        ) -> Result<Option<chalk_model::models::sso::SsoPartner>> {
             Ok(None)
         }
         async fn get_sso_partner_by_entity_id(
             &self,
             _eid: &str,
-        ) -> Result<Option<chalk_core::models::sso::SsoPartner>> {
+        ) -> Result<Option<chalk_model::models::sso::SsoPartner>> {
             Ok(None)
         }
         async fn get_sso_partner_by_client_id(
             &self,
             _cid: &str,
-        ) -> Result<Option<chalk_core::models::sso::SsoPartner>> {
+        ) -> Result<Option<chalk_model::models::sso::SsoPartner>> {
             Ok(None)
         }
-        async fn list_sso_partners(&self) -> Result<Vec<chalk_core::models::sso::SsoPartner>> {
+        async fn list_sso_partners(&self) -> Result<Vec<chalk_model::models::sso::SsoPartner>> {
             Ok(vec![])
         }
         async fn list_sso_partners_for_role(
             &self,
             _role: &str,
-        ) -> Result<Vec<chalk_core::models::sso::SsoPartner>> {
+        ) -> Result<Vec<chalk_model::models::sso::SsoPartner>> {
             Ok(vec![])
         }
         async fn delete_sso_partner(&self, _id: &str) -> Result<bool> {
@@ -1771,17 +1771,17 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::OidcCodeRepository for MockRepo {
+    impl chalk_model::repository::OidcCodeRepository for MockRepo {
         async fn create_oidc_code(
             &self,
-            _code: &chalk_core::models::sso::OidcAuthorizationCode,
+            _code: &chalk_model::models::sso::OidcAuthorizationCode,
         ) -> Result<()> {
             Ok(())
         }
         async fn get_oidc_code(
             &self,
             _code: &str,
-        ) -> Result<Option<chalk_core::models::sso::OidcAuthorizationCode>> {
+        ) -> Result<Option<chalk_model::models::sso::OidcAuthorizationCode>> {
             Ok(None)
         }
         async fn delete_oidc_code(&self, _code: &str) -> Result<bool> {
@@ -1793,17 +1793,17 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::PortalSessionRepository for MockRepo {
+    impl chalk_model::repository::PortalSessionRepository for MockRepo {
         async fn create_portal_session(
             &self,
-            _session: &chalk_core::models::sso::PortalSession,
+            _session: &chalk_model::models::sso::PortalSession,
         ) -> Result<()> {
             Ok(())
         }
         async fn get_portal_session(
             &self,
             _id: &str,
-        ) -> Result<Option<chalk_core::models::sso::PortalSession>> {
+        ) -> Result<Option<chalk_model::models::sso::PortalSession>> {
             Ok(None)
         }
         async fn delete_portal_session(&self, _id: &str) -> Result<bool> {
@@ -1839,17 +1839,17 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::AccessTokenRepository for MockRepo {
+    impl chalk_model::repository::AccessTokenRepository for MockRepo {
         async fn create_access_token(
             &self,
-            _token: &chalk_core::models::access_token::AccessToken,
+            _token: &chalk_model::models::access_token::AccessToken,
         ) -> Result<()> {
             Ok(())
         }
         async fn get_access_token(
             &self,
             _token: &str,
-        ) -> Result<Option<chalk_core::models::access_token::AccessToken>> {
+        ) -> Result<Option<chalk_model::models::access_token::AccessToken>> {
             Ok(None)
         }
         async fn revoke_access_token(&self, _token: &str) -> Result<()> {
@@ -1861,20 +1861,20 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::ApiTokenRepository for MockRepo {
+    impl chalk_model::repository::ApiTokenRepository for MockRepo {
         async fn create_api_token(
             &self,
-            _token: &chalk_core::models::api_token::ApiToken,
+            _token: &chalk_model::models::api_token::ApiToken,
         ) -> Result<()> {
             Ok(())
         }
-        async fn list_api_tokens(&self) -> Result<Vec<chalk_core::models::api_token::ApiToken>> {
+        async fn list_api_tokens(&self) -> Result<Vec<chalk_model::models::api_token::ApiToken>> {
             Ok(vec![])
         }
         async fn find_active_api_token_by_hash(
             &self,
             _hash: &str,
-        ) -> Result<Option<chalk_core::models::api_token::ApiToken>> {
+        ) -> Result<Option<chalk_model::models::api_token::ApiToken>> {
             Ok(None)
         }
         async fn touch_api_token(&self, _id: &str) -> Result<()> {
@@ -1886,22 +1886,22 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::EntraSyncStateRepository for MockRepo {
+    impl chalk_model::repository::EntraSyncStateRepository for MockRepo {
         async fn upsert_entra_sync_state(
             &self,
-            _s: &chalk_core::models::entra::EntraUserState,
+            _s: &chalk_model::models::entra::EntraUserState,
         ) -> Result<()> {
             Ok(())
         }
         async fn get_entra_sync_state(
             &self,
             _id: &str,
-        ) -> Result<Option<chalk_core::models::entra::EntraUserState>> {
+        ) -> Result<Option<chalk_model::models::entra::EntraUserState>> {
             Ok(None)
         }
         async fn list_entra_sync_states(
             &self,
-        ) -> Result<Vec<chalk_core::models::entra::EntraUserState>> {
+        ) -> Result<Vec<chalk_model::models::entra::EntraUserState>> {
             Ok(vec![])
         }
         async fn delete_entra_sync_state(&self, _id: &str) -> Result<bool> {
@@ -1910,16 +1910,16 @@ mod tests {
     }
 
     #[async_trait]
-    impl chalk_core::db::repository::EntraSyncRunRepository for MockRepo {
+    impl chalk_model::repository::EntraSyncRunRepository for MockRepo {
         async fn create_entra_sync_run(
             &self,
             dry_run: bool,
-        ) -> Result<chalk_core::models::entra::EntraSyncRun> {
-            Ok(chalk_core::models::entra::EntraSyncRun {
+        ) -> Result<chalk_model::models::entra::EntraSyncRun> {
+            Ok(chalk_model::models::entra::EntraSyncRun {
                 id: "run-1".into(),
                 started_at: chrono::Utc::now(),
                 completed_at: None,
-                status: chalk_core::models::entra::EntraRunStatus::Running,
+                status: chalk_model::models::entra::EntraRunStatus::Running,
                 users_created: 0,
                 users_updated: 0,
                 users_disabled: 0,
@@ -1933,7 +1933,7 @@ mod tests {
         async fn update_entra_sync_run(
             &self,
             _id: &str,
-            _status: chalk_core::models::entra::EntraRunStatus,
+            _status: chalk_model::models::entra::EntraRunStatus,
             _c: i64,
             _u: i64,
             _d: i64,
@@ -1945,13 +1945,13 @@ mod tests {
         }
         async fn get_latest_entra_sync_run(
             &self,
-        ) -> Result<Option<chalk_core::models::entra::EntraSyncRun>> {
+        ) -> Result<Option<chalk_model::models::entra::EntraSyncRun>> {
             Ok(None)
         }
         async fn list_entra_sync_runs(
             &self,
             _limit: i64,
-        ) -> Result<Vec<chalk_core::models::entra::EntraSyncRun>> {
+        ) -> Result<Vec<chalk_model::models::entra::EntraSyncRun>> {
             Ok(vec![])
         }
     }
@@ -1982,7 +1982,7 @@ mod tests {
     }
 
     fn make_config() -> AdSyncConfig {
-        use chalk_core::config::{AdConnectionConfig, AdOuMappingConfig, AdSyncOptions};
+        use chalk_model::config::{AdConnectionConfig, AdOuMappingConfig, AdSyncOptions};
         AdSyncConfig {
             enabled: true,
             sync_schedule: "0 3 * * *".to_string(),
@@ -2336,7 +2336,7 @@ mod tests {
 
     #[tokio::test]
     async fn dry_run_with_groups_enabled_counts_groups() {
-        use chalk_core::config::AdGroupConfig;
+        use chalk_model::config::AdGroupConfig;
 
         let users = vec![
             make_test_user("u1", "John", "Doe", RoleType::Student),
