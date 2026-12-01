@@ -6,9 +6,13 @@
 pub mod classlink;
 pub mod clever;
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::connectors::SyncPayload;
+use crate::error::{ChalkError, Result};
+use crate::oneroster_csv::read_oneroster_csv;
 
 /// The source platform being migrated from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,44 @@ pub struct RosterSummary {
     pub classes: usize,
     pub enrollments: usize,
     pub demographics: usize,
+}
+
+/// Parse a Clever or ClassLink export directory into a `MigrationPlan`.
+///
+/// Both platforms export OneRoster CSV (orgs.csv, users.csv, ... and usually
+/// a manifest.csv) plus, optionally, an `apps.json` with application
+/// configuration. A missing directory or an unreadable apps.json fails the
+/// parse, so nothing is persisted from a half-understood export.
+pub fn parse_export(source: MigrationSource, path: &Path) -> Result<MigrationPlan> {
+    if !path.is_dir() {
+        return Err(ChalkError::PlatformMigration(format!(
+            "{source} export directory not found: {}",
+            path.display()
+        )));
+    }
+
+    let roster_data = read_oneroster_csv(path)?;
+    let app_configs = load_apps_json(path)?;
+    let cutover_steps = generate_cutover_steps(&source);
+
+    Ok(MigrationPlan {
+        source,
+        roster_data,
+        app_configs,
+        cutover_steps,
+    })
+}
+
+/// Load application configs from `apps.json` if present.
+fn load_apps_json(dir: &Path) -> Result<Vec<AppConfig>> {
+    let apps_path = dir.join("apps.json");
+    if !apps_path.exists() {
+        return Ok(vec![]);
+    }
+
+    let data = std::fs::read_to_string(&apps_path)?;
+    serde_json::from_str(&data)
+        .map_err(|e| ChalkError::PlatformMigration(format!("Failed to parse apps.json: {e}")))
 }
 
 /// Generate the standard cutover steps for a given platform.
@@ -234,5 +276,77 @@ mod tests {
         assert!(steps
             .iter()
             .any(|s| s.description.contains("Disable ClassLink")));
+    }
+
+    #[test]
+    fn conforms_to_tla_roster_migration_import() {
+        let spec = chalk_formal::Spec::load("RosterMigrationImport");
+        let sources = [MigrationSource::Clever, MigrationSource::ClassLink];
+        spec.assert_strings(
+            "Sources",
+            sources
+                .iter()
+                .map(|s| serde_json::to_value(s).unwrap().as_str().unwrap().to_string()),
+        );
+        for source in &sources {
+            let steps = generate_cutover_steps(source);
+            spec.assert_int("NumCutoverSteps", steps.len() as i64);
+            let pre: std::collections::BTreeSet<chalk_formal::Value> = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.completed)
+                .map(|(i, _)| chalk_formal::Value::from(i as i64 + 1))
+                .collect();
+            spec.assert_value("PreCompletedSteps", chalk_formal::Value::Set(pre));
+        }
+
+        // AppsJsonOk: each apps.json state, fed to the real parser.
+        let parses = |apps: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(body) = apps {
+                std::fs::write(dir.path().join("apps.json"), body).unwrap();
+            }
+            parse_export(MigrationSource::Clever, dir.path()).is_ok()
+        };
+        let observed = [
+            ("missing", parses(None)),
+            ("valid", parses(Some("[]"))),
+            ("invalid", parses(Some("{not json"))),
+        ];
+        spec.assert_mapping("AppsJsonOk", observed, |(k, _)| *k, |(_, v)| *v);
+    }
+
+    #[test]
+    fn parse_export_names_the_platform_when_the_directory_is_missing() {
+        for source in [MigrationSource::Clever, MigrationSource::ClassLink] {
+            let err = parse_export(source.clone(), Path::new("/nonexistent/export")).unwrap_err();
+            assert!(err.to_string().contains(&source.to_string()), "{err}");
+        }
+    }
+
+    /// A real Clever / ClassLink export uses the OneRoster 1.1 column names
+    /// and leaves bulk status / dateLastModified blank; it must parse.
+    #[test]
+    fn parse_export_reads_a_standard_oneroster_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("manifest.csv"),
+            "propertyName,value\nmanifest.version,1.0\noneroster.version,1.1\nfile.orgs,bulk\nfile.users,bulk\nfile.classes,absent\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("orgs.csv"),
+            "sourcedId,status,dateLastModified,name,type,identifier,parentSourcedId\ns1,,,Lincoln High,school,,\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("users.csv"),
+            "sourcedId,status,dateLastModified,enabledUser,orgSourcedIds,role,username,userIds,givenName,familyName,middleName,identifier,email,sms,phone,agentSourcedIds,grades,password\nu1,,,true,s1,teacher,jsmith,,Jane,Smith,,,jsmith@x.org,,,,,\n",
+        )
+        .unwrap();
+        let plan = parse_export(MigrationSource::ClassLink, dir.path()).unwrap();
+        let summary = plan.roster_summary();
+        assert_eq!((summary.orgs, summary.users), (1, 1));
+        assert_eq!(plan.roster_data.users[0].orgs, vec!["s1"]);
     }
 }

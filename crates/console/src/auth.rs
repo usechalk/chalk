@@ -24,6 +24,7 @@ use tracing::warn;
 use chalk_core::cookies::{clear_cookie, set_cookie, CookieAttrs, SameSite};
 use chalk_core::http::extract_client_ip;
 use chalk_core::models::audit::AdminSession;
+use chalk_core::models::console_user::TotpState;
 
 use crate::AppState;
 
@@ -707,7 +708,8 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
             match user {
                 Some(u) if u.is_active() && u.password_hash.is_some() => {
                     let actor = chalk_core::models::console_user::Actor::from_console_user(&u);
-                    let second_factor = u.totp_confirmed.then(|| u.id.clone());
+                    let second_factor =
+                        TotpState::of(&u).gates_login().then(|| u.id.clone());
                     (u.password_hash.clone().unwrap(), Some(actor), second_factor)
                 }
                 _ => {
@@ -1264,12 +1266,9 @@ pub async fn login_totp_submit(
     // Re-read the account: it may have been disabled, or had 2FA torn down,
     // in the minutes since the password step.
     let user = match users.get_console_user(&user_id).await {
-        Ok(Some(u)) if u.is_active() && u.totp_confirmed => u,
+        Ok(Some(u)) if u.is_active() && TotpState::of(&u).gates_login() => u,
         _ => return refuse("Invalid email or password"),
     };
-    if user.totp_secret.is_none() {
-        return refuse("Invalid email or password");
-    }
 
     let code = form.code.trim();
     let ok = crate::account::accept_totp_code(users.as_ref(), &user, code).await
@@ -1534,7 +1533,7 @@ pub async fn login_sso_callback(
     };
 
     // 2FA interposes exactly as it would after a password.
-    if user.totp_confirmed {
+    if TotpState::of(&user).gates_login() {
         return totp_challenge_page(&state, &user.id)
             .await
             .unwrap_or_else(|| sso_fail("Sign-in failed — try again."));

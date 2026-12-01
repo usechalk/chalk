@@ -89,18 +89,20 @@ VARIABLES present, active, routed
 
 vars == <<present, active, routed>>
 
-RouteRec == [cat : Cats, school : Schools, tech : Techs \cup {"none"}, ok : SUBSET Techs,
-             rules : SUBSET Rules]
+\* The last routing decision (done = FALSE until the first ticket arrives).
+RouteRec == [done : BOOLEAN, cat : Cats, school : Schools, tech : Techs \cup {"none"},
+             ok : SUBSET Techs, rules : SUBSET Rules]
 
 TypeOK ==
     /\ present \subseteq Rules
     /\ active \subseteq Techs
-    /\ routed \in RouteRec \cup {"nothing"}
+    /\ routed \in RouteRec
 
 Init ==
     /\ present = {}
     /\ active = Techs
-    /\ routed = "nothing"
+    /\ routed = [done |-> FALSE, cat |-> "none", school |-> "none", tech |-> "none",
+                  ok |-> {}, rules |-> {}]
 
 \* routing.rs create: only an active technician may be named.
 AddRule(r) ==
@@ -119,7 +121,7 @@ Reinstate(t) == t \notin active /\ active' = active \cup {t} /\ UNCHANGED <<pres
 \* TicketService::route, in some listing order of the rules.
 Route(cat, school) ==
     \E seq \in Orderings(present) :
-        routed' = [cat |-> cat, school |-> school,
+        routed' = [done |-> TRUE, cat |-> cat, school |-> school,
                    tech |-> ListedBest(seq, cat, school, active), ok |-> active,
                    rules |-> present]
     /\ UNCHANGED <<present, active>>
@@ -135,7 +137,7 @@ Spec == Init /\ [][Next]_vars
 \* The last routed ticket went to the best eligible rule of the rules and
 \* technicians it saw.
 RoutedIsBest ==
-    routed # "nothing" =>
+    routed.done =>
         routed.tech = Best(routed.rules, routed.cat, routed.school, routed.ok)
 
 \* The decision is a function of the rules, not of their listing order.
@@ -150,11 +152,11 @@ ListedIsBest ==
         ListedBest(p, c, s, active) = Best(present, c, s, active)
 
 \* Never to a suspended technician.
-RoutedToActive == routed # "nothing" /\ routed.tech # "none" => routed.tech \in routed.ok
+RoutedToActive == routed.done /\ routed.tech # "none" => routed.tech \in routed.ok
 
 \* Nothing matching and eligible: unassigned.
 NoMatchNoOwner ==
-    routed # "nothing" /\ Candidates(routed.rules, routed.cat, routed.school, routed.ok) = {}
+    routed.done /\ Candidates(routed.rules, routed.cat, routed.school, routed.ok) = {}
         => routed.tech = "none"
 
 \* A strictly newer rule of the same specificity never changes the outcome.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use chalk_core::models::console_user::Actor;
+use chalk_core::models::console_user::{Actor, TotpState};
 use chalk_core::totp;
 use chrono::Utc;
 use serde::Deserialize;
@@ -71,8 +71,8 @@ async fn render(
         {
             Ok(Some(u)) => (
                 true,
-                u.totp_confirmed,
-                u.totp_secret.is_some() && !u.totp_confirmed,
+                TotpState::of(&u) == TotpState::On,
+                TotpState::of(&u) == TotpState::Pending,
             ),
             _ => (false, false, false),
         },
@@ -187,7 +187,7 @@ pub async fn totp_start(
     else {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     };
-    if user.totp_confirmed {
+    if !TotpState::of(&user).can_become(TotpState::Pending) {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=already_enrolled")).into_response();
     }
 
@@ -242,7 +242,7 @@ pub async fn totp_confirm(
     else {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     };
-    if user.totp_secret.is_none() {
+    if !TotpState::of(&user).can_become(TotpState::On) {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     }
     if !accept_totp_code(users.as_ref(), &user, form.code.trim()).await {
@@ -273,7 +273,7 @@ pub async fn totp_disable(
     else {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     };
-    if user.totp_secret.is_none() {
+    if !TotpState::of(&user).can_become(TotpState::Off) {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     }
     if !accept_totp_code(users.as_ref(), &user, form.code.trim()).await {

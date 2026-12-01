@@ -119,6 +119,47 @@ pub fn validate_console_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
+str_enum! {
+    /// Where an account's two-factor enrollment stands. Derived from the
+    /// stored fields by [`TotpState::of`], never stored itself.
+    pub enum TotpState {
+        /// No secret: sign-in takes a password alone.
+        Off => "off",
+        /// A secret was minted but no code has proven it yet: not enforced,
+        /// so a half-finished setup cannot lock anyone out.
+        Pending => "pending",
+        /// Proven by a code: every sign-in demands a second factor.
+        On => "on",
+    }
+}
+
+impl TotpState {
+    pub fn of(user: &ConsoleUser) -> Self {
+        match (&user.totp_secret, user.totp_confirmed) {
+            (None, _) => TotpState::Off,
+            (Some(_), false) => TotpState::Pending,
+            (Some(_), true) => TotpState::On,
+        }
+    }
+
+    /// The moves the security page makes: start (or restart) enrollment,
+    /// confirm it with a code, turn it off with a code. Notably absent:
+    /// `On -> Pending`. Restarting a confirmed enrollment is turning 2FA
+    /// off without a code (formal/tla/ConsoleSession.tla `Transitions`).
+    pub fn can_become(self, to: TotpState) -> bool {
+        use TotpState::{Off, On, Pending};
+        matches!(
+            (self, to),
+            (Off, Pending) | (Pending, Pending) | (Pending, On) | (On, Off) | (Pending, Off)
+        )
+    }
+
+    /// Does sign-in demand a second factor in this state?
+    pub fn gates_login(self) -> bool {
+        matches!(self, TotpState::On)
+    }
+}
+
 /// A person who signs in to the console.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleUser {

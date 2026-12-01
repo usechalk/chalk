@@ -2,54 +2,22 @@
 
 use std::path::Path;
 
-use crate::error::{ChalkError, Result};
-use crate::oneroster_csv::read_oneroster_csv;
+use crate::error::Result;
 
-use super::{generate_cutover_steps, AppConfig, MigrationPlan, MigrationSource};
+use super::{parse_export, MigrationPlan, MigrationSource};
 
 /// Parse a Clever export directory into a `MigrationPlan`.
 ///
 /// Expects the directory to contain OneRoster CSV files (orgs.csv, users.csv, etc.)
 /// and optionally an `apps.json` file with application configuration data.
 pub fn parse_clever_export(path: &Path) -> Result<MigrationPlan> {
-    if !path.is_dir() {
-        return Err(ChalkError::PlatformMigration(format!(
-            "Clever export directory not found: {}",
-            path.display()
-        )));
-    }
-
-    let roster_data = read_oneroster_csv(path)?;
-
-    let app_configs = load_apps_json(path)?;
-
-    let cutover_steps = generate_cutover_steps(&MigrationSource::Clever);
-
-    Ok(MigrationPlan {
-        source: MigrationSource::Clever,
-        roster_data,
-        app_configs,
-        cutover_steps,
-    })
-}
-
-/// Load application configs from `apps.json` if present.
-fn load_apps_json(dir: &Path) -> Result<Vec<AppConfig>> {
-    let apps_path = dir.join("apps.json");
-    if !apps_path.exists() {
-        return Ok(vec![]);
-    }
-
-    let data = std::fs::read_to_string(&apps_path)?;
-    let configs: Vec<AppConfig> = serde_json::from_str(&data)
-        .map_err(|e| ChalkError::PlatformMigration(format!("Failed to parse apps.json: {e}")))?;
-
-    Ok(configs)
+    parse_export(MigrationSource::Clever, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migration::AppConfig;
     use crate::connectors::SyncPayload;
     use crate::models::common::{OrgType, Status};
     use crate::models::org::Org;
@@ -182,9 +150,9 @@ mod tests {
     }
 
     #[test]
-    fn load_apps_json_missing_file() {
+    fn missing_apps_json_means_no_apps() {
         let dir = tempfile::tempdir().unwrap();
-        let result = load_apps_json(dir.path()).unwrap();
-        assert!(result.is_empty());
+        let plan = parse_clever_export(dir.path()).unwrap();
+        assert!(plan.app_configs.is_empty());
     }
 }
