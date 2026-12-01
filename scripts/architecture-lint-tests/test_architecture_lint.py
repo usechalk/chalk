@@ -245,7 +245,7 @@ class StrippingTests(unittest.TestCase):
         /* block crate::db::Block /* nested crate::db::Nested */ still comment crate::db::Still */
         fn f() -> &'static str {
             let _c = '{';
-            let _q = '\'';
+            let _q = '\''; let _bs = '\\'; let _u = '\u{7D}';
             let _s = "crate::db::InString \" escaped crate::db::Escaped";
             let _r = r#"crate::db::Raw "quoted" "#;
             let _b = b"crate::db::Bytes";

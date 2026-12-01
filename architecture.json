@@ -463,7 +463,7 @@
     {
       "from": "chalk-console::ticket_files",
       "to": "chalk-console::help",
-      "reason": "ticket_files::download asks help::signed_in_user who the portal requester is, while help uses ticket_files to store uploads: a cycle inside scope:helpdesk. Fix: move signed_in_user (the portal-session lookup) into auth, next to the console session code."
+      "reason": "ticket_files::may_see asks help::signed_in_user who the portal requester is, while help uses ticket_files to store uploads: a cycle inside scope:helpdesk. Fix: move signed_in_user (the portal-session lookup) into auth, next to the console session code."
     },
     {
       "from": "chalk-core::oneroster_csv",

@@ -41,7 +41,10 @@ OverdueTable ==
       closed_future_due |-> FALSE,
       closed_no_due    |-> FALSE ]
 
-CONSTANTS Devices, Users, Desks, MaxTime, MaxLoans, NoUser, NoDue
+CONSTANTS Devices, Users, Desks, MaxTime, MaxLoans, NoUser, NoDue,
+          StatusMoves   \* statuses ChangeStatus may move a device to (cfg keeps
+                        \* one shelf and one off-shelf status: a smaller model,
+                        \* the same guard exercised)
 
 VARIABLES
     status,     \* device -> lifecycle status
@@ -54,6 +57,9 @@ VARIABLES
 vars == <<status, assigned, loans, nextId, now, pc>>
 
 Times == 0..MaxTime
+\* Due tick 0 is "future" at now = 0 and "past" after one tick, so with NoDue
+\* these two choices reach every row of OverdueTable.
+DueChoices == {0, NoDue}
 Idle  == [op |-> "idle"]
 \* A pre-check passed under the bound may still commit after it is spent.
 LoanIds == 1..(MaxLoans + Cardinality(Desks))
@@ -148,11 +154,11 @@ Tick ==
     /\ UNCHANGED <<status, assigned, loans, nextId, pc>>
 
 Next ==
-    \/ \E k \in Desks, d \in Devices, u \in Users, due \in Times \cup {NoDue} :
+    \/ \E k \in Desks, d \in Devices, u \in Users, due \in DueChoices :
          PreCheckOut(k, d, u, due)
     \/ \E k \in Desks : CommitCheckOut(k) \/ CommitCheckIn(k)
     \/ \E k \in Desks, d \in Devices : PreCheckIn(k, d)
-    \/ \E d \in Devices, s \in Statuses : ChangeStatus(d, s)
+    \/ \E d \in Devices, s \in StatusMoves : ChangeStatus(d, s)
     \/ Tick
 
 Spec == Init /\ [][Next]_vars

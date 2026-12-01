@@ -134,6 +134,38 @@ pub(crate) fn without_recovery_code(stored_json: &str, code: &str) -> Option<Str
     serde_json::to_string(&digests).ok()
 }
 
+/// Accept a TOTP code for `user`'s stored secret: it must be valid now AND
+/// belong to a time step later than the last code this account had
+/// accepted, which this call then records (one conditional UPDATE).
+///
+/// The single gate every code passes through: sign-in, confirming an
+/// enrollment, and turning 2FA off. Stateless verification accepted the same
+/// code for its whole ~90-second window, any number of times (RFC 6238 §5.2
+/// forbids it; ConsoleSession `TotpCodeAcceptedOnce`).
+pub(crate) async fn accept_totp_code(
+    users: &dyn chalk_core::db::repository::ConsoleUserRepository,
+    user: &chalk_core::models::console_user::ConsoleUser,
+    code: &str,
+) -> bool {
+    let Some(secret) = user.totp_secret.as_deref() else {
+        return false;
+    };
+    let now = Utc::now().timestamp().max(0) as u64;
+    let Some(step) = totp::matching_step(secret, code, now) else {
+        return false;
+    };
+    let Ok(step) = i64::try_from(step) else {
+        return false;
+    };
+    match users.claim_totp_step(&user.id, step).await {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            tracing::warn!("could not record an accepted totp step: {e}");
+            false
+        }
+    }
+}
+
 /// `POST /account/security/totp/start` — mint the secret and the recovery
 /// codes, unconfirmed, and show the QR exactly once.
 ///
@@ -210,11 +242,10 @@ pub async fn totp_confirm(
     else {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     };
-    let Some(secret) = user.totp_secret.clone() else {
+    if user.totp_secret.is_none() {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
-    };
-    let now = Utc::now().timestamp() as u64;
-    if !totp::verify_code(&secret, form.code.trim(), now) {
+    }
+    if !accept_totp_code(users.as_ref(), &user, form.code.trim()).await {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=bad_code")).into_response();
     }
     // Only claim 2FA is on when the write landed: a swallowed failure here
@@ -242,11 +273,10 @@ pub async fn totp_disable(
     else {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
     };
-    let Some(secret) = user.totp_secret.clone() else {
+    if user.totp_secret.is_none() {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=failed")).into_response();
-    };
-    let now = Utc::now().timestamp() as u64;
-    if !totp::verify_code(&secret, form.code.trim(), now) {
+    }
+    if !accept_totp_code(users.as_ref(), &user, form.code.trim()).await {
         return Redirect::to(&format!("{SECURITY_PATH}?notice=bad_code")).into_response();
     }
     match users.clear_totp(&user.id).await {

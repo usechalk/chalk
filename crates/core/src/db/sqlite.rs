@@ -7505,27 +7505,59 @@ impl ChangeSetRepository for SqliteRepository {
     }
 
     async fn finish_commit(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE change_sets SET status = ?1, committed_at = ?2 WHERE id = ?3")
-            .bind(ChangeSetStatus::Committed.as_str())
+        let op = "finish_commit";
+        let sql = format!(
+            "UPDATE change_sets SET status = ?1, committed_at = ?2 WHERE id = ?3 AND {}",
+            change_set_move_guard(op, "?4")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
             .bind(datetime_to_str(&Utc::now()))
             .bind(id)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() != 1 {
+            return Err(ChalkError::Sync(format!(
+                "change set {id} is not committing; refusing to mark it committed"
+            )));
+        }
         Ok(())
     }
 
     async fn discard_change_set(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE change_sets SET status = 'discarded' WHERE id = ?1 AND status = 'planned'",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        let op = "discard_change_set";
+        let sql = format!(
+            "UPDATE change_sets SET status = ?1 WHERE id = ?2 AND {}",
+            change_set_move_guard(op, "?3")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected() == 1)
     }
 
     async fn rearm_failed_items(&self, change_set_id: &str) -> Result<i64> {
+        // The set's status moves FIRST, conditionally: that write takes the
+        // lock, and when it does not land (the set is planned, discarded, or
+        // still being committed by a live worker) nothing else is touched.
+        let op = "rearm_failed_items";
         let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "UPDATE change_sets SET status = ?1 WHERE id = ?2 AND {}",
+            change_set_move_guard(op, "?3")
+        );
+        let moved = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(change_set_id)
+            .bind(datetime_to_str(&change_set_interrupted_cutoff(Utc::now())))
+            .execute(&mut *tx)
+            .await?;
+        if moved.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(0);
+        }
 
         let result = sqlx::query(
             "UPDATE change_set_items SET status = 'pending', error = NULL, applied_at = NULL \
@@ -7534,15 +7566,9 @@ impl ChangeSetRepository for SqliteRepository {
         .bind(change_set_id)
         .execute(&mut *tx)
         .await?;
-        let rearmed = result.rows_affected() as i64;
-
-        sqlx::query("UPDATE change_sets SET status = 'planned' WHERE id = ?1")
-            .bind(change_set_id)
-            .execute(&mut *tx)
-            .await?;
 
         tx.commit().await?;
-        Ok(rearmed)
+        Ok(result.rows_affected() as i64)
     }
 }
 

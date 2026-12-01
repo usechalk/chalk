@@ -178,23 +178,30 @@ pub fn code_at(secret_base32: &str, unix_seconds: u64) -> Result<String> {
     ))
 }
 
-/// Verify a submitted code against ±1 time step — the standard allowance for
-/// clock skew and the human seconds between reading and typing.
-pub fn verify_code(secret_base32: &str, submitted: &str, unix_seconds: u64) -> bool {
+/// Steps of clock skew accepted either side of now: the standard allowance
+/// for drift and the human seconds between reading and typing.
+pub const TOTP_SKEW_STEPS: u64 = 1;
+
+/// The time step whose code `submitted` is, within [`TOTP_SKEW_STEPS`] of
+/// now, or `None`. Callers that accept a code must also claim this step so
+/// the same code cannot be accepted twice (RFC 6238 §5.2); see
+/// `ConsoleUserRepository::claim_totp_step`.
+pub fn matching_step(secret_base32: &str, submitted: &str, unix_seconds: u64) -> Option<u64> {
     let submitted = submitted.trim();
     if submitted.len() != TOTP_DIGITS as usize || !submitted.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Ok(secret) = base32_decode(secret_base32) else {
-        return false;
-    };
+    let secret = base32_decode(secret_base32).ok()?;
     let step = unix_seconds / TOTP_STEP_SECONDS;
-    for candidate in [step.wrapping_sub(1), step, step + 1] {
-        if format!("{:06}", hotp(&secret, candidate)) == submitted {
-            return true;
-        }
-    }
-    false
+    (step.saturating_sub(TOTP_SKEW_STEPS)..=step + TOTP_SKEW_STEPS)
+        .find(|candidate| format!("{:06}", hotp(&secret, *candidate)) == submitted)
+}
+
+/// Verify a submitted code against ±1 time step — the standard allowance for
+/// clock skew and the human seconds between reading and typing. Stateless:
+/// it cannot tell a replay from a first use (see [`matching_step`]).
+pub fn verify_code(secret_base32: &str, submitted: &str, unix_seconds: u64) -> bool {
+    matching_step(secret_base32, submitted, unix_seconds).is_some()
 }
 
 #[cfg(test)]
@@ -273,6 +280,31 @@ mod tests {
         );
         assert!(!verify_code(&secret, "12345", now), "wrong length");
         assert!(!verify_code(&secret, "abcdef", now), "not digits");
+    }
+
+    /// The matched step is the one the code was minted for, so a caller can
+    /// claim it; anything outside the skew window matches nothing.
+    #[test]
+    fn matching_step_names_the_step_the_code_belongs_to() {
+        let secret = generate_secret();
+        let now = 1_700_000_010u64;
+        let step = now / TOTP_STEP_SECONDS;
+        let code = code_at(&secret, now).unwrap();
+        assert_eq!(matching_step(&secret, &code, now), Some(step));
+        // Read one step later, it is still the same step's code.
+        assert_eq!(
+            matching_step(&secret, &code, now + TOTP_STEP_SECONDS),
+            Some(step)
+        );
+        assert_eq!(
+            matching_step(&secret, &code, now + 3 * TOTP_STEP_SECONDS),
+            None
+        );
+        assert_eq!(matching_step(&secret, "abcdef", now), None);
+        assert_eq!(matching_step("not base32!!", &code, now), None);
+        // Near the epoch the window does not underflow.
+        let early = code_at(&secret, 5).unwrap();
+        assert_eq!(matching_step(&secret, &early, 5), Some(0));
     }
 
     #[test]

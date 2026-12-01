@@ -152,15 +152,18 @@ pub fn exclusion_target(path: &str) -> (Option<EntityType>, &str) {
 }
 
 /// Remove excluded fields from the entity JSON.
+///
+/// Every path is also applied literally as a dot-path to every entity, the
+/// original reading: removing more can never leak, and a payload that does
+/// nest an object under a type-named key keeps working.
 fn apply_field_exclusions(scoping: &WebhookScoping, change: &mut EntityChange) {
     for path in &scoping.excluded_fields {
-        match exclusion_target(path) {
-            (Some(t), rest) if t == change.entity_type => {
-                remove_field_by_path(&mut change.entity, rest)
+        if let (Some(t), rest) = exclusion_target(path) {
+            if t == change.entity_type {
+                remove_field_by_path(&mut change.entity, rest);
             }
-            (Some(_), _) => {}
-            (None, rest) => remove_field_by_path(&mut change.entity, rest),
         }
+        remove_field_by_path(&mut change.entity, path);
     }
 }
 

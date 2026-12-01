@@ -39,7 +39,7 @@
 \* @covers crates/google-sync/src/models.rs
 \* @covers crates/google-sync/src/client.rs
 \* @covers crates/cli/src/commands/google_sync.rs
-EXTENDS Naturals, FiniteSets, Sequences
+EXTENDS Integers, FiniteSets, Sequences
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------
 SyncStatuses == {"pending", "synced", "error", "suspended"}

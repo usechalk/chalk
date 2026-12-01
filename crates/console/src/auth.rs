@@ -1267,13 +1267,12 @@ pub async fn login_totp_submit(
         Ok(Some(u)) if u.is_active() && u.totp_confirmed => u,
         _ => return refuse("Invalid email or password"),
     };
-    let Some(secret) = user.totp_secret.clone() else {
+    if user.totp_secret.is_none() {
         return refuse("Invalid email or password");
-    };
+    }
 
     let code = form.code.trim();
-    let now = Utc::now().timestamp() as u64;
-    let ok = chalk_core::totp::verify_code(&secret, code, now)
+    let ok = crate::account::accept_totp_code(users.as_ref(), &user, code).await
         || spend_recovery_code(users.as_ref(), &user, code).await;
     if !ok {
         warn!("totp verification failed for a console account");

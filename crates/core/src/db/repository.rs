@@ -757,8 +757,8 @@ use crate::models::asset::{
 };
 use crate::models::canned_response::CannedResponse;
 use crate::models::change_set::{
-    ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetProgress, CommitClaim,
-    NewChangeSetItem,
+    ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetProgress,
+    ChangeSetStatus, CommitClaim, NewChangeSetItem, COMMIT_LIVENESS_WINDOW_MINUTES,
 };
 use crate::models::charge::{Charge, NewCharge};
 use crate::models::console_user::ConsoleUser;
@@ -1800,6 +1800,11 @@ pub trait ChangeSetRepository: Send + Sync {
 
     /// Move `committing` -> `committed` and stamp `committed_at`. Called once
     /// the commit loop has run to completion, regardless of per-item outcomes.
+    ///
+    /// Conditional on the set still being `committing` (one guarded
+    /// `UPDATE`, see [`CHANGE_SET_MOVES`]): an error otherwise, because a loop
+    /// finishing a set it no longer owns — re-armed as interrupted while it
+    /// was still running — must not stamp it committed over the new run.
     async fn finish_commit(&self, id: &str) -> Result<()>;
 
     /// Move `planned` -> `discarded`. Returns `false` if the set was not
@@ -1811,5 +1816,97 @@ pub trait ChangeSetRepository: Send + Sync {
     /// run over only those items. Returns the number of items re-armed.
     ///
     /// This is the explicit human re-arm from §6.3 — nothing auto-resumes.
+    /// Only a `committed` set, or a `committing` one whose commit has
+    /// outlived the liveness window (interrupted), can be re-armed; anything
+    /// else returns `0` and changes nothing. Re-arming a set whose commit
+    /// loop is still running would let a second worker claim it and apply
+    /// the same items concurrently, and re-arming a `discarded` set would
+    /// bring back a plan an operator threw away.
     async fn rearm_failed_items(&self, change_set_id: &str) -> Result<i64>;
+}
+
+/// One change-set status move a repository operation makes, as a single
+/// conditional write on the stored status. Both drivers build their `WHERE`
+/// guards from this table ([`change_set_move_guard`]), and
+/// `RepositoryAtomicity.tla` (`CommitTransitions`) is checked against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeSetMove {
+    pub op: &'static str,
+    pub from: ChangeSetStatus,
+    pub to: ChangeSetStatus,
+    /// The source must also be interrupted: `committing` for longer than
+    /// [`COMMIT_LIVENESS_WINDOW_MINUTES`] since it was claimed (the same rule
+    /// as [`ChangeSet::is_interrupted`]).
+    pub interrupted_only: bool,
+}
+
+/// Every status move the change-set repository makes.
+pub const CHANGE_SET_MOVES: [ChangeSetMove; 5] = [
+    ChangeSetMove {
+        op: "claim_for_commit",
+        from: ChangeSetStatus::Planned,
+        to: ChangeSetStatus::Committing,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "finish_commit",
+        from: ChangeSetStatus::Committing,
+        to: ChangeSetStatus::Committed,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "discard_change_set",
+        from: ChangeSetStatus::Planned,
+        to: ChangeSetStatus::Discarded,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "rearm_failed_items",
+        from: ChangeSetStatus::Committed,
+        to: ChangeSetStatus::Planned,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "rearm_failed_items",
+        from: ChangeSetStatus::Committing,
+        to: ChangeSetStatus::Planned,
+        interrupted_only: true,
+    },
+];
+
+/// The SQL condition on `change_sets` admitting exactly the moves `op` makes
+/// in [`CHANGE_SET_MOVES`]. `cutoff` is the placeholder (`?2`, `$2`) bound to
+/// "now minus the liveness window"; it is only referenced when `op` has an
+/// interrupted-only move. Panics on an unknown `op` — a programming error.
+pub(crate) fn change_set_move_guard(op: &str, cutoff: &str) -> String {
+    let arms: Vec<String> = CHANGE_SET_MOVES
+        .iter()
+        .filter(|m| m.op == op)
+        .map(|m| {
+            if m.interrupted_only {
+                format!(
+                    "(status = '{}' AND COALESCE(claimed_at, created_at) < {cutoff})",
+                    m.from.as_str()
+                )
+            } else {
+                format!("status = '{}'", m.from.as_str())
+            }
+        })
+        .collect();
+    assert!(!arms.is_empty(), "no change-set move named {op}");
+    format!("({})", arms.join(" OR "))
+}
+
+/// The status `op` moves a change set to.
+pub(crate) fn change_set_move_target(op: &str) -> ChangeSetStatus {
+    CHANGE_SET_MOVES
+        .iter()
+        .find(|m| m.op == op)
+        .map(|m| m.to)
+        .unwrap_or_else(|| panic!("no change-set move named {op}"))
+}
+
+/// The cutoff an interrupted-only move compares `claimed_at` against.
+pub(crate) fn change_set_interrupted_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES)
 }

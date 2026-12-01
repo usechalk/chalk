@@ -121,9 +121,9 @@ def lex(src):
         elif c == "'":
             # A char literal ('a', '\n', '{') or a lifetime / label ('a, 'static).
             if src.startswith("\\", i + 1):
-                i += 2
+                i += 1
                 while i < n and src[i] != "'":
-                    i += 2 if src[i] == "\\" else 1
+                    i += 2 if src[i] == "\\" else 1  # '\'' and '\\' close on the right quote
                 i += 1
                 toks.append(Tok("str", "'", line))
             elif i + 2 < n and src[i + 2] == "'":
