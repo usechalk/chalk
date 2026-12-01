@@ -1,7 +1,8 @@
 ------------------------------ MODULE ConsoleSession ------------------------------
 (***************************************************************************)
 (* Console sign-in: password, TOTP second factor with recovery codes,     *)
-(* magic links, live sessions, and the self-service enrollment page.       *)
+(* magic links, live sessions, and the self-service enrollment page. The   *)
+(* password-reset link is PasswordResetLink.                               *)
 (*                                                                         *)
 (* Models: crates/console/src/auth.rs (login_submit, login_totp_submit,    *)
 (* spend_recovery_code, login_verify, finish_login, logout, the session    *)
@@ -15,7 +16,9 @@
 (* Concurrency: two browsers. Either may hold the password, adopt a       *)
 (* challenge token or a magic link the other received (an intercepted      *)
 (* form, an e-mail scanner prefetching the link), and submit any code.     *)
-(* An administrator disables and re-enables the account at any moment.     *)
+(* An administrator disables and re-enables the account at any moment; an *)
+(* SIS sync demotes or removes the roster Administrator a magic link signs *)
+(* in as, at any moment.                                                   *)
 (*                                                                         *)
 (* Abstractions: one console account with one recovery code "c1" per       *)
 (* enrollment; time is a step counter 0..MaxStep; a TOTP code is the step  *)
@@ -26,8 +29,10 @@
 (* Properties: a challenge, a recovery code, a TOTP code and a magic link  *)
 (* each let at most one sign-in through; an account with confirmed 2FA     *)
 (* never gets a password-only session; a disabled account is served        *)
-(* nothing; confirmed 2FA is only ever removed by a request proving a      *)
-(* current code; a started sign-in always ends.                            *)
+(* nothing; a magic-link session whose roster Administrator was demoted or *)
+(* removed is served nothing (it used to carry no roster id and lasted its *)
+(* full 24 hours); confirmed 2FA is only ever removed by a request proving *)
+(* a current code; and a started sign-in always ends.                      *)
 (***************************************************************************)
 \* @covers crates/console/src/auth.rs
 \* @covers crates/console/src/account.rs
@@ -54,6 +59,9 @@ RecoveryCodeCount == 8
 TotpStepSeconds == 30
 TotpDigits == 6
 TotpSkewSteps == 1
+\* A magic-link session carries its roster id, and every request re-checks
+\* that the roster still lists an active Administrator under it.
+MagicSessionsRecheckRoster == TRUE
 
 CONSTANTS Browsers, Tokens, MaxStep
 
@@ -74,10 +82,13 @@ VARIABLES
     accepted,      \* [Steps -> Nat]: codes accepted per step
     spends,        \* sign-ins by recovery code this enrollment
     magicUses,     \* sessions minted from the magic link
-    servedDisabled \* a request was served while the account was disabled
+    servedDisabled, \* a request was served while the account was disabled
+    rosterAdmin,    \* the magic link's user is an active roster Administrator
+    servedDemoted   \* a magic-link request was served after the demotion
 
 vars == <<now, status, totp, lastStep, recovery, challenge, magic, br,
-          redeemed, accepted, spends, magicUses, servedDisabled>>
+          redeemed, accepted, spends, magicUses, servedDisabled, rosterAdmin,
+          servedDemoted>>
 
 Pcs == {"idle", "has_challenge", "verifying", "spending", "signed_in"}
 Vias == {"none", "password", "totp", "recovery", "magic"}
@@ -98,6 +109,8 @@ TypeOK ==
     /\ spends \in 0..3
     /\ magicUses \in 0..3
     /\ servedDisabled \in BOOLEAN
+    /\ rosterAdmin \in BOOLEAN
+    /\ servedDemoted \in BOOLEAN
 
 Fresh == [pc |-> "idle", tok |-> "none", snap |-> {}, via |-> "none", totpAtLogin |-> "off"]
 
@@ -115,6 +128,8 @@ Init ==
     /\ spends = 0
     /\ magicUses = 0
     /\ servedDisabled = FALSE
+    /\ rosterAdmin = TRUE
+    /\ servedDemoted = FALSE
 
 History == <<redeemed, accepted, spends, magicUses, servedDisabled>>
 
@@ -216,14 +231,17 @@ IssueMagic ==
     /\ magic' = "issued"
     /\ UNCHANGED <<now, status, totp, lastStep, recovery, challenge, br, History>>
 
-\* login_verify: UPDATE ... WHERE consumed_at IS NULL ... RETURNING.
+\* login_verify: UPDATE ... WHERE consumed_at IS NULL ... RETURNING, then
+\* the roster must list an active Administrator (roster_admin_may_sign_in).
 RedeemMagic(b) ==
     /\ br[b].pc = "idle"
     /\ magic # "none"
     /\ IF magic = "issued"
        THEN /\ magic' = "consumed"
-            /\ magicUses' = magicUses + 1
-            /\ SignIn(b, "magic")
+            /\ IF rosterAdmin
+               THEN /\ magicUses' = magicUses + 1
+                    /\ SignIn(b, "magic")
+               ELSE UNCHANGED <<magicUses, br>>
        ELSE UNCHANGED <<magic, magicUses, br>>
     /\ UNCHANGED <<now, status, totp, lastStep, recovery, challenge,
                    redeemed, accepted, spends, servedDisabled>>
@@ -231,17 +249,25 @@ RedeemMagic(b) ==
 \* ---- A signed-in browser ------------------------------------------------
 
 \* auth_middleware: the account is re-read on every request. A disabled
-\* account's session is deleted instead of served. Magic-link sessions are
-\* the anonymous administrator, with no account to re-read.
+\* account's session is deleted instead of served. A magic-link session has
+\* no console account; resolve_principal re-reads its roster user instead.
 Request(b) ==
     /\ br[b].pc = "signed_in"
-    /\ IF status = "active" \/ br[b].via = "magic"
-       THEN /\ servedDisabled' = (servedDisabled \/ (status = "disabled" /\ br[b].via # "magic"))
-            /\ UNCHANGED br
-       ELSE /\ br' = [br EXCEPT ![b] = Fresh]
+    /\ IF br[b].via = "magic"
+       THEN /\ IF rosterAdmin \/ ~MagicSessionsRecheckRoster
+               THEN /\ servedDemoted' = (servedDemoted \/ ~rosterAdmin)
+                    /\ UNCHANGED br
+               ELSE /\ br' = [br EXCEPT ![b] = Fresh]
+                    /\ UNCHANGED servedDemoted
             /\ UNCHANGED servedDisabled
+       ELSE /\ IF status = "active"
+               THEN /\ servedDisabled' = (servedDisabled \/ status = "disabled")
+                    /\ UNCHANGED br
+               ELSE /\ br' = [br EXCEPT ![b] = Fresh]
+                    /\ UNCHANGED servedDisabled
+            /\ UNCHANGED servedDemoted
     /\ UNCHANGED <<now, status, totp, lastStep, recovery, challenge, magic,
-                   redeemed, accepted, spends, magicUses>>
+                   redeemed, accepted, spends, magicUses, rosterAdmin>>
 
 \* Logout, or the session's Max-Age running out.
 SignOut(b) ==
@@ -293,21 +319,37 @@ Tick ==
     /\ now' = now + 1
     /\ UNCHANGED <<status, totp, lastStep, recovery, challenge, magic, br, History>>
 
-Next ==
+\* An SIS sync demotes or removes the magic link's Administrator (once:
+\* a restored Administrator is the initial case again).
+RosterChange ==
+    /\ rosterAdmin
+    /\ rosterAdmin' = FALSE
+    /\ UNCHANGED <<now, status, totp, lastStep, recovery, challenge, magic, br, History,
+                   servedDemoted>>
+
+SessionNext ==
     \/ Toggle \/ Tick \/ IssueMagic
     \/ \E t \in Tokens : ExpireChallenge(t)
     \/ \E b \in Browsers :
           \/ PasswordLogin(b) \/ TakeChallenge(b) \/ SubmitRecovery(b)
           \/ CommitRecovery(b) \/ SubmitWrong(b) \/ RedeemMagic(b)
-          \/ Request(b) \/ SignOut(b) \/ StartEnroll(b)
+          \/ SignOut(b) \/ StartEnroll(b)
           \/ \E t \in Tokens : AdoptChallenge(b, t)
           \/ \E s \in Steps : SubmitTotp(b, s) \/ ConfirmEnroll(b, s) \/ DisableEnroll(b, s)
 
+\* The variables the sign-in actions above leave alone.
+Ext == <<rosterAdmin, servedDemoted>>
+
+Next ==
+    \/ SessionNext /\ UNCHANGED Ext
+    \/ \E b \in Browsers : Request(b)
+    \/ RosterChange
+
 \* Once a browser holds a challenge, the request carrying it completes.
 Fairness == \A b \in Browsers :
-    /\ WF_vars(TakeChallenge(b))
-    /\ WF_vars(SubmitWrong(b))
-    /\ WF_vars(CommitRecovery(b))
+    /\ WF_vars(TakeChallenge(b) /\ UNCHANGED Ext)
+    /\ WF_vars(SubmitWrong(b) /\ UNCHANGED Ext)
+    /\ WF_vars(CommitRecovery(b) /\ UNCHANGED Ext)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -327,6 +369,10 @@ NoPasswordOnlySessionWith2FA ==
         (br[b].pc = "signed_in" /\ br[b].via = "password") => br[b].totpAtLogin \notin GatingStates
 
 DisabledServedNothing == ~servedDisabled
+
+\* A magic-link session whose Administrator the roster no longer lists is
+\* ended by its next request, never served.
+DemotedAdminServedNothing == ~servedDemoted
 
 \* Confirmed 2FA comes off only through a request proving a current code.
 SecondFactorOnlyRemovedWithCode ==

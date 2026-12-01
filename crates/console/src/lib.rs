@@ -3490,7 +3490,7 @@ async fn sso_partners_toggle(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> axum::response::Result<Redirect, Html<String>> {
-    let mut partner = match state.repo.get_sso_partner(&id).await {
+    let partner = match state.repo.get_sso_partner(&id).await {
         Ok(Some(p)) => p,
         _ => {
             return Err(Html(
@@ -3506,13 +3506,17 @@ async fn sso_partners_toggle(
         ));
     }
 
-    partner.enabled = !partner.enabled;
-    partner.updated_at = chrono::Utc::now();
-
-    match state.repo.upsert_sso_partner(&partner).await {
+    // Only the switch is written. Writing back the whole row read above
+    // lost whatever an edit saved in between (or the edit lost the toggle).
+    let enabled = !partner.enabled;
+    match state
+        .repo
+        .set_sso_partner_enabled(&partner.id, enabled)
+        .await
+    {
         Ok(_) => {
             state.notify_sso_changed();
-            let action = if partner.enabled {
+            let action = if enabled {
                 "sso_partner_enabled"
             } else {
                 "sso_partner_disabled"

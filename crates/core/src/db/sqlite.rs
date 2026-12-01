@@ -9579,6 +9579,53 @@ mod tests {
         }
     }
 
+    /// Regression: the console's SSO toggle read the whole partner row and
+    /// wrote it all back, so an edit saved between the read and the write
+    /// was reverted. The toggle now writes only the switch.
+    #[tokio::test]
+    async fn toggling_a_partner_keeps_an_edit_made_since_it_was_read() {
+        let repo = setup().await;
+        let partner = SsoPartner {
+            id: "p-1".into(),
+            name: "Canvas".into(),
+            logo_url: None,
+            protocol: SsoProtocol::Oidc,
+            enabled: true,
+            source: SsoPartnerSource::Database,
+            tenant_id: None,
+            roles: vec![],
+            audience: None,
+            saml_entity_id: None,
+            saml_acs_url: None,
+            oidc_client_id: Some("client".into()),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_uris: vec!["https://old.example/cb".into()],
+            launch_url: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        repo.upsert_sso_partner(&partner).await.unwrap();
+        let read_by_toggle = repo.get_sso_partner("p-1").await.unwrap().unwrap();
+
+        // Another tab saves an edit.
+        let mut edited = partner.clone();
+        edited.name = "Canvas LMS".into();
+        edited.oidc_redirect_uris = vec!["https://new.example/cb".into()];
+        repo.upsert_sso_partner(&edited).await.unwrap();
+
+        assert!(repo
+            .set_sso_partner_enabled(&read_by_toggle.id, !read_by_toggle.enabled)
+            .await
+            .unwrap());
+        let now = repo.get_sso_partner("p-1").await.unwrap().unwrap();
+        assert!(!now.enabled, "the toggle landed");
+        assert_eq!(now.name, "Canvas LMS", "the edit survived");
+        assert_eq!(now.oidc_redirect_uris, vec!["https://new.example/cb"]);
+        assert!(now.updated_at >= edited.updated_at);
+
+        assert!(!repo.set_sso_partner_enabled("nope", true).await.unwrap());
+    }
+
     #[tokio::test]
     async fn user_delete() {
         let repo = setup().await;

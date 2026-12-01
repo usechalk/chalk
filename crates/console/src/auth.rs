@@ -1090,6 +1090,9 @@ pub async fn set_password_page(Query(q): Query<SetPasswordQuery>) -> Response {
     .into_response()
 }
 
+/// The shortest password the reset form accepts.
+const MIN_RESET_PASSWORD_LEN: usize = 12;
+
 /// POST /set-password - Hash the new password (off-thread), then atomically
 /// consume the reset token, persist the hash, and redirect to /login.
 pub async fn set_password_submit(
@@ -1109,10 +1112,10 @@ pub async fn set_password_submit(
         }
     };
 
-    if form.password.len() < 12 {
+    if form.password.len() < MIN_RESET_PASSWORD_LEN {
         return Html(render_set_password_error(
             &form.reset_token,
-            "Password must be at least 12 characters",
+            &format!("Password must be at least {MIN_RESET_PASSWORD_LEN} characters"),
         ))
         .into_response();
     }
@@ -1132,10 +1135,10 @@ pub async fn set_password_submit(
 /// Hashes BEFORE the token is consumed. It used to be consumed first, so a
 /// hashing failure spent the single-use link and left the person with no
 /// password and no way to set one.
-async fn reset_password(
+async fn reset_password<E: std::fmt::Display + Send + 'static>(
     state: &AppState,
     form: &SetPasswordForm,
-    hasher: fn(&str) -> chalk_core::error::Result<String>,
+    hasher: fn(&str) -> Result<String, E>,
 ) -> Response {
     let hash = match hash_off_thread(form.password.clone(), hasher).await {
         Some(h) => h,
@@ -1186,9 +1189,9 @@ async fn reset_password(
 
 /// Hash `password` on the blocking pool (Argon2 is CPU-bound, so the
 /// runtime keeps serving); `None` (logged) on failure.
-async fn hash_off_thread(
+async fn hash_off_thread<E: std::fmt::Display + Send + 'static>(
     password: String,
-    hasher: fn(&str) -> chalk_core::error::Result<String>,
+    hasher: fn(&str) -> Result<String, E>,
 ) -> Option<String> {
     match tokio::task::spawn_blocking(move || hasher(&password)).await {
         Ok(Ok(h)) => Some(h),
@@ -2037,6 +2040,48 @@ mod tests {
         );
         spec.assert_int("TotpDigits", chalk_core::totp::TOTP_DIGITS);
         spec.assert_int("TotpSkewSteps", chalk_core::totp::TOTP_SKEW_STEPS as i64);
+
+        // Magic-link sessions carry the roster id, and resolve_principal
+        // re-checks it (behaviour: a_magic_link_session_ends_when_the_sis_
+        // stops_listing_an_admin).
+        let actor = chalk_core::models::console_user::Actor::from_roster_admin("adm-1", "Pat");
+        let verify = fn_source(include_str!("auth.rs"), "pub async fn login_verify(");
+        let resolve = fn_source(include_str!("authz.rs"), "pub async fn resolve_principal(");
+        spec.assert_value(
+            "MagicSessionsRecheckRoster",
+            actor.roster_user_id() == Some("adm-1")
+                && verify.contains("Actor::from_roster_admin(")
+                && verify.contains("issue_session(&state, Some(actor)")
+                && resolve.contains("actor.roster_user_id()"),
+        );
+    }
+
+    /// The text of the function starting at `signature`, to its closing brace.
+    fn fn_source<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let len = src[start..].find("\n}\n").expect("function end");
+        &src[start..start + len]
+    }
+
+    /// PasswordResetLink's literal facts are the code's (behaviour:
+    /// roster::a_failed_hash_leaves_the_reset_link_usable).
+    #[test]
+    fn conforms_to_tla_password_reset_link() {
+        let spec = chalk_formal::Spec::load("PasswordResetLink");
+        spec.assert_int("MinPasswordLength", MIN_RESET_PASSWORD_LEN as i64);
+        let reset = fn_source(include_str!("auth.rs"), "async fn reset_password(");
+        let at = |marker: &str| {
+            reset
+                .find(marker)
+                .unwrap_or_else(|| panic!("{marker} not in reset_password"))
+        };
+        spec.assert_value(
+            "ResetHashesBeforeConsuming",
+            at("hash_off_thread(") < at("consume_reset_token(")
+                && at("consume_reset_token(") < at("set_password_hash("),
+        );
     }
 
     /// The middleware's gate is ConsoleAuthorization's `Allowed`, row by row
@@ -2322,7 +2367,11 @@ mod tests {
             let idp = MockServer::start().await;
             mount_happy_idp(&idp, "maya.chen@district.test").await;
             let (state, _) = fixture(&idp).await;
-            for qs in ["code=c-1&state=n-1", "code=c-1&state=evil", "error=access_denied"] {
+            for qs in [
+                "code=c-1&state=n-1",
+                "code=c-1&state=evil",
+                "error=access_denied",
+            ] {
                 let res = callback(state.clone(), qs, "chalk_sso_state=n-1").await;
                 let cleared = res
                     .headers()
@@ -2376,7 +2425,10 @@ mod tests {
         use axum::body::Body;
         use axum::http::Request;
         use chalk_core::config::ChalkConfig;
-        use chalk_core::db::repository::ChalkRepository;
+        use chalk_core::db::repository::{
+            AdminSessionRepository, ChalkRepository, MagicLoginRepository,
+            PasswordResetTokenRepository, UserRepository,
+        };
         use chalk_core::db::sqlite::SqliteRepository;
         use chalk_core::db::DatabasePool;
         use chalk_core::models::common::{RoleType, Status};
@@ -2422,9 +2474,13 @@ mod tests {
 
         /// Redeem a fresh magic link; the session token it set.
         async fn sign_in(state: &Arc<AppState>, repo: &SqliteRepository, raw: &str) -> String {
-            repo.create_magic_login_token("adm-1", &hash_token(raw), Utc::now() + Duration::minutes(5))
-                .await
-                .unwrap();
+            repo.create_magic_login_token(
+                "adm-1",
+                &hash_token(raw),
+                Utc::now() + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
             let res = router(state.clone())
                 .oneshot(
                     Request::builder()
@@ -2467,7 +2523,8 @@ mod tests {
         #[tokio::test]
         async fn a_magic_link_session_ends_when_the_sis_stops_listing_an_admin() {
             let (state, repo) = state().await;
-            let changes: [(&str, fn(&mut User)); 4] = [
+            type RosterChange = (&'static str, fn(&mut User));
+            let changes: [RosterChange; 4] = [
                 ("demoted", |u| u.role = RoleType::Teacher),
                 ("marked for deletion", |u| u.status = Status::ToBeDeleted),
                 ("disabled", |u| u.enabled_user = false),
@@ -2506,9 +2563,13 @@ mod tests {
             let mut user = admin();
             user.enabled_user = false;
             repo.upsert_user(&user).await.unwrap();
-            repo.create_magic_login_token("adm-1", &hash_token("m"), Utc::now() + Duration::minutes(5))
-                .await
-                .unwrap();
+            repo.create_magic_login_token(
+                "adm-1",
+                &hash_token("m"),
+                Utc::now() + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
             let res = router(state)
                 .oneshot(
                     Request::builder()
@@ -2519,7 +2580,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK, "the refusal page");
-            assert!(res.headers().get(header::SET_COOKIE).is_none());
+            assert!(
+                res.headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .all(|c| !c.starts_with("chalk_session=")),
+                "no session"
+            );
         }
 
         /// Regression: the reset token was consumed before the password was
@@ -2529,28 +2597,38 @@ mod tests {
         #[tokio::test]
         async fn a_failed_hash_leaves_the_reset_link_usable() {
             let (state, repo) = state().await;
-            repo.create_reset_token("adm-1", &hash_token("reset-1"), Utc::now() + Duration::hours(1))
-                .await
-                .unwrap();
+            repo.create_reset_token(
+                "adm-1",
+                &hash_token("reset-1"),
+                Utc::now() + Duration::hours(1),
+            )
+            .await
+            .unwrap();
             let form = SetPasswordForm {
                 reset_token: "reset-1".into(),
                 password: "correct horse battery".into(),
                 confirm: "correct horse battery".into(),
             };
-            let failing: fn(&str) -> chalk_core::error::Result<String> =
-                |_| Err(chalk_core::error::ChalkError::Auth("hasher down".into()));
+            let failing: fn(&str) -> Result<String, String> = |_| Err("hasher down".into());
             let res = reset_password(&state, &form, failing).await;
             assert_eq!(res.status(), StatusCode::OK, "the form, with the error");
             assert_eq!(
-                repo.consume_reset_token("reset-1").await.unwrap().as_deref(),
+                repo.consume_reset_token("reset-1")
+                    .await
+                    .unwrap()
+                    .as_deref(),
                 Some("adm-1"),
                 "the link was not spent"
             );
 
             // And the success path still spends it exactly once.
-            repo.create_reset_token("adm-1", &hash_token("reset-2"), Utc::now() + Duration::hours(1))
-                .await
-                .unwrap();
+            repo.create_reset_token(
+                "adm-1",
+                &hash_token("reset-2"),
+                Utc::now() + Duration::hours(1),
+            )
+            .await
+            .unwrap();
             let form = SetPasswordForm {
                 reset_token: "reset-2".into(),
                 ..form
