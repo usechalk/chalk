@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chalk_formal::Spec;
+use chalk_formal::{Spec, Value};
 
 use super::{production, sql_literals};
 
@@ -128,22 +128,28 @@ fn conforms_to_tla_driver_parity() {
     // 1. Upserts. SQLite's REPLACE deletes and re-inserts; anything else in
     //    either driver updates in place.
     let strategy = |src: &str| {
-        let src = production(src).to_uppercase();
-        if src.contains("INSERT OR REPLACE") || src.contains("REPLACE INTO") {
+        let replaces = sql_literals(production(src)).iter().any(|sql| {
+            let sql = sql.to_uppercase();
+            sql.starts_with("INSERT OR REPLACE") || sql.starts_with("REPLACE INTO")
+        });
+        Value::from(if replaces {
             "delete_then_insert"
         } else {
             "update_in_place"
-        }
+        })
     };
     let upserts = spec.mapping("UpsertStrategy");
-    assert_eq!(upserts["sqlite"], strategy(SQLITE).into(), "sqlite upserts");
-    assert_eq!(upserts["postgres"], strategy(POSTGRES).into(), "postgres upserts");
+    assert_eq!(upserts["sqlite"], strategy(SQLITE), "sqlite upserts");
+    assert_eq!(upserts["postgres"], strategy(POSTGRES), "postgres upserts");
 
     // 2. ON DELETE actions: the set the migrations use, identical per FK in
     //    both dialects.
     let sqlite_fks = foreign_keys("sqlite");
     let postgres_fks = foreign_keys("postgres");
-    assert!(sqlite_fks.len() > 40, "the FK scan found too little to trust");
+    assert!(
+        sqlite_fks.len() > 40,
+        "the FK scan found too little to trust"
+    );
     assert_eq!(
         sqlite_fks, postgres_fks,
         "a foreign key's ON DELETE action differs between the dialects"
@@ -172,8 +178,20 @@ fn conforms_to_tla_driver_parity() {
 
 #[test]
 fn the_fk_scanner_reads_every_clause_form() {
-    assert_eq!(fk_column("CREATE TABLE T (\n ID TEXT, USER_ID TEXT NOT NULL "), "user_id");
-    assert_eq!(fk_column("ALTER TABLE T ADD COLUMN IF NOT EXISTS SET_ID TEXT "), "set_id");
-    assert_eq!(fk_column("ALTER TABLE T ADD CONSTRAINT C FOREIGN KEY (EP_ID)\n "), "ep_id");
-    assert_eq!(statement_table("\nCREATE TABLE IF NOT EXISTS ITEMS (").as_deref(), Some("items"));
+    assert_eq!(
+        fk_column("CREATE TABLE T (\n ID TEXT, USER_ID TEXT NOT NULL "),
+        "user_id"
+    );
+    assert_eq!(
+        fk_column("ALTER TABLE T ADD COLUMN IF NOT EXISTS SET_ID TEXT "),
+        "set_id"
+    );
+    assert_eq!(
+        fk_column("ALTER TABLE T ADD CONSTRAINT C FOREIGN KEY (EP_ID)\n "),
+        "ep_id"
+    );
+    assert_eq!(
+        statement_table("\nCREATE TABLE IF NOT EXISTS ITEMS (").as_deref(),
+        Some("items")
+    );
 }

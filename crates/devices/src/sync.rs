@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use chalk_core::config::DeviceSyncConfig;
 use chalk_core::db::repository::{
-    AssetEventRepository, AssetRepository, GoogleDeviceSyncRepository, UserRepository,
+    AssetEventRepository, AssetGuard, AssetRepository, GoogleDeviceSyncRepository, UserRepository,
 };
 use chalk_core::error::{ChalkError, Result};
 use chalk_core::models::asset::{
@@ -730,7 +730,7 @@ impl DeviceSyncEngine {
             }
             applied = write_assignment(
                 self.assets.as_ref(),
-                &existing.id,
+                &existing,
                 &assignment,
                 &assignment_events,
             )
@@ -871,16 +871,21 @@ impl AssignmentWrite {
 }
 
 /// Write an assignment patch and its audit events atomically, guarded on the
-/// row still being in an automatic match state.
+/// row still being exactly what the run's snapshot saw.
 ///
 /// The guard is the point. The run's snapshot was taken when it started; an
 /// operator who resolved or ignored this device since then has made a
-/// decision no rule may overwrite, and only the database knows. The events
-/// ride in the same transaction, so an assignment never lands unexplained and
-/// a refused one leaves no claim behind in the history.
+/// decision no rule may overwrite, and only the database knows. Guarding on
+/// the assignee as well as the match state also covers a second engine (an
+/// overlapping run, or an MDM) that re-assigned the row meanwhile: the patch
+/// carries only the fields that differ from the snapshot, so landing it on a
+/// different row could leave `unmatched` with an owner, or write an
+/// `assigned` history row for an assignment that was already there. The
+/// events ride in the same transaction, so an assignment never lands
+/// unexplained and a refused one leaves no claim behind in the history.
 pub(crate) async fn write_assignment(
     assets: &dyn AssetRepository,
-    asset_id: &str,
+    snapshot: &Asset,
     assignment: &AssetPatch,
     events: &[NewAssetEvent],
 ) -> Result<AssignmentWrite> {
@@ -888,13 +893,28 @@ pub(crate) async fn write_assignment(
         return Ok(AssignmentWrite::Applied);
     }
     let landed = assets
-        .apply_patch_if_match_state(asset_id, AUTOMATIC_MATCH_STATES, assignment, events)
+        .apply_patch_guarded(&snapshot.id, &snapshot_guard(snapshot), assignment, events)
         .await?;
     Ok(if landed {
         AssignmentWrite::Applied
     } else {
         AssignmentWrite::Refused
     })
+}
+
+/// The guard an automatic assignment write carries: the row's match state
+/// and assignee must still be the snapshot's. Only automatic states are ever
+/// planned over ([`plan_assignment`] plans nothing for a human-owned row), so
+/// a row a human decided since the snapshot can never pass.
+pub(crate) fn snapshot_guard(snapshot: &Asset) -> AssetGuard<'_> {
+    let states = AUTOMATIC_MATCH_STATES
+        .iter()
+        .position(|s| *s == snapshot.match_state)
+        .map_or(&[][..], |i| &AUTOMATIC_MATCH_STATES[i..=i]);
+    AssetGuard {
+        match_states: states,
+        assignee: Some(snapshot.assigned_user_sourced_id.as_deref()),
+    }
 }
 
 /// The `unassigned` event an automatic match writes when no rule fires any

@@ -158,10 +158,15 @@ pub(crate) fn first_statement(src: &str, name: &str) -> Option<String> {
 
 /// How many SQL statements `body` issues directly.
 pub(crate) fn statement_calls(body: &str) -> usize {
-    ["sqlx::query(", "sqlx::query_as(", "sqlx::query_scalar(", "dyn_query("]
-        .iter()
-        .map(|call| body.matches(call).count())
-        .sum()
+    [
+        "sqlx::query(",
+        "sqlx::query_as(",
+        "sqlx::query_scalar(",
+        "dyn_query(",
+    ]
+    .iter()
+    .map(|call| body.matches(call).count())
+    .sum()
 }
 
 /// Names of the free functions defined at the top level of `src`.

@@ -60,6 +60,18 @@ pub fn oneroster_router() -> Router<Arc<AppState>> {
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 
+/// The query parameters a Link header URL carries forward, besides the
+/// `limit`/`offset` it sets. A "next" link that dropped `filter` would hand
+/// an integrator page 2 of *everyone* after page 1 of the students.
+const LINK_KEEPS: [&str; 4] = ["filter", "sort", "orderBy", "fields"];
+
+/// The field rows are ordered by before any `sort`. The repositories list
+/// most collections with no ORDER BY, and storage order can change between
+/// two requests (Postgres promises nothing), so offset paging over it can
+/// skip a row. Sorting by sourcedId first gives every page the same total
+/// order, and a stable `sort` keeps sourcedId as its tie-break.
+const DEFAULT_ORDER: &str = "sourcedId";
+
 #[derive(Debug, Deserialize)]
 struct Pagination {
     #[serde(default)]
@@ -85,6 +97,23 @@ impl Pagination {
         let offset = self.offset.unwrap_or(0);
         (limit, offset)
     }
+
+    /// The `LINK_KEEPS` parameters this request carried, in that order.
+    fn kept_params(&self) -> Vec<(&'static str, &str)> {
+        LINK_KEEPS
+            .iter()
+            .filter_map(|&key| {
+                let value = match key {
+                    "filter" => self.filter.as_deref(),
+                    "sort" => self.sort.as_deref(),
+                    "orderBy" => self.order_by.as_deref(),
+                    "fields" => self.fields.as_deref(),
+                    _ => None,
+                };
+                value.map(|v| (key, v))
+            })
+            .collect()
+    }
 }
 
 fn envelope(key: &str, value: Value) -> Value {
@@ -101,7 +130,16 @@ fn not_found(entity_type: &str, id: &str) -> impl IntoResponse {
 }
 
 /// Build the pagination response headers (`X-Total-Count` + RFC 5988 `Link`).
-fn pagination_headers(total: usize, limit: usize, offset: usize, uri: &Uri) -> HeaderMap {
+///
+/// Every Link URL repeats the request's `filter`, `sort`, `orderBy` and
+/// `fields` (`kept`), so following "next" continues the same query.
+fn pagination_headers(
+    total: usize,
+    limit: usize,
+    offset: usize,
+    uri: &Uri,
+    kept: &[(&str, &str)],
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
         HeaderName::from_static("x-total-count"),
@@ -114,16 +152,19 @@ fn pagination_headers(total: usize, limit: usize, offset: usize, uri: &Uri) -> H
     let base = uri.path();
     let mut links: Vec<String> = Vec::with_capacity(4);
     let push = |links: &mut Vec<String>, off: usize, rel: &str| {
-        links.push(format!(
-            "<{base}?limit={limit}&offset={off}>; rel=\"{rel}\""
-        ));
+        let (limit, off) = (limit.to_string(), off.to_string());
+        let mut params: Vec<(&str, &str)> = vec![("limit", &limit), ("offset", &off)];
+        params.extend_from_slice(kept);
+        let query = serde_urlencoded::to_string(&params).unwrap_or_default();
+        links.push(format!("<{base}?{query}>; rel=\"{rel}\""));
     };
     push(&mut links, 0, "first");
     if offset > 0 {
         let prev = offset.saturating_sub(limit);
         push(&mut links, prev, "prev");
     }
-    if offset + limit < total {
+    // Saturating: `offset` is whatever the client sent, up to usize::MAX.
+    if offset.saturating_add(limit) < total {
         push(&mut links, offset + limit, "next");
     }
     // `last`: largest offset that still returns rows, rounded down to a
@@ -155,6 +196,7 @@ fn paginated<T: serde::Serialize>(
         .iter()
         .filter_map(|i| serde_json::to_value(i).ok())
         .collect();
+    crate::api::oneroster_query::sort_items(&mut values, DEFAULT_ORDER, false);
 
     if let Some(raw) = pagination.filter.as_deref() {
         match crate::api::oneroster_query::parse_filter(raw) {
@@ -187,7 +229,7 @@ fn paginated<T: serde::Serialize>(
             crate::api::oneroster_query::select_fields(item, &fields);
         }
     }
-    let headers = pagination_headers(total, limit, offset, uri);
+    let headers = pagination_headers(total, limit, offset, uri, &pagination.kept_params());
     (
         StatusCode::OK,
         headers,
@@ -1631,5 +1673,164 @@ mod tests {
         assert!(!link.contains("rel=\"next\""));
         let json = get_json(response).await;
         assert_eq!(json["orgs"].as_array().unwrap().len(), 1);
+    }
+
+    async fn seed_orgs(state: &Arc<AppState>, ids: &[(&str, chalk_core::models::common::OrgType)]) {
+        use chalk_core::models::common::Status;
+        use chalk_core::models::org::Org;
+        use chrono::{TimeZone, Utc};
+        for (id, org_type) in ids {
+            let org = Org {
+                sourced_id: id.to_string(),
+                status: Status::Active,
+                date_last_modified: Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+                metadata: None,
+                name: format!("Org {id}"),
+                org_type: org_type.clone(),
+                identifier: None,
+                parent: None,
+                children: vec![],
+            };
+            state.repo.upsert_org(&org).await.unwrap();
+        }
+    }
+
+    /// The URL of the Link header's `rel` entry.
+    fn link_url(response: &axum::http::Response<Body>, rel: &str) -> Option<String> {
+        let link = response.headers().get("link")?.to_str().ok()?;
+        link.split(", ").find_map(|part| {
+            let (url, r) = part.split_once("; ")?;
+            (r == format!("rel=\"{rel}\""))
+                .then(|| url.trim_matches(|c| c == '<' || c == '>').to_string())
+        })
+    }
+
+    fn ids_of(json: &Value, key: &str) -> Vec<String> {
+        json[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["sourcedId"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Regression (OneRosterApiQuery PagesHonourFilter): the Link header
+    /// rebuilt its URLs from limit/offset alone, so following "next" dropped
+    /// the filter and page 2 of the schools was page 2 of every org.
+    #[tokio::test]
+    async fn following_next_links_keeps_the_filter_sort_and_fields() {
+        use chalk_core::models::common::OrgType;
+        let state = test_state().await;
+        seed_orgs(
+            &state,
+            &[
+                ("a", OrgType::School),
+                ("b", OrgType::District),
+                ("c", OrgType::School),
+                ("d", OrgType::District),
+                ("e", OrgType::School),
+            ],
+        )
+        .await;
+
+        let mut url =
+            "/api/oneroster/v1p1/orgs?limit=1&filter=type%3D%27school%27&sort=sourcedId&orderBy=desc&fields=type"
+                .to_string();
+        let mut seen = Vec::new();
+        loop {
+            let response = get(api_router(state.clone()), &url).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().get("x-total-count").unwrap(), "3");
+            let next = link_url(&response, "next");
+            let json = get_json(response).await;
+            for org in json["orgs"].as_array().unwrap() {
+                assert_eq!(org["type"], "school", "{org}");
+                assert!(org.get("name").is_none(), "fields survived the link: {org}");
+                seen.push(org["sourcedId"].as_str().unwrap().to_string());
+            }
+            match next {
+                Some(n) => url = n,
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec!["e", "c", "a"]);
+    }
+
+    /// Regression (NoSkippedRows): with no `sort`, rows came back in storage
+    /// order, which a database may change between two page requests.
+    #[tokio::test]
+    async fn unsorted_lists_are_served_in_sourced_id_order() {
+        use chalk_core::models::common::OrgType;
+        let state = test_state().await;
+        seed_orgs(
+            &state,
+            &[("m", OrgType::School), ("b", OrgType::School), ("x", OrgType::School)],
+        )
+        .await;
+        let response = get(api_router(state.clone()), "/api/oneroster/v1p1/orgs").await;
+        assert_eq!(ids_of(&get_json(response).await, "orgs"), vec!["b", "m", "x"]);
+    }
+
+    /// Regression: `offset + limit` overflowed for an offset near usize::MAX
+    /// (a panic in debug builds).
+    #[tokio::test]
+    async fn an_absurd_offset_is_an_empty_page_not_a_panic() {
+        use chalk_core::models::common::OrgType;
+        let state = test_state().await;
+        seed_orgs(&state, &[("a", OrgType::School)]).await;
+        let uri = format!("/api/oneroster/v1p1/orgs?offset={}", usize::MAX);
+        let response = get(api_router(state), &uri).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(link_url(&response, "next").is_none());
+        assert!(ids_of(&get_json(response).await, "orgs").is_empty());
+    }
+
+    /// Regression: a non-ASCII character outside quotes panicked the filter
+    /// parser (a `&str` sliced mid-character).
+    #[tokio::test]
+    async fn a_non_ascii_filter_is_answered_not_panicked_on() {
+        let state = test_state().await;
+        seed_two_schools(&state).await;
+        let response = get(
+            api_router(state),
+            "/api/oneroster/v1p1/users?filter=givenName~Jos%C3%A9%20and%20role%3D%27student%27",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn conforms_to_tla_oneroster_api_query() {
+        let spec = chalk_formal::Spec::load("OneRosterApiQuery");
+        spec.assert_int("DefaultLimit", DEFAULT_LIMIT as i64);
+        spec.assert_int("MaxLimit", MAX_LIMIT as i64);
+        spec.assert_strings("LinkKeeps", LINK_KEEPS);
+        spec.assert_value("DefaultOrder", DEFAULT_ORDER);
+
+        // The statuses, from real requests.
+        let state = test_state().await;
+        seed_two_schools(&state).await;
+        let mut denied = TokenScope::default();
+        denied
+            .resources
+            .insert(OneRosterResource::Demographics, false);
+        let response = get(
+            scoped_router(state.clone(), denied),
+            "/api/oneroster/v1p1/demographics",
+        )
+        .await;
+        spec.assert_int("DeniedResourceStatus", response.status().as_u16());
+        let school_a = TokenScope {
+            orgs: vec!["school-a".to_string()],
+            ..Default::default()
+        };
+        let response = get(
+            scoped_router(state.clone(), school_a),
+            "/api/oneroster/v1p1/users/stu-b",
+        )
+        .await;
+        spec.assert_int("OutOfScopeReadStatus", response.status().as_u16());
+        let response = get(api_router(state), "/api/oneroster/v1p1/orgs?filter=type%3D").await;
+        spec.assert_int("BadFilterStatus", response.status().as_u16());
     }
 }

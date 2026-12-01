@@ -16,6 +16,57 @@ pub struct ParsedAuthnRequest {
     pub acs_url: Option<String>,
 }
 
+/// The assertion's NameID format.
+pub const NAME_ID_FORMAT: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
+/// The signature algorithm SignedInfo advertises (and the signer uses).
+pub const SIGNATURE_METHOD: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+/// The canonicalization both the Reference and SignedInfo declare.
+pub const CANONICALIZATION: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+/// How long an assertion is valid for after issue.
+pub const ASSERTION_VALIDITY_MINUTES: i64 = 5;
+
+/// Escape character data the way Exclusive XML Canonicalization writes it:
+/// `&`, `<`, `>` and carriage return, nothing else. Emitting exactly c14n's
+/// form keeps the bytes Chalk digests identical to the bytes a Service
+/// Provider re-canonicalizes.
+pub(crate) fn c14n_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape an attribute value the way Exclusive XML Canonicalization writes
+/// it: `&`, `<`, `"`, tab, newline and carriage return (not `>`).
+///
+/// Every value interpolated into the XML goes through this or
+/// [`c14n_text`]. None did before, and `InResponseTo` comes from the login
+/// form's `saml_request_id`, which is whatever the browser sends: a quote in
+/// it closed the attribute and let a user inject elements into an assertion
+/// the IdP then signed.
+pub(crate) fn c14n_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generate IDP metadata XML.
 pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> String {
     // Strip PEM headers/footers and whitespace for the X509Certificate element
@@ -24,6 +75,9 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
         .filter(|line| !line.starts_with("-----"))
         .collect::<Vec<&str>>()
         .join("");
+    let entity_id = c14n_attr(entity_id);
+    let sso_url = c14n_attr(sso_url);
+    let cert_base64 = c14n_text(&cert_base64);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -38,7 +92,7 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
         </ds:X509Data>
       </ds:KeyInfo>
     </md:KeyDescriptor>
-    <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>
+    <md:NameIDFormat>{NAME_ID_FORMAT}</md:NameIDFormat>
     <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
                             Location="{sso_url}"/>
     <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
@@ -48,7 +102,46 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
     )
 }
 
+/// The `<samlp:Response>` envelope around an assertion. Not itself signed or
+/// canonicalized, but its attributes are escaped like everything else.
+fn wrap_response(
+    entity_id: &str,
+    acs_url: &str,
+    request_id: Option<&str>,
+    issue_instant: &str,
+    assertion: &str,
+) -> String {
+    let response_id = format!("_resp_{}", Uuid::new_v4());
+    let in_response_to = request_id
+        .map(|id| format!(r#" InResponseTo="{}""#, c14n_attr(id)))
+        .unwrap_or_default();
+    let destination = c14n_attr(acs_url);
+    let issuer = c14n_text(entity_id);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
+                xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
+                ID="{response_id}"
+                Version="2.0"
+                IssueInstant="{issue_instant}"
+                Destination="{destination}"{in_response_to}>
+  <saml:Issuer>{issuer}</saml:Issuer>
+  <samlp:Status>
+    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
+  </samlp:Status>
+  {assertion}
+</samlp:Response>"#
+    )
+}
+
 /// Build an unsigned SAML 2.0 response XML, returning both full response and the assertion XML.
+///
+/// The assertion is written in Exclusive XML Canonicalization form — one
+/// space between attributes, attributes in canonical order, explicit end
+/// tags, c14n escaping — because that is the form a Service Provider
+/// re-canonicalizes it to before checking the Reference digest. It used to be
+/// pretty-printed (attributes on separate lines, self-closing tags), so the
+/// digest Chalk published could never match what a conforming SP computed.
 fn build_saml_response_parts(
     user_email: &str,
     entity_id: &str,
@@ -56,32 +149,33 @@ fn build_saml_response_parts(
     audience: &str,
     request_id: Option<&str>,
 ) -> (String, String, String) {
-    let response_id = format!("_resp_{}", Uuid::new_v4());
     let assertion_id = format!("_assert_{}", Uuid::new_v4());
     let now = Utc::now();
     let issue_instant = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let not_before = issue_instant.clone();
-    let not_on_or_after = (now + chrono::Duration::minutes(5))
+    let not_on_or_after = (now + chrono::Duration::minutes(ASSERTION_VALIDITY_MINUTES))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     let session_not_on_or_after = (now + chrono::Duration::hours(8))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 
+    // Canonical attribute order is by name; InResponseTo < NotOnOrAfter < Recipient.
     let in_response_to = request_id
-        .map(|id| format!(r#" InResponseTo="{id}""#))
+        .map(|id| format!(r#" InResponseTo="{}""#, c14n_attr(id)))
         .unwrap_or_default();
+    let issuer = c14n_text(entity_id);
+    let name_id = c14n_text(user_email);
+    let recipient = c14n_attr(acs_url);
+    let audience = c14n_text(audience);
 
     let assertion = format!(
-        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Version="2.0"
-                  ID="{assertion_id}"
-                  IssueInstant="{issue_instant}">
-    <saml:Issuer>{entity_id}</saml:Issuer>
+        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{assertion_id}" IssueInstant="{issue_instant}" Version="2.0">
+    <saml:Issuer>{issuer}</saml:Issuer>
     <saml:Subject>
-      <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{user_email}</saml:NameID>
+      <saml:NameID Format="{NAME_ID_FORMAT}">{name_id}</saml:NameID>
       <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-        <saml:SubjectConfirmationData NotOnOrAfter="{not_on_or_after}"
-                                      Recipient="{acs_url}"{in_response_to}/>
+        <saml:SubjectConfirmationData{in_response_to} NotOnOrAfter="{not_on_or_after}" Recipient="{recipient}"></saml:SubjectConfirmationData>
       </saml:SubjectConfirmation>
     </saml:Subject>
     <saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{not_on_or_after}">
@@ -89,8 +183,7 @@ fn build_saml_response_parts(
         <saml:Audience>{audience}</saml:Audience>
       </saml:AudienceRestriction>
     </saml:Conditions>
-    <saml:AuthnStatement AuthnInstant="{issue_instant}"
-                         SessionNotOnOrAfter="{session_not_on_or_after}">
+    <saml:AuthnStatement AuthnInstant="{issue_instant}" SessionNotOnOrAfter="{session_not_on_or_after}">
       <saml:AuthnContext>
         <saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef>
       </saml:AuthnContext>
@@ -98,21 +191,7 @@ fn build_saml_response_parts(
   </saml:Assertion>"#
     );
 
-    let full = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
-                xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
-                ID="{response_id}"
-                Version="2.0"
-                IssueInstant="{issue_instant}"
-                Destination="{acs_url}"{in_response_to}>
-  <saml:Issuer>{entity_id}</saml:Issuer>
-  <samlp:Status>
-    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
-  </samlp:Status>
-  {assertion}
-</samlp:Response>"#
-    );
+    let full = wrap_response(entity_id, acs_url, request_id, &issue_instant, &assertion);
 
     (full, assertion, assertion_id)
 }
@@ -226,18 +305,19 @@ pub fn build_signed_saml_response(
         BASE64.encode(hasher.finalize())
     };
 
-    // Build SignedInfo (canonical form for signing)
-    let reference_uri = format!("#{assertion_id}");
+    // Build SignedInfo, in the exclusive-c14n form the SP verifies the
+    // signature over (explicit end tags, no self-closing elements).
+    let reference_uri = c14n_attr(&format!("#{assertion_id}"));
     let signed_info = format!(
         r##"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
-      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
-      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:CanonicalizationMethod Algorithm="{CANONICALIZATION}"></ds:CanonicalizationMethod>
+      <ds:SignatureMethod Algorithm="{SIGNATURE_METHOD}"></ds:SignatureMethod>
       <ds:Reference URI="{reference_uri}">
         <ds:Transforms>
-          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
-          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform>
+          <ds:Transform Algorithm="{CANONICALIZATION}"></ds:Transform>
         </ds:Transforms>
-        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>
         <ds:DigestValue>{digest_value}</ds:DigestValue>
       </ds:Reference>
     </ds:SignedInfo>"##
@@ -288,27 +368,13 @@ pub fn build_signed_saml_response(
     );
 
     // Build the full response with the signed assertion
-    let response_id = format!("_resp_{}", Uuid::new_v4());
-    let now = Utc::now();
-    let issue_instant = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let in_response_to = request_id
-        .map(|id| format!(r#" InResponseTo="{id}""#))
-        .unwrap_or_default();
-
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
-                xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
-                ID="{response_id}"
-                Version="2.0"
-                IssueInstant="{issue_instant}"
-                Destination="{acs_url}"{in_response_to}>
-  <saml:Issuer>{entity_id}</saml:Issuer>
-  <samlp:Status>
-    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
-  </samlp:Status>
-  {signed_assertion}
-</samlp:Response>"#
+    let issue_instant = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    Ok(wrap_response(
+        entity_id,
+        acs_url,
+        request_id,
+        &issue_instant,
+        &signed_assertion,
     ))
 }
 

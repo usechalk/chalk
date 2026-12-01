@@ -64,6 +64,10 @@ use crate::models::ticket::{
     TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
 
+use super::escape_like;
+use super::repository::{
+    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
+};
 use super::repository::{
     AcademicSessionRepository, AccessTokenRepository, AdSyncConfigRecord, AdSyncRunRepository,
     AdSyncStateRepository, AdminAuditRepository, AdminSessionRepository, ApiTokenRepository,
@@ -81,10 +85,6 @@ use super::repository::{
     SsoPartnerRepository, SyncRepository, TenantConfigRepo, TicketRepository, UserRepository,
     WebhookDeliveryRepository, WebhookEndpointRepository,
 };
-use super::repository::{
-    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
-};
-use super::escape_like;
 
 use sha2::{Digest, Sha256};
 
@@ -418,16 +418,16 @@ impl OrgRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&org.sourced_id)
-        .bind(status_to_str(&org.status))
-        .bind(datetime_to_str(&org.date_last_modified))
-        .bind(metadata_to_str(&org.metadata))
-        .bind(&org.name)
-        .bind(org_type_to_str(&org.org_type))
-        .bind(&org.identifier)
-        .bind(&org.parent)
-        .execute(&self.pool)
-        .await?;
+            .bind(&org.sourced_id)
+            .bind(status_to_str(&org.status))
+            .bind(datetime_to_str(&org.date_last_modified))
+            .bind(metadata_to_str(&org.metadata))
+            .bind(&org.name)
+            .bind(org_type_to_str(&org.org_type))
+            .bind(&org.identifier)
+            .bind(&org.parent)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -536,18 +536,18 @@ impl AcademicSessionRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&session.sourced_id)
-        .bind(status_to_str(&session.status))
-        .bind(datetime_to_str(&session.date_last_modified))
-        .bind(metadata_to_str(&session.metadata))
-        .bind(&session.title)
-        .bind(naive_date_to_str(&session.start_date))
-        .bind(naive_date_to_str(&session.end_date))
-        .bind(session_type_to_str(&session.session_type))
-        .bind(&session.parent)
-        .bind(&session.school_year)
-        .execute(&self.pool)
-        .await?;
+            .bind(&session.sourced_id)
+            .bind(status_to_str(&session.status))
+            .bind(datetime_to_str(&session.date_last_modified))
+            .bind(metadata_to_str(&session.metadata))
+            .bind(&session.title)
+            .bind(naive_date_to_str(&session.start_date))
+            .bind(naive_date_to_str(&session.end_date))
+            .bind(session_type_to_str(&session.session_type))
+            .bind(&session.parent)
+            .bind(&session.school_year)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -933,16 +933,16 @@ impl CourseRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&course.sourced_id)
-        .bind(status_to_str(&course.status))
-        .bind(datetime_to_str(&course.date_last_modified))
-        .bind(metadata_to_str(&course.metadata))
-        .bind(&course.title)
-        .bind(&course.school_year)
-        .bind(&course.course_code)
-        .bind(&course.org)
-        .execute(&mut *tx)
-        .await?;
+            .bind(&course.sourced_id)
+            .bind(status_to_str(&course.status))
+            .bind(datetime_to_str(&course.date_last_modified))
+            .bind(metadata_to_str(&course.metadata))
+            .bind(&course.title)
+            .bind(&course.school_year)
+            .bind(&course.course_code)
+            .bind(&course.org)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query("DELETE FROM course_grades WHERE course_sourced_id = ?1")
             .bind(&course.sourced_id)
@@ -1128,18 +1128,18 @@ impl ClassRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&class.sourced_id)
-        .bind(status_to_str(&class.status))
-        .bind(datetime_to_str(&class.date_last_modified))
-        .bind(metadata_to_str(&class.metadata))
-        .bind(&class.title)
-        .bind(&class.class_code)
-        .bind(class_type_to_str(&class.class_type))
-        .bind(&class.location)
-        .bind(&class.course)
-        .bind(&class.school)
-        .execute(&mut *tx)
-        .await?;
+            .bind(&class.sourced_id)
+            .bind(status_to_str(&class.status))
+            .bind(datetime_to_str(&class.date_last_modified))
+            .bind(metadata_to_str(&class.metadata))
+            .bind(&class.title)
+            .bind(&class.class_code)
+            .bind(class_type_to_str(&class.class_type))
+            .bind(&class.location)
+            .bind(&class.course)
+            .bind(&class.school)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query("DELETE FROM class_terms WHERE class_sourced_id = ?1")
             .bind(&class.sourced_id)
@@ -1316,19 +1316,19 @@ impl EnrollmentRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&enrollment.sourced_id)
-        .bind(status_to_str(&enrollment.status))
-        .bind(datetime_to_str(&enrollment.date_last_modified))
-        .bind(metadata_to_str(&enrollment.metadata))
-        .bind(&enrollment.user)
-        .bind(&enrollment.class)
-        .bind(&enrollment.school)
-        .bind(enrollment_role_to_str(&enrollment.role))
-        .bind(enrollment.primary)
-        .bind(enrollment.begin_date.as_ref().map(naive_date_to_str))
-        .bind(enrollment.end_date.as_ref().map(naive_date_to_str))
-        .execute(&self.pool)
-        .await?;
+            .bind(&enrollment.sourced_id)
+            .bind(status_to_str(&enrollment.status))
+            .bind(datetime_to_str(&enrollment.date_last_modified))
+            .bind(metadata_to_str(&enrollment.metadata))
+            .bind(&enrollment.user)
+            .bind(&enrollment.class)
+            .bind(&enrollment.school)
+            .bind(enrollment_role_to_str(&enrollment.role))
+            .bind(enrollment.primary)
+            .bind(enrollment.begin_date.as_ref().map(naive_date_to_str))
+            .bind(enrollment.end_date.as_ref().map(naive_date_to_str))
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1417,25 +1417,25 @@ impl DemographicsRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&demo.sourced_id)
-        .bind(status_to_str(&demo.status))
-        .bind(datetime_to_str(&demo.date_last_modified))
-        .bind(metadata_to_str(&demo.metadata))
-        .bind(demo.birth_date.as_ref().map(naive_date_to_str))
-        .bind(demo.sex.as_ref().map(sex_to_str))
-        .bind(demo.american_indian_or_alaska_native)
-        .bind(demo.asian)
-        .bind(demo.black_or_african_american)
-        .bind(demo.native_hawaiian_or_other_pacific_islander)
-        .bind(demo.white)
-        .bind(demo.demographic_race_two_or_more_races)
-        .bind(demo.hispanic_or_latino_ethnicity)
-        .bind(&demo.country_of_birth_code)
-        .bind(&demo.state_of_birth_abbreviation)
-        .bind(&demo.city_of_birth)
-        .bind(&demo.public_school_residence_status)
-        .execute(&self.pool)
-        .await?;
+            .bind(&demo.sourced_id)
+            .bind(status_to_str(&demo.status))
+            .bind(datetime_to_str(&demo.date_last_modified))
+            .bind(metadata_to_str(&demo.metadata))
+            .bind(demo.birth_date.as_ref().map(naive_date_to_str))
+            .bind(demo.sex.as_ref().map(sex_to_str))
+            .bind(demo.american_indian_or_alaska_native)
+            .bind(demo.asian)
+            .bind(demo.black_or_african_american)
+            .bind(demo.native_hawaiian_or_other_pacific_islander)
+            .bind(demo.white)
+            .bind(demo.demographic_race_two_or_more_races)
+            .bind(demo.hispanic_or_latino_ethnicity)
+            .bind(&demo.country_of_birth_code)
+            .bind(&demo.state_of_birth_abbreviation)
+            .bind(&demo.city_of_birth)
+            .bind(&demo.public_school_residence_status)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1904,10 +1904,10 @@ impl PicturePasswordRepository for SqliteRepository {
             &[],
         );
         super::dyn_query(&sql)
-        .bind(&pp.user_sourced_id)
-        .bind(&sequence_json)
-        .execute(&self.pool)
-        .await?;
+            .bind(&pp.user_sourced_id)
+            .bind(&sequence_json)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -2039,17 +2039,17 @@ impl GoogleSyncStateRepository for SqliteRepository {
             &["created_at"],
         );
         super::dyn_query(&sql)
-        .bind(&state.user_sourced_id)
-        .bind(&state.google_id)
-        .bind(&state.google_email)
-        .bind(&state.google_ou)
-        .bind(&state.field_hash)
-        .bind(google_sync_status_to_str(&state.sync_status))
-        .bind(state.last_synced_at.as_ref().map(datetime_to_str))
-        .bind(datetime_to_str(&state.created_at))
-        .bind(datetime_to_str(&state.updated_at))
-        .execute(&self.pool)
-        .await?;
+            .bind(&state.user_sourced_id)
+            .bind(&state.google_id)
+            .bind(&state.google_email)
+            .bind(&state.google_ou)
+            .bind(&state.field_hash)
+            .bind(google_sync_status_to_str(&state.sync_status))
+            .bind(state.last_synced_at.as_ref().map(datetime_to_str))
+            .bind(datetime_to_str(&state.created_at))
+            .bind(datetime_to_str(&state.updated_at))
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -3319,8 +3319,8 @@ impl AdSyncRunRepository for SqliteRepository {
         dry_run: bool,
         stale_before: DateTime<Utc>,
     ) -> Result<Option<AdSyncRun>> {
-        let claimed = claim_directory_sync_run(&self.pool, "ad_sync_runs", dry_run, stale_before)
-            .await?;
+        let claimed =
+            claim_directory_sync_run(&self.pool, "ad_sync_runs", dry_run, stale_before).await?;
         Ok(claimed.map(|(id, started_at)| AdSyncRun {
             id,
             started_at,
@@ -4831,20 +4831,25 @@ impl AssetRepository for SqliteRepository {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
-        self.apply_patch_if_match_state(id, &[], patch, std::slice::from_ref(event))
-            .await
+        self.apply_patch_guarded(
+            id,
+            &super::repository::AssetGuard::NONE,
+            patch,
+            std::slice::from_ref(event),
+        )
+        .await
     }
 
-    async fn apply_patch_if_match_state(
+    async fn apply_patch_guarded(
         &self,
         id: &str,
-        expected: &[MatchState],
+        guard: &super::repository::AssetGuard<'_>,
         patch: &AssetPatch,
         events: &[NewAssetEvent],
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = update_asset_on(&mut *tx, id, patch, expected).await?;
-        // A missing asset (or one whose match state moved on) rolls back rather
+        let updated = update_asset_guarded_on(&mut *tx, id, patch, guard).await?;
+        // A missing asset (or one that no longer passes the guard) rolls back rather
         // than logging an event against a change that did not happen.
         // `asset_events.asset_id` is a RESTRICT foreign key, so the insert
         // would fail anyway for a missing row — returning false is the honest
@@ -4873,8 +4878,29 @@ async fn update_asset_on<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    update_asset_guarded_on(
+        exec,
+        id,
+        patch,
+        &super::repository::AssetGuard::match_state_in(guard),
+    )
+    .await
+}
+
+/// [`update_asset_on`] with the full [`AssetGuard`](super::repository::AssetGuard):
+/// a match-state set and, optionally, the exact assignee the row must hold.
+async fn update_asset_guarded_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    asset_guard: &super::repository::AssetGuard<'_>,
+) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let guard = asset_guard.match_states;
     let changes = patch.changes();
-    if changes.is_empty() && guard.is_empty() && patch.require_status.is_empty() {
+    if changes.is_empty() && asset_guard.is_none() && patch.require_status.is_empty() {
         let exists = sqlx::query("SELECT 1 FROM assets WHERE id = ?1")
             .bind(id)
             .fetch_optional(exec)
@@ -4905,6 +4931,11 @@ where
             .collect();
         sql.push_str(&format!(" AND match_state IN ({})", slots.join(", ")));
     }
+    if asset_guard.assignee.is_some() {
+        // `IS` compares NULL to NULL as equal, which `=` does not.
+        n += 1;
+        sql.push_str(&format!(" AND assigned_user_sourced_id IS ?{n}"));
+    }
     // The patch's own status compare-and-set (desk lifecycle moves): closed
     // enum literals, interpolated by the model so both drivers agree.
     sql.push_str(&patch.status_guard_sql());
@@ -4919,6 +4950,9 @@ where
     q = q.bind(id);
     for state in guard {
         q = q.bind(state.as_str());
+    }
+    if let Some(assignee) = asset_guard.assignee {
+        q = q.bind(assignee.map(str::to_string));
     }
     let result = q.execute(exec).await?;
     Ok(result.rows_affected() == 1)
@@ -6292,11 +6326,12 @@ async fn lock_item_stock(
     .bind(item_id)
     .fetch_one(&mut **tx)
     .await?;
-    let consumed: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(quantity), 0) FROM repair_parts WHERE item_id = ?1")
-            .bind(item_id)
-            .fetch_one(&mut **tx)
-            .await?;
+    let consumed: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0) FROM repair_parts WHERE item_id = ?1",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(Some(LockedStock {
         total: row.get("quantity_total"),
         row,

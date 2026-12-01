@@ -44,6 +44,9 @@ RedirectShapes == {"local_path", "same_origin_url", "foreign_url",
 RedirectFollowed == {"local_path", "same_origin_url"}
 
 LoginMethods == {"password", "qr_badge", "picture_password"}
+\* Methods throttled per username. A badge has no username, and its token is
+\* a 122-bit random UUID: there is nothing to guess, so nothing to throttle.
+Throttled == {"password", "picture_password"}
 
 CONSTANTS
     Browsers,       \* concurrent browsers, each with its own cookie jar
@@ -108,15 +111,15 @@ Init ==
     /\ launch = NONE
 
 (* POST /idp/login/<method>. A switched-off method is refused before any   *)
-(* credential is looked at. Otherwise the throttle reserves an attempt     *)
-(* atomically (LoginThrottle::try_begin) or answers "locked": the check    *)
-(* and the count are one step, so concurrent guessers cannot both slip in  *)
-(* under the limit.                                                        *)
+(* credential is looked at. Otherwise, for a throttled method, the         *)
+(* throttle reserves an attempt atomically (LoginThrottle::try_begin) or   *)
+(* answers "locked": the check and the count are one step, so concurrent   *)
+(* guessers cannot both slip in under the limit.                           *)
 Begin(b, m, right) ==
     /\ pc[b] = "idle"
     /\ MethodEnabled(m)
-    /\ count < MaxFailedLogins
-    /\ count' = count + 1
+    /\ m \in Throttled => count < MaxFailedLogins
+    /\ count' = IF m \in Throttled THEN count + 1 ELSE count
     /\ pc' = [pc EXCEPT ![b] = "verifying"]
     /\ att' = [att EXCEPT ![b] = [method |-> m, right |-> right]]
     /\ UNCHANGED <<qrOn, picOn, active, badge, epoch, failedNow, jar, madeOk,
@@ -131,8 +134,9 @@ Finish(b) ==
     /\ pc[b] = "verifying"
     /\ LET a == att[b]
            valid == a.right /\ (a.method = "qr_badge" => badge = "active")
-       IN /\ count' = IF valid /\ active THEN count - 1 ELSE count
-          /\ failedNow' = IF valid /\ active THEN failedNow ELSE failedNow + 1
+           counted == a.method \in Throttled
+       IN /\ count' = IF counted /\ valid /\ active THEN count - 1 ELSE count
+          /\ failedNow' = IF counted /\ ~(valid /\ active) THEN failedNow + 1 ELSE failedNow
           /\ IF valid /\ active
              THEN /\ jar' = [jar EXCEPT ![b] = "live"]
                   /\ madeOk' = [madeOk EXCEPT ![b] = MethodEnabled(a.method) /\ active]

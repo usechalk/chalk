@@ -1,25 +1,35 @@
 //! Axum routes for the IDP.
+//!
+//! The login protocol (formal/tla/IdpPortalSession.tla): a switched-off
+//! method is refused; the per-username throttle reserves an attempt; the
+//! credential is checked, then the account's eligibility; every attempt is
+//! written to the auth log; a success creates a portal session with the
+//! configured lifetime and continues to the SAML partner, the local page the
+//! login was started from, or the legacy Google fallback.
 
 use std::sync::Arc;
 
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
-    http::header::SET_COOKIE,
-    response::{Html, IntoResponse, Response},
+    http::{header::SET_COOKIE, HeaderMap},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Form, Router,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use chalk_core::config::ChalkConfig;
+use chalk_core::config::{ChalkConfig, IdpConfig};
 use chalk_core::cookies::{set_cookie, CookieAttrs, SameSite};
 use chalk_core::db::repository::ChalkRepository;
-use chalk_core::models::idp::QrBadge;
+use chalk_core::http::extract_client_ip;
+use chalk_core::models::idp::{AuthLogEntry, AuthMethod};
 use chalk_core::models::sso::SsoPartner;
+use chalk_core::models::user::User;
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::compat_common::extract_cookie;
+use crate::auth::LoginThrottle;
+use crate::compat_common::{escape_html, portal_session_user, user_may_use_partner, PORTAL_COOKIE};
 
 /// Shared state for IDP routes.
 pub struct IdpState {
@@ -28,6 +38,8 @@ pub struct IdpState {
     pub partners: Vec<SsoPartner>,
     pub signing_key: Option<Vec<u8>>,
     pub signing_cert: Option<String>,
+    /// Brute-force throttle for password and picture logins.
+    pub throttle: LoginThrottle,
 }
 
 impl IdpState {
@@ -45,11 +57,27 @@ impl IdpState {
             partners,
             signing_key,
             signing_cert,
+            throttle: LoginThrottle::new(),
         }
+    }
+
+    fn public_url(&self) -> &str {
+        self.config
+            .chalk
+            .public_url
+            .as_deref()
+            .unwrap_or("https://chalk.local")
     }
 }
 
 /// Build the IDP Axum router.
+///
+/// There are deliberately no badge-management routes here. `/badges/...`
+/// used to be served from this router with no authentication at all: anyone
+/// who could reach `/idp` could mint a QR badge for any user (teachers and
+/// administrators included) and sign in as them, or list a user's badge
+/// tokens outright. Badges are managed from the console (`/identity/badges`,
+/// behind admin auth) and, for their own students, by teachers in the portal.
 pub fn router(state: Arc<IdpState>) -> Router {
     Router::new()
         .route("/saml/metadata", get(saml_metadata))
@@ -61,10 +89,61 @@ pub fn router(state: Arc<IdpState>) -> Router {
         .route("/login/qr-scan", get(login_qr_page))
         .route("/login/picture", post(login_picture))
         .route("/login/picture-select", get(login_picture_page))
-        .route("/badges/user/{user_id}", get(list_badges))
-        .route("/badges/user/{user_id}/generate", post(generate_badge))
-        .route("/badges/revoke/{badge_id}", post(revoke_badge))
         .with_state(state)
+}
+
+// -- Login rules ----------------------------------------------------------------
+
+/// The IdpConfig switch that gates a login method ("always" = cannot be
+/// switched off). `None` for SAML, which is not a way to sign in to Chalk.
+pub(crate) fn login_gate(method: &AuthMethod) -> Option<&'static str> {
+    match method {
+        AuthMethod::Password => Some("always"),
+        AuthMethod::QrBadge => Some("qr_badge_login"),
+        AuthMethod::PicturePassword => Some("picture_passwords"),
+        AuthMethod::Saml => None,
+    }
+}
+
+/// Whether `method` is switched on. The QR and picture handlers used to
+/// authenticate whatever the config said, so turning a method off only hid
+/// its link.
+pub(crate) fn login_method_enabled(method: &AuthMethod, idp: &IdpConfig) -> bool {
+    match login_gate(method) {
+        Some("always") => true,
+        Some("qr_badge_login") => idp.qr_badge_login,
+        Some("picture_passwords") => idp.picture_passwords,
+        _ => false,
+    }
+}
+
+/// Portal session lifetime in minutes: the configured
+/// `idp.session_timeout_minutes` (0 means the default). It used to be a
+/// hard-coded 8 hours whatever the console said.
+pub(crate) fn session_ttl_minutes(idp: &IdpConfig) -> i64 {
+    match idp.session_timeout_minutes {
+        0 => i64::from(IdpConfig::default().session_timeout_minutes),
+        n => i64::from(n),
+    }
+}
+
+/// The local path to send a browser to after login, if `target` is safe to
+/// follow: a path on this server, or an absolute URL on this server's own
+/// origin (which is what the OIDC, Clever and ClassLink authorize endpoints
+/// pass). Anything else (another host, `//host`, a backslash a browser would
+/// read as one, control characters) is refused.
+pub(crate) fn safe_local_redirect(target: &str, public_url: &str) -> Option<String> {
+    let target = target.trim();
+    if target.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let base = public_url.trim_end_matches('/');
+    let path = match target.strip_prefix(base) {
+        Some("") if !base.is_empty() => "/",
+        Some(rest) if !base.is_empty() && rest.starts_with('/') => rest,
+        _ => target,
+    };
+    (path.starts_with('/') && !path.starts_with("//")).then(|| path.to_string())
 }
 
 // -- Templates --
@@ -77,16 +156,22 @@ struct LoginTemplate {
     relay_state: Option<String>,
     saml_request_id: Option<String>,
     partner_id: Option<String>,
+    redirect: Option<String>,
+    qr_href: String,
+    picture_href: String,
 }
 
 #[derive(Template, askama_web::WebTemplate)]
 #[template(path = "login_qr.html")]
-struct LoginQrTemplate;
+struct LoginQrTemplate {
+    redirect: Option<String>,
+}
 
 #[derive(Template, askama_web::WebTemplate)]
 #[template(path = "login_picture.html")]
 struct LoginPictureTemplate {
     pictures: Vec<String>,
+    redirect: Option<String>,
 }
 
 #[derive(Template, askama_web::WebTemplate)]
@@ -112,12 +197,16 @@ pub struct PasswordLoginForm {
     pub relay_state: Option<String>,
     pub saml_request_id: Option<String>,
     pub partner_id: Option<String>,
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct QrLoginForm {
     pub badge_token: String,
     pub partner_id: Option<String>,
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +214,15 @@ pub struct PictureLoginForm {
     pub username: String,
     pub image_sequence: String,
     pub partner_id: Option<String>,
+    #[serde(default)]
+    pub redirect: Option<String>,
+}
+
+/// `?redirect=` on the login pages: where to go once signed in.
+#[derive(Deserialize, Default)]
+pub struct LoginQuery {
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 /// Query params for SP-initiated SAML SSO.
@@ -136,15 +234,19 @@ pub struct SamlSsoQuery {
     pub relay_state: Option<String>,
 }
 
+/// What a successful login goes on to do.
+#[derive(Default)]
+struct LoginContinuation {
+    relay_state: Option<String>,
+    saml_request_id: Option<String>,
+    partner_id: Option<String>,
+    redirect: Option<String>,
+}
+
 // -- Handlers --
 
 async fn saml_metadata(State(state): State<Arc<IdpState>>) -> Response {
-    let entity_id = state
-        .config
-        .chalk
-        .public_url
-        .as_deref()
-        .unwrap_or("https://chalk.local");
+    let entity_id = state.public_url();
     let sso_url = format!("{}/idp/login", entity_id);
 
     // Hosted mode hands the unsealed cert in via `IdpState::signing_cert` as
@@ -203,40 +305,71 @@ async fn saml_sso(
     };
 
     // Redirect to login page with SP context via query params
+    render_login(
+        &state,
+        LoginContinuation {
+            relay_state: query.relay_state,
+            saml_request_id: Some(parsed.request_id),
+            partner_id: Some(partner.id.clone()),
+            redirect: None,
+        },
+    )
+}
+
+fn render_login(state: &IdpState, cont: LoginContinuation) -> Response {
+    let suffix = cont
+        .redirect
+        .as_deref()
+        .map(|r| format!("?redirect={}", urlencoding::encode(r)))
+        .unwrap_or_default();
     let template = LoginTemplate {
         qr_badge_enabled: state.config.idp.qr_badge_login,
         picture_passwords_enabled: state.config.idp.picture_passwords,
-        relay_state: query.relay_state,
-        saml_request_id: Some(parsed.request_id),
-        partner_id: Some(partner.id.clone()),
+        relay_state: cont.relay_state,
+        saml_request_id: cont.saml_request_id,
+        partner_id: cont.partner_id,
+        redirect: cont.redirect,
+        qr_href: format!("/idp/login/qr-scan{suffix}"),
+        picture_href: format!("/idp/login/picture-select{suffix}"),
     };
     Html(template.render().unwrap_or_default()).into_response()
 }
 
-async fn login_page(State(state): State<Arc<IdpState>>) -> impl IntoResponse {
-    let template = LoginTemplate {
-        qr_badge_enabled: state.config.idp.qr_badge_login,
-        picture_passwords_enabled: state.config.idp.picture_passwords,
-        relay_state: None,
-        saml_request_id: None,
-        partner_id: None,
+async fn login_page(State(state): State<Arc<IdpState>>, Query(q): Query<LoginQuery>) -> Response {
+    render_login(
+        &state,
+        LoginContinuation {
+            redirect: q.redirect,
+            ..LoginContinuation::default()
+        },
+    )
+}
+
+async fn login_qr_page(State(state): State<Arc<IdpState>>, Query(q): Query<LoginQuery>) -> Response {
+    if !login_method_enabled(&AuthMethod::QrBadge, &state.config.idp) {
+        return render_error("QR badge sign-in is turned off.");
+    }
+    let template = LoginQrTemplate {
+        redirect: q.redirect,
     };
-    Html(template.render().unwrap_or_default())
+    Html(template.render().unwrap_or_default()).into_response()
 }
 
-async fn login_qr_page() -> impl IntoResponse {
-    let template = LoginQrTemplate;
-    Html(template.render().unwrap_or_default())
-}
-
-async fn login_picture_page() -> impl IntoResponse {
+async fn login_picture_page(
+    State(state): State<Arc<IdpState>>,
+    Query(q): Query<LoginQuery>,
+) -> Response {
+    if !login_method_enabled(&AuthMethod::PicturePassword, &state.config.idp) {
+        return render_error("Picture password sign-in is turned off.");
+    }
     let template = LoginPictureTemplate {
         pictures: crate::picture::PICTURE_OPTIONS
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        redirect: q.redirect,
     };
-    Html(template.render().unwrap_or_default())
+    Html(template.render().unwrap_or_default()).into_response()
 }
 
 fn render_error(message: &str) -> Response {
@@ -258,54 +391,51 @@ fn resolve_partner<'a>(
         let acs_url = partner.saml_acs_url.as_deref()?;
         let entity_id = partner.saml_entity_id.as_deref().unwrap_or(acs_url);
         Some(ResolvedPartner {
-            _partner_id: &partner.id,
             acs_url,
             audience: entity_id,
-            _partner: Some(partner),
         })
     } else {
         // Fall back to Google config
         let google = state.config.idp.google.as_ref()?;
         Some(ResolvedPartner {
-            _partner_id: "google",
             acs_url: &google.google_acs_url,
             audience: &google.google_entity_id,
-            _partner: None,
         })
     }
 }
 
 /// Resolved target for SAML response generation.
 struct ResolvedPartner<'a> {
-    _partner_id: &'a str,
     acs_url: &'a str,
     audience: &'a str,
-    _partner: Option<&'a SsoPartner>,
 }
 
 /// Create a portal session and return the Set-Cookie header value.
 async fn create_portal_session_cookie(state: &IdpState, user_sourced_id: &str) -> Option<String> {
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
-    let expires = now + chrono::Duration::hours(8);
+    let ttl_minutes = session_ttl_minutes(&state.config.idp);
     let session = chalk_core::models::sso::PortalSession {
         id: session_id.clone(),
         user_sourced_id: user_sourced_id.to_string(),
         created_at: now,
-        expires_at: expires,
+        expires_at: now + chrono::Duration::minutes(ttl_minutes),
     };
 
-    state.repo.create_portal_session(&session).await.ok()?;
+    if let Err(e) = state.repo.create_portal_session(&session).await {
+        tracing::error!("could not create portal session: {e}");
+        return None;
+    }
 
     Some(set_cookie(
-        "chalk_portal",
+        PORTAL_COOKIE,
         &session_id,
         &CookieAttrs {
             same_site: SameSite::Lax,
             http_only: true,
             secure: state.config.chalk.cookies_secure(),
             path: "/",
-            max_age_secs: Some(28800),
+            max_age_secs: Some(ttl_minutes * 60),
         },
     ))
 }
@@ -318,12 +448,7 @@ fn build_saml_post_response(
     partner_id: Option<&str>,
 ) -> Option<Response> {
     let resolved = resolve_partner(state, partner_id)?;
-    let entity_id = state
-        .config
-        .chalk
-        .public_url
-        .as_deref()
-        .unwrap_or("https://chalk.local");
+    let entity_id = state.public_url();
 
     let saml_response = match crate::saml::build_response_for_login(
         state
@@ -353,81 +478,186 @@ fn build_saml_post_response(
     Some(Html(template.render().unwrap_or_default()).into_response())
 }
 
-/// Build a SAML response and attach the portal session cookie.
+/// Create the portal session and continue the login: to the SAML partner the
+/// form names (if it admits this user), to the local page the login started
+/// from, or to the legacy Google fallback.
 async fn build_authenticated_response(
     state: &IdpState,
-    user_email: &str,
-    user_sourced_id: &str,
-    relay_state: Option<String>,
-    request_id: Option<&str>,
-    partner_id: Option<&str>,
+    user: &User,
+    cont: LoginContinuation,
 ) -> Response {
-    // Create portal session cookie
-    let cookie = create_portal_session_cookie(state, user_sourced_id).await;
+    let user_email = user.email.as_deref().unwrap_or(&user.username);
+    let cookie = create_portal_session_cookie(state, &user.sourced_id).await;
 
-    if let Some(mut response) =
-        build_saml_post_response(state, user_email, relay_state, request_id, partner_id)
-    {
-        if let Some(cookie_val) = cookie {
-            if let Ok(hv) = cookie_val.parse() {
-                response.headers_mut().insert(SET_COOKIE, hv);
+    let partner_id = cont.partner_id.as_deref().filter(|p| !p.is_empty());
+    let mut response = if let Some(pid) = partner_id {
+        // partner_id comes back from the login form, so it is whatever the
+        // browser sent: the partner must admit this user, exactly as a portal
+        // launch requires, or a student could name a teachers-only app here.
+        match state.partners.iter().find(|p| p.id == pid && p.enabled) {
+            None => render_error("Unknown or disabled partner"),
+            Some(partner) if !user_may_use_partner(state.repo.as_ref(), user, partner).await => {
+                render_error("You do not have access to this application")
             }
+            Some(_) => build_saml_post_response(
+                state,
+                user_email,
+                cont.relay_state,
+                cont.saml_request_id.as_deref(),
+                Some(pid),
+            )
+            .unwrap_or_else(|| {
+                render_error("Single sign-on to this application could not be completed. Contact your administrator.")
+            }),
         }
+    } else if let Some(target) = cont
+        .redirect
+        .as_deref()
+        .and_then(|r| safe_local_redirect(r, state.public_url()))
+    {
+        Redirect::to(&target).into_response()
+    } else if let Some(response) = build_saml_post_response(
+        state,
+        user_email,
+        cont.relay_state,
+        cont.saml_request_id.as_deref(),
+        None,
+    ) {
         response
     } else {
-        let mut response = Html(format!("Login successful for {}", user_email)).into_response();
-        if let Some(cookie_val) = cookie {
-            if let Ok(hv) = cookie_val.parse() {
-                response.headers_mut().insert(SET_COOKIE, hv);
+        Html(format!("Login successful for {}", escape_html(user_email))).into_response()
+    };
+
+    if let Some(hv) = cookie.and_then(|c| c.parse().ok()) {
+        response.headers_mut().insert(SET_COOKIE, hv);
+    }
+    response
+}
+
+/// Write one login attempt to the auth log. Failure to log is reported but
+/// never blocks the login itself.
+async fn audit_login(
+    state: &IdpState,
+    headers: &HeaderMap,
+    method: AuthMethod,
+    username: Option<&str>,
+    user: Option<&User>,
+    success: bool,
+) {
+    let entry = AuthLogEntry {
+        id: 0,
+        user_sourced_id: user.map(|u| u.sourced_id.clone()),
+        username: user
+            .map(|u| u.username.clone())
+            .or_else(|| username.map(|u| u.trim().to_lowercase())),
+        auth_method: method,
+        success,
+        ip_address: extract_client_ip(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())),
+        user_agent: headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        created_at: Utc::now(),
+    };
+    if let Err(e) = state.repo.log_auth_attempt(&entry).await {
+        tracing::warn!("could not write the IdP auth log: {e}");
+    }
+}
+
+/// The steps every interactive login shares once the method's handler has
+/// a credential to check: gate, throttle, check, audit, continue.
+async fn run_login<F>(
+    state: &IdpState,
+    headers: &HeaderMap,
+    method: AuthMethod,
+    throttle_key: Option<&str>,
+    cont: LoginContinuation,
+    authenticate: F,
+) -> Response
+where
+    F: std::future::Future<Output = chalk_core::error::Result<User>>,
+{
+    if !login_method_enabled(&method, &state.config.idp) {
+        audit_login(state, headers, method, throttle_key, None, false).await;
+        return render_error("This sign-in method is turned off.");
+    }
+    let attempt = match throttle_key {
+        Some(key) => match state.throttle.try_begin(key, Utc::now()) {
+            Some(attempt) => Some(attempt),
+            None => {
+                audit_login(state, headers, method, throttle_key, None, false).await;
+                return render_error(&format!(
+                    "Too many failed sign-in attempts for this account. Try again in {} minutes.",
+                    crate::auth::LOCKOUT_WINDOW_MINUTES
+                ));
             }
+        },
+        None => None,
+    };
+    match authenticate.await {
+        Ok(user) => {
+            if let Some(attempt) = attempt {
+                state.throttle.succeeded(attempt);
+            }
+            audit_login(state, headers, method, throttle_key, Some(&user), true).await;
+            build_authenticated_response(state, &user, cont).await
         }
-        response
+        Err(e) => {
+            audit_login(state, headers, method, throttle_key, None, false).await;
+            render_error(&e.to_string())
+        }
     }
 }
 
 async fn login_password(
     State(state): State<Arc<IdpState>>,
+    headers: HeaderMap,
     Form(form): Form<PasswordLoginForm>,
 ) -> Response {
-    match crate::auth::authenticate_password(state.repo.as_ref(), &form.username, &form.password)
-        .await
-    {
-        Ok(user) => {
-            let email = user.email.as_deref().unwrap_or(&user.username);
-            build_authenticated_response(
-                &state,
-                email,
-                &user.sourced_id,
-                form.relay_state,
-                form.saml_request_id.as_deref(),
-                form.partner_id.as_deref(),
-            )
-            .await
-        }
-        Err(e) => render_error(&e.to_string()),
-    }
+    let authenticate =
+        crate::auth::authenticate_password(state.repo.as_ref(), &form.username, &form.password);
+    run_login(
+        &state,
+        &headers,
+        AuthMethod::Password,
+        Some(&form.username),
+        LoginContinuation {
+            relay_state: form.relay_state,
+            saml_request_id: form.saml_request_id,
+            partner_id: form.partner_id,
+            redirect: form.redirect,
+        },
+        authenticate,
+    )
+    .await
 }
 
-async fn login_qr(State(state): State<Arc<IdpState>>, Form(form): Form<QrLoginForm>) -> Response {
-    match crate::auth::authenticate_qr_badge(state.repo.as_ref(), &form.badge_token).await {
-        Ok(user) => {
-            let email = user.email.as_deref().unwrap_or(&user.username);
-            build_authenticated_response(
-                &state,
-                email,
-                &user.sourced_id,
-                None,
-                None,
-                form.partner_id.as_deref(),
-            )
-            .await
-        }
-        Err(e) => render_error(&e.to_string()),
-    }
+/// Badge tokens are 122-bit random UUIDs, so QR logins are not throttled
+/// (there is no username to throttle by, and nothing to guess).
+async fn login_qr(
+    State(state): State<Arc<IdpState>>,
+    headers: HeaderMap,
+    Form(form): Form<QrLoginForm>,
+) -> Response {
+    let authenticate = crate::auth::authenticate_qr_badge(state.repo.as_ref(), &form.badge_token);
+    run_login(
+        &state,
+        &headers,
+        AuthMethod::QrBadge,
+        None,
+        LoginContinuation {
+            partner_id: form.partner_id,
+            redirect: form.redirect,
+            ..LoginContinuation::default()
+        },
+        authenticate,
+    )
+    .await
 }
 
 async fn login_picture(
     State(state): State<Arc<IdpState>>,
+    headers: HeaderMap,
     Form(form): Form<PictureLoginForm>,
 ) -> Response {
     let sequence: Vec<String> = form
@@ -437,42 +667,32 @@ async fn login_picture(
         .filter(|s| !s.is_empty())
         .collect();
 
-    match crate::auth::authenticate_picture_password(state.repo.as_ref(), &form.username, &sequence)
-        .await
-    {
-        Ok(user) => {
-            let email = user.email.as_deref().unwrap_or(&user.username);
-            build_authenticated_response(
-                &state,
-                email,
-                &user.sourced_id,
-                None,
-                None,
-                form.partner_id.as_deref(),
-            )
-            .await
-        }
-        Err(e) => render_error(&e.to_string()),
-    }
+    let authenticate =
+        crate::auth::authenticate_picture_password(state.repo.as_ref(), &form.username, &sequence);
+    run_login(
+        &state,
+        &headers,
+        AuthMethod::PicturePassword,
+        Some(&form.username),
+        LoginContinuation {
+            partner_id: form.partner_id,
+            redirect: form.redirect,
+            ..LoginContinuation::default()
+        },
+        authenticate,
+    )
+    .await
 }
 
 /// IDP-initiated SAML flow: requires a valid portal session.
 async fn saml_initiate(
     State(state): State<Arc<IdpState>>,
     Path(partner_id): Path<String>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
 ) -> Response {
-    // Extract portal session from cookie
-    let session_id = match extract_cookie(&headers, "chalk_portal") {
-        Some(id) => id,
-        None => return render_error("No portal session. Please log in first."),
-    };
-
-    // Validate portal session
-    let session = match state.repo.get_portal_session(&session_id).await {
-        Ok(Some(s)) if s.expires_at > Utc::now() => s,
-        Ok(Some(_)) => return render_error("Portal session expired. Please log in again."),
-        Ok(None) => return render_error("Invalid portal session. Please log in again."),
+    let user = match portal_session_user(state.repo.as_ref(), &headers, Utc::now()).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return render_error("No valid portal session. Please log in first."),
         Err(e) => return render_error(&format!("Session lookup failed: {e}")),
     };
 
@@ -486,26 +706,14 @@ async fn saml_initiate(
         None => return render_error("Unknown or disabled partner"),
     };
 
-    // Load user to get email
-    let user = match state.repo.get_user(&session.user_sourced_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return render_error("User not found"),
-        Err(e) => return render_error(&format!("User lookup failed: {e}")),
-    };
-
-    // Check role access — RoleType serializes to lowercase via serde
-    let role_str = format!("{:?}", user.role).to_lowercase();
-    if !partner.is_accessible_by_role(&role_str) {
+    // Role AND audience: this path used to check the role only, so an app
+    // scoped to some sections was reachable here by anyone in an allowed role.
+    if !user_may_use_partner(state.repo.as_ref(), &user, partner).await {
         return render_error("You do not have access to this application");
     }
 
     let email = user.email.as_deref().unwrap_or(&user.username);
-    let entity_id = state
-        .config
-        .chalk
-        .public_url
-        .as_deref()
-        .unwrap_or("https://chalk.local");
+    let entity_id = state.public_url();
 
     let acs_url = match partner.saml_acs_url.as_deref() {
         Some(url) => url,
@@ -541,47 +749,6 @@ async fn saml_initiate(
         relay_state: None,
     };
     Html(template.render().unwrap_or_default()).into_response()
-}
-
-async fn generate_badge(
-    State(state): State<Arc<IdpState>>,
-    Path(user_id): Path<String>,
-) -> Response {
-    let badge_token = crate::qr::generate_badge_token();
-    let badge = QrBadge {
-        id: 0,
-        badge_token: badge_token.clone(),
-        user_sourced_id: user_id,
-        is_active: true,
-        created_at: Utc::now(),
-        revoked_at: None,
-    };
-
-    match state.repo.create_badge(&badge).await {
-        Ok(_id) => {
-            let qr_data = format!("chalk-badge:{}", badge_token);
-            match crate::qr::generate_qr_png(&qr_data) {
-                Ok(png) => ([(axum::http::header::CONTENT_TYPE, "image/png")], png).into_response(),
-                Err(e) => render_error(&e.to_string()),
-            }
-        }
-        Err(e) => render_error(&e.to_string()),
-    }
-}
-
-async fn list_badges(State(state): State<Arc<IdpState>>, Path(user_id): Path<String>) -> Response {
-    match state.repo.list_badges_for_user(&user_id).await {
-        Ok(badges) => axum::Json(badges).into_response(),
-        Err(e) => render_error(&e.to_string()),
-    }
-}
-
-async fn revoke_badge(State(state): State<Arc<IdpState>>, Path(badge_id): Path<i64>) -> Response {
-    match state.repo.revoke_badge(badge_id).await {
-        Ok(true) => Html("Badge revoked".to_string()).into_response(),
-        Ok(false) => render_error("Badge not found"),
-        Err(e) => render_error(&e.to_string()),
-    }
 }
 
 #[cfg(test)]

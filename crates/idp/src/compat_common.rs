@@ -84,6 +84,15 @@ pub fn extract_client_credentials(
     }
 }
 
+/// Escape text for an HTML body or attribute.
+pub fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
 /// `uri` with `params` appended as a query string. A registered redirect URI
 /// may carry a query of its own (RFC 6749 §3.1.2 says it must be kept), so
 /// the separator is `&` when one is already there; the old `{uri}?code=`

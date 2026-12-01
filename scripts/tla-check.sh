@@ -3,6 +3,7 @@
 #
 #   scripts/tla-check.sh                 # every spec
 #   scripts/tla-check.sh TicketLifecycle # one or more specs by module name
+#   TLC_WORKERS=1 scripts/tla-check.sh X # cap TLC threads on a busy machine
 #
 # A spec is checked when it has a sibling .cfg; modules without one are
 # libraries other specs EXTEND, and formal-coverage-lint.sh requires those to
@@ -84,7 +85,7 @@ for spec in "${specs[@]}"; do
   # off with CHECK_DEADLOCK FALSE, which is then visible in review.
   # shellcheck disable=SC2086 # TLC_JAVA_OPTS is a word list on purpose
   if (cd formal/tla && java ${TLC_JAVA_OPTS:--Xmx2g} -XX:+UseParallelGC -Xss16m -cp "$JAR" tlc2.TLC \
-        -workers auto -metadir "$meta/$spec" -config "${spec}.cfg" "${spec}.tla") >"$log" 2>&1 \
+        -workers "${TLC_WORKERS:-auto}" -metadir "$meta/$spec" -config "${spec}.cfg" "${spec}.tla") >"$log" 2>&1 \
      && grep -q "Model checking completed. No error has been found." "$log"; then
     states="$(grep -Eo '[0-9,]+ distinct states found' "$log" | tail -1 || true)"
     printf '  ok    %-40s %4ss  %s\n' "$spec" "$((SECONDS - start))" "$states"

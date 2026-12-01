@@ -353,6 +353,7 @@ pub(crate) enum CleverResource {
     MyStudents,
 }
 
+#[cfg(test)]
 impl CleverResource {
     pub(crate) const ALL: [CleverResource; 5] = [
         CleverResource::User,
@@ -371,7 +372,9 @@ impl CleverResource {
             CleverResource::MyStudents => "mystudents",
         }
     }
+}
 
+impl CleverResource {
     /// Whether a token may read this resource of a user it stands in
     /// `relation` to. Only a user's own record is visible to the people
     /// related to them; everything hanging off it is the user's alone.
@@ -400,6 +403,7 @@ pub(crate) enum Relation {
     Unrelated,
 }
 
+#[cfg(test)]
 impl Relation {
     pub(crate) const ALL: [Relation; 3] = [Relation::SelfUser, Relation::Related, Relation::Unrelated];
 

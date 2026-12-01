@@ -600,9 +600,16 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use chalk_core::db::repository::OidcCodeRepository;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use chalk_core::db::repository::{
+        AccessTokenRepository, OidcCodeRepository, PortalSessionRepository, UserRepository,
+    };
     use chalk_core::db::sqlite::SqliteRepository;
-    use chalk_core::models::sso::{SsoPartner, SsoPartnerSource, SsoProtocol};
+    use chalk_core::models::common::{RoleType, Status};
+    use chalk_core::models::sso::{
+        OidcAuthorizationCode, PortalSession, SsoPartner, SsoPartnerSource, SsoProtocol,
+    };
+    use chalk_core::models::user::User;
     use chrono::Utc;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use tower::ServiceExt;
@@ -739,7 +746,8 @@ mod tests {
         assert_eq!(key["kty"], "RSA");
         assert_eq!(key["use"], "sig");
         assert_eq!(key["alg"], "RS256");
-        assert_eq!(key["kid"], "chalk-oidc-1");
+        // The kid is the key's RFC 7638 thumbprint, not a constant.
+        assert_eq!(key["kid"].as_str().unwrap().len(), 43);
         assert!(key["n"].is_string());
         assert!(key["e"].is_string());
         // Verify n and e are valid base64url
@@ -895,10 +903,9 @@ mod tests {
 
     #[tokio::test]
     async fn full_token_and_userinfo_flow() {
-        use chalk_core::db::repository::{OrgRepository, UserRepository};
-        use chalk_core::models::common::{OrgType, RoleType, Status};
+        use chalk_core::db::repository::OrgRepository;
+        use chalk_core::models::common::OrgType;
         use chalk_core::models::org::Org;
-        use chalk_core::models::user::User;
 
         let key = test_signing_key();
         let repo = test_repo().await;
@@ -1107,10 +1114,6 @@ mod tests {
     /// page in between. A third-party client still gets the consent page.
     #[tokio::test]
     async fn console_client_skips_consent_but_third_parties_do_not() {
-        use chalk_core::db::repository::{PortalSessionRepository, UserRepository};
-        use chalk_core::models::common::{RoleType, Status};
-        use chalk_core::models::sso::PortalSession;
-        use chalk_core::models::user::User;
 
         let key = test_signing_key();
         let repo = test_repo().await;
@@ -1201,5 +1204,395 @@ mod tests {
             StatusCode::OK,
             "consent page, not a redirect"
         );
+    }
+
+    // -- Shared fixtures for the regressions below --
+
+    fn student(id: &str) -> User {
+        User {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: id.to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "Sam".to_string(),
+            family_name: "Student".to_string(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: Some(format!("{id}@school.edu")),
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        }
+    }
+
+    /// A repo with `user` signed in under portal session "psess".
+    async fn signed_in(user: &User) -> SqliteRepository {
+        let repo = test_repo().await;
+        repo.upsert_user(user).await.unwrap();
+        repo.create_portal_session(&PortalSession {
+            id: "psess".to_string(),
+            user_sourced_id: user.sourced_id.clone(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + Duration::hours(1),
+        })
+        .await
+        .unwrap();
+        repo
+    }
+
+    fn state_with(repo: SqliteRepository, partners: Vec<SsoPartner>) -> Arc<OidcState> {
+        Arc::new(OidcState {
+            repo: Arc::new(repo),
+            partners,
+            signing_key: test_signing_key(),
+            public_url: "https://chalk.school.edu".to_string(),
+        })
+    }
+
+    async fn send(app: Router, req: Request<Body>) -> (StatusCode, String, serde_json::Value) {
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let location = resp
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, location, json)
+    }
+
+    fn token_request(code: &str, redirect_uri: &str) -> Request<Body> {
+        let body = format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={}&client_id=test-client&client_secret=test-secret",
+            urlencoding::encode(redirect_uri)
+        );
+        Request::builder()
+            .method("POST")
+            .uri("/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn store_code(repo: &SqliteRepository, code: &str, user: &str) {
+        let now = Utc::now();
+        repo.create_oidc_code(&OidcAuthorizationCode {
+            code: code.to_string(),
+            client_id: "test-client".to_string(),
+            user_sourced_id: user.to_string(),
+            redirect_uri: "https://app.example.com/callback".to_string(),
+            scope: "openid".to_string(),
+            nonce: None,
+            created_at: now,
+            expires_at: now + Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn conforms_to_tla_oidc_authorization_code() {
+        use crate::compat_common::{RedeemRejection, CODE_TTL_MINUTES};
+        let spec = chalk_formal::Spec::load("OidcAuthorizationCode");
+        spec.assert_predicate(
+            "TokenProtocols",
+            SsoProtocol::ALL,
+            |p| p.to_string(),
+            |p| p.issues_oauth_tokens(),
+        );
+        spec.assert_strings("GrantTypes", [GRANT_TYPE_AUTHORIZATION_CODE]);
+        spec.assert_int("CodeTtlMinutes", CODE_TTL_MINUTES);
+        spec.assert_int("AccessTokenTtlSeconds", ACCESS_TOKEN_TTL_SECS);
+        spec.assert_strings(
+            "RedeemRejections",
+            RedeemRejection::ALL.iter().map(|r| r.as_str()),
+        );
+    }
+
+    /// Two token requests racing on one code: exactly one gets tokens. The
+    /// endpoint used to ignore whether its DELETE removed anything, so both
+    /// requests that had read the row went on to issue tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_code_redeemed_concurrently_yields_one_token_response() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        for i in 0..8 {
+            store_code(&repo, &format!("race-{i}"), "user-1").await;
+        }
+        let state = state_with(repo, vec![test_partner()]);
+        for i in 0..8 {
+            let code = format!("race-{i}");
+            let a = send(
+                test_app(state.clone()),
+                token_request(&code, "https://app.example.com/callback"),
+            );
+            let b = send(
+                test_app(state.clone()),
+                token_request(&code, "https://app.example.com/callback"),
+            );
+            let ((sa, _, ja), (sb, _, jb)) = tokio::join!(a, b);
+            let ok = [sa, sb].iter().filter(|s| **s == StatusCode::OK).count();
+            assert_eq!(ok, 1, "code {code}: {sa} {ja} / {sb} {jb}");
+            let loser = if sa == StatusCode::OK { jb } else { ja };
+            assert_eq!(loser["error"], "invalid_grant");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_cannot_be_redeemed_twice() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        store_code(&repo, "once", "user-1").await;
+        let state = state_with(repo, vec![test_partner()]);
+        let cb = "https://app.example.com/callback";
+        let (first, _, _) = send(test_app(state.clone()), token_request("once", cb)).await;
+        assert_eq!(first, StatusCode::OK);
+        let (second, _, err) = send(test_app(state), token_request("once", cb)).await;
+        assert_eq!(second, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"], "invalid_grant");
+    }
+
+    /// Codes and access tokens are different things: a token is not a code
+    /// (it used to be stored as one and could be "redeemed" for a fresh token
+    /// forever), and a code is not a bearer credential.
+    #[tokio::test]
+    async fn codes_and_access_tokens_are_not_interchangeable() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        store_code(&repo, "code-x", "user-1").await;
+        let state = state_with(repo, vec![test_partner()]);
+        let cb = "https://app.example.com/callback";
+
+        // A code presented as a bearer token.
+        let (status, _, _) = send(
+            test_app(state.clone()),
+            Request::builder()
+                .uri("/userinfo")
+                .header("authorization", "Bearer code-x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _, tokens) = send(test_app(state.clone()), token_request("code-x", cb)).await;
+        assert_eq!(status, StatusCode::OK);
+        let access = tokens["access_token"].as_str().unwrap().to_string();
+
+        // The access token presented as a code, with the empty redirect_uri
+        // the old access-token rows carried.
+        let (status, _, err) = send(test_app(state.clone()), token_request(&access, "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err["error"], "invalid_grant");
+        // And the token itself still works.
+        let (status, _, info) = send(
+            test_app(state),
+            Request::builder()
+                .uri("/userinfo")
+                .header("authorization", format!("Bearer {access}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(info["sub"], "user-1");
+    }
+
+    /// A token issued to a Clever-compatible partner is not an OIDC userinfo
+    /// credential, nor is one whose partner has been disabled.
+    #[tokio::test]
+    async fn userinfo_refuses_tokens_of_other_protocols_and_disabled_partners() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        let now = Utc::now();
+        for (tok, client) in [("clever-tok", "clever-client"), ("off-tok", "off-client")] {
+            repo.create_access_token(&chalk_core::models::access_token::AccessToken::issue(
+                tok.to_string(),
+                client,
+                "user-1",
+                "openid",
+                now,
+                3600,
+            ))
+            .await
+            .unwrap();
+        }
+        let mut clever = test_partner();
+        clever.protocol = SsoProtocol::CleverCompat;
+        clever.oidc_client_id = Some("clever-client".to_string());
+        let mut disabled = test_partner();
+        disabled.enabled = false;
+        disabled.oidc_client_id = Some("off-client".to_string());
+        let state = state_with(repo, vec![test_partner(), clever, disabled]);
+        for tok in ["clever-tok", "off-tok"] {
+            let (status, _, _) = send(
+                test_app(state.clone()),
+                Request::builder()
+                    .uri("/userinfo")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{tok}");
+        }
+    }
+
+    /// A partner limited to teachers must not hand a student a code just
+    /// because the student asked its authorize endpoint directly: the portal
+    /// hides the tile, but authorize never checked.
+    #[tokio::test]
+    async fn authorize_denies_a_user_the_partner_does_not_admit() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        let mut teachers_only = test_partner();
+        teachers_only.roles = vec!["teacher".to_string()];
+        teachers_only.oidc_client_id = Some(CONSOLE_CLIENT_ID.to_string());
+        let state = state_with(repo, vec![teachers_only]);
+        let (status, location, _) = send(
+            test_app(state),
+            Request::builder()
+                .uri(format!(
+                    "/authorize?client_id={CONSOLE_CLIENT_ID}&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&response_type=code&scope=openid&state=s%201"
+                ))
+                .header("cookie", "chalk_portal=psess")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            location,
+            "https://app.example.com/callback?error=access_denied&state=s%201"
+        );
+    }
+
+    /// A session whose account has since been disabled is no session.
+    #[tokio::test]
+    async fn authorize_sends_a_disabled_account_to_login() {
+        let mut user = student("user-1");
+        user.enabled_user = false;
+        let repo = signed_in(&user).await;
+        let state = state_with(repo, vec![test_partner()]);
+        let (status, location, _) = send(
+            test_app(state),
+            Request::builder()
+                .uri("/authorize?client_id=test-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&response_type=code&scope=openid")
+                .header("cookie", "chalk_portal=psess")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(location.starts_with("/idp/login?redirect="), "{location}");
+    }
+
+    fn consent(body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", "chalk_portal=psess")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// Denying consent used to redirect to whatever redirect_uri the form
+    /// carried: a POST anyone could build, making this an open redirect.
+    #[tokio::test]
+    async fn consent_deny_only_redirects_to_a_registered_uri() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        let state = state_with(repo, vec![test_partner()]);
+        let (status, location, _) = send(
+            test_app(state.clone()),
+            consent("consent=deny&client_id=test-client&redirect_uri=https%3A%2F%2Fevil.example%2F&response_type=code&scope=openid"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(location.is_empty());
+
+        let (status, location, _) = send(
+            test_app(state),
+            consent("consent=deny&client_id=test-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&response_type=code&scope=openid&state=a%26b"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        // state is URL-encoded, not spliced in raw.
+        assert_eq!(
+            location,
+            "https://app.example.com/callback?error=access_denied&state=a%26b"
+        );
+    }
+
+    /// A redirect_uri registered with a query of its own keeps it, and the
+    /// code is appended with `&`; an empty nonce is no nonce.
+    #[tokio::test]
+    async fn approve_appends_the_code_to_a_redirect_uri_with_a_query() {
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        let mut partner = test_partner();
+        partner.oidc_redirect_uris = vec!["https://app.example.com/cb?tenant=9".to_string()];
+        let state = state_with(repo, vec![partner]);
+        let (status, location, _) = send(
+            test_app(state.clone()),
+            consent("consent=approve&client_id=test-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb%3Ftenant%3D9&response_type=code&scope=openid&state=&nonce="),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            location.starts_with("https://app.example.com/cb?tenant=9&code="),
+            "{location}"
+        );
+        assert!(!location.contains("state="), "{location}");
+        let code = location.rsplit("code=").next().unwrap();
+        let row = state.repo.get_oidc_code(code).await.unwrap().unwrap();
+        assert_eq!(row.nonce, None, "an empty nonce must not become nonce \"\"");
+    }
+
+    /// `chalk init` writes a PKCS#8 key. The JWKS endpoint parsed PKCS#1 only
+    /// and answered 500 for it, so no relying party could verify an id_token.
+    /// The id_token's kid must also name the key the JWKS publishes.
+    #[tokio::test]
+    async fn jwks_publishes_a_pkcs8_key_and_tokens_name_it() {
+        let (_cert, key_pem) = crate::certs::generate_saml_keypair("chalk.school.edu").unwrap();
+        let user = student("user-1");
+        let repo = signed_in(&user).await;
+        store_code(&repo, "kid-code", "user-1").await;
+        let state = Arc::new(OidcState {
+            repo: Arc::new(repo),
+            partners: vec![test_partner()],
+            signing_key: key_pem.into_bytes(),
+            public_url: "https://chalk.school.edu".to_string(),
+        });
+        let (status, _, jwks) = send(
+            test_app(state.clone()),
+            Request::builder().uri("/jwks").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let kid = jwks["keys"][0]["kid"].as_str().unwrap().to_string();
+
+        let (status, _, tokens) = send(
+            test_app(state),
+            token_request("kid-code", "https://app.example.com/callback"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tokens}");
+        let id_token = tokens["id_token"].as_str().unwrap();
+        let header = id_token.split('.').next().unwrap();
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).unwrap()).unwrap();
+        assert_eq!(header["kid"], kid.as_str());
+        assert_eq!(header["alg"], "RS256");
     }
 }

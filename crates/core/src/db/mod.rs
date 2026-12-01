@@ -1291,12 +1291,15 @@ mod tests {
 
         let run = fn_body(src, "run_migrations_postgres");
         // The body runs WITHOUT `?`, so an error still reaches the unlock.
-        let unlock_always = run.contains("let outcome = Self::migrate_locked_schema(&mut conn, schema).await;")
+        let unlock_always = run
+            .contains("let outcome = Self::migrate_locked_schema(&mut conn, schema).await;")
             && run.find("pg_advisory_unlock") > run.find("let outcome")
             && run.contains("conn.detach().close()");
         spec.assert_value("UnlockOnEveryExit", unlock_always);
 
-        let scope = if apply.contains("SET LOCAL search_path") && !src.contains(concat!("\"SET ", "search_path")) {
+        let scope = if apply.contains("SET LOCAL search_path")
+            && !src.contains(concat!("\"SET ", "search_path"))
+        {
             "local"
         } else {
             "session"

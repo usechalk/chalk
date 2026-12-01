@@ -44,8 +44,9 @@ Rules == {
     [id |-> 3, cat |-> "hw", school |-> "*", tech |-> "t1", age |-> 2],
     [id |-> 4, cat |-> "hw", school |-> "a", tech |-> "t2", age |-> 3]
 }
-Cats    == {"hw", "net", "none"}
-Schools == {"a", "b", "none"}
+\* A matching value, and absence (which no named condition matches).
+Cats    == {"hw", "none"}
+Schools == {"a", "none"}
 
 Kind(r) ==
     CASE r.cat = "*" /\ r.school = "*" -> "catch_all"
@@ -119,12 +120,12 @@ DeleteRule(r) ==
 Suspend(t)   == t \in active /\ active' = active \ {t} /\ UNCHANGED <<present, routed>>
 Reinstate(t) == t \notin active /\ active' = active \cup {t} /\ UNCHANGED <<present, routed>>
 
-\* TicketService::route, in some listing order of the rules.
+\* TicketService::route, over the rules as the driver listed them (one
+\* listing here; ListedIsBest covers every other order).
 Route(cat, school) ==
-    \E seq \in Orderings(present) :
-        routed' = [done |-> TRUE, cat |-> cat, school |-> school,
-                   tech |-> ListedBest(seq, cat, school, active), ok |-> active,
-                   rules |-> present]
+    /\ routed' = [done |-> TRUE, cat |-> cat, school |-> school,
+                  tech |-> ListedBest(CHOOSE seq \in Orderings(present) : TRUE, cat, school, active),
+                  ok |-> active, rules |-> present]
     /\ UNCHANGED <<present, active>>
 
 Next ==
@@ -141,13 +142,9 @@ RoutedIsBest ==
     routed.done =>
         routed.tech = Best(routed.rules, routed.cat, routed.school, routed.ok)
 
-\* The decision is a function of the rules, not of their listing order.
-OrderIndependent ==
-    \A c \in Cats, s \in Schools :
-        \A p, q \in Orderings(present) :
-            ListedBest(p, c, s, active) = ListedBest(q, c, s, active)
-
-\* ... and it is the most specific, oldest, smallest-id eligible match.
+\* Whatever order the driver lists the rules in, best_match answers the
+\* most specific, oldest, smallest-id eligible match: so the decision is a
+\* function of the rules, not of their listing order.
 ListedIsBest ==
     \A c \in Cats, s \in Schools, p \in Orderings(present) :
         ListedBest(p, c, s, active) = Best(present, c, s, active)

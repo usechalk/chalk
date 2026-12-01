@@ -115,16 +115,14 @@ impl AssetRepository for SpyAssets {
     ) -> Result<bool> {
         self.inner.apply_patch_with_event(id, patch, event).await
     }
-    async fn apply_patch_if_match_state(
+    async fn apply_patch_guarded(
         &self,
         id: &str,
-        expected: &[MatchState],
+        guard: &chalk_core::db::repository::AssetGuard<'_>,
         patch: &AssetPatch,
         events: &[NewAssetEvent],
     ) -> Result<bool> {
-        self.inner
-            .apply_patch_if_match_state(id, expected, patch, events)
-            .await
+        self.inner.apply_patch_guarded(id, guard, patch, events).await
     }
 }
 

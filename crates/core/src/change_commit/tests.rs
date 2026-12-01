@@ -1143,6 +1143,9 @@ async fn re_arming_refuses_a_discarded_set_and_a_live_commit() {
     let f = fixture().await;
     let jobs: Arc<dyn JobRepository> = f.repo.clone();
 
+    device(&f, "a", AssetStatus::Active, None).await;
+    device(&f, "b", AssetStatus::Active, None).await;
+
     // Discarded: nothing to come back from.
     google_move_set(&f, "cs-d", &[("a", "g-a")]).await;
     assert!(f.sets.discard_change_set("cs-d").await.unwrap());

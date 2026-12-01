@@ -434,6 +434,13 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
         info!("Device sync disabled — background job worker not started");
     }
 
+    // The webhook retry worker. Without it a delivery whose first attempt
+    // failed sat in `retrying` until someone ran `chalk webhook
+    // retry-pending` by hand, although the partner docs promise automatic
+    // retries. Claims make it safe beside that command.
+    spawn_webhook_retry_worker(repo.clone());
+    info!("Webhook retry worker started");
+
     let mut app = chalk_console::router(state);
 
     // Serving SAML, OIDC, the launcher portal and the Clever/ClassLink compat
@@ -608,12 +615,32 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     println!("Chalk admin console listening on http://{}", addr);
     info!("Starting server on {}", addr);
 
+    let shutdown = ShutdownSignals::install()?;
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            let name = shutdown.wait().await;
+            info!("Received {name}, shutting down");
+        })
         .await?;
 
     info!("Server shut down gracefully");
     Ok(())
+}
+
+/// Drain the webhook retry queue forever, on the engine's poll interval. A
+/// failed pass (the database briefly unreachable) is logged and the loop
+/// carries on — the queue is durable, so the next pass picks up the rest.
+fn spawn_webhook_retry_worker(repo: Arc<dyn ChalkRepository>) -> tokio::task::JoinHandle<()> {
+    let engine = chalk_core::webhooks::delivery::WebhookDeliveryEngine::new();
+    let interval = engine.poll_interval();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = engine.process_pending_retries(repo.as_ref()).await {
+                warn!("webhook retry pass failed: {e}");
+            }
+            tokio::time::sleep(interval).await;
+        }
+    })
 }
 
 /// Resolve SSO partners from TOML config, database, and legacy Google config.
@@ -772,11 +799,55 @@ fn load_signing_cert(config: &ChalkConfig) -> Option<String> {
     }
 }
 
-async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("failed to install CTRL+C handler");
-    info!("Received shutdown signal");
+/// The signals that stop `serve` gracefully.
+///
+/// Only Ctrl-C used to be handled. SIGTERM is what `docker stop`, systemd
+/// and Kubernetes send, and in the image `chalk` is PID 1 (the entrypoint
+/// `exec`s it), where a signal with no handler is *ignored*: every
+/// `docker stop` waited out its timeout and ended in SIGKILL, cutting off
+/// in-flight requests instead of draining them.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    /// Names, as logged, of every signal that stops the server.
+    #[cfg(unix)]
+    const NAMES: [&'static str; 2] = ["SIGINT", "SIGTERM"];
+    #[cfg(not(unix))]
+    const NAMES: [&'static str; 1] = ["SIGINT"];
+
+    /// Install the handlers now, before the server binds, so a signal that
+    /// arrives at any point after startup is caught.
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+        })
+    }
+
+    /// Resolve when a shutdown signal arrives, naming it.
+    async fn wait(self) -> &'static str {
+        #[cfg(unix)]
+        {
+            let mut terminate = self.terminate;
+            tokio::select! {
+                r = tokio::signal::ctrl_c() => {
+                    r.expect("failed to install CTRL+C handler");
+                    Self::NAMES[0]
+                }
+                _ = terminate.recv() => Self::NAMES[1],
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c()
+                .await
+                .expect("failed to install CTRL+C handler");
+            Self::NAMES[0]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -851,5 +922,85 @@ mod tests {
             );
         }
         std::env::remove_var(ALLOW_UNAUTHENTICATED);
+    }
+
+    /// `docker stop` sends SIGTERM, and `chalk` is PID 1 in the image, so an
+    /// unhandled SIGTERM was ignored until the SIGKILL that follows it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_stops_the_server_gracefully() {
+        let signals = ShutdownSignals::install().expect("install handlers");
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+        let name = tokio::time::timeout(std::time::Duration::from_secs(5), signals.wait())
+            .await
+            .expect("SIGTERM must end the wait");
+        assert_eq!(name, "SIGTERM");
+    }
+
+    /// Before `serve` ran a retry worker, a failed first attempt was never
+    /// retried unless an operator ran `chalk webhook retry-pending`.
+    #[tokio::test]
+    async fn the_webhook_retry_worker_finishes_due_deliveries() {
+        use chalk_core::db::repository::{WebhookDeliveryRepository, WebhookEndpointRepository};
+        use chalk_core::webhooks::models::{
+            DeliveryStatus, WebhookDelivery, WebhookEndpoint, WebhookMode, WebhookSecurityMode,
+            WebhookSource,
+        };
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo: Arc<dyn ChalkRepository> = match pool {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let now = Utc::now();
+        // Disabled, so the worker settles the row without any network.
+        repo.upsert_webhook_endpoint(&WebhookEndpoint {
+            id: "wh".into(),
+            name: "Hook".into(),
+            url: "https://hook.example/in".into(),
+            secret: "test-secret".into(),
+            enabled: false,
+            mode: WebhookMode::Batched,
+            security_mode: WebhookSecurityMode::SignOnly,
+            source: WebhookSource::Database,
+            tenant_id: None,
+            scoping: Default::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        repo.create_webhook_delivery(&WebhookDelivery {
+            id: 0,
+            webhook_endpoint_id: "wh".into(),
+            event_id: "evt".into(),
+            sync_run_id: 1,
+            status: DeliveryStatus::Retrying,
+            http_status: Some(503),
+            response_body: None,
+            attempt_count: 1,
+            next_retry_at: Some(now - chrono::Duration::seconds(5)),
+            payload: Some("{}".into()),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let worker = spawn_webhook_retry_worker(repo.clone());
+        let mut settled = false;
+        for _ in 0..50 {
+            let rows = repo.list_deliveries_by_webhook("wh", 10).await.unwrap();
+            if rows[0].status == DeliveryStatus::Failed {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        worker.abort();
+        assert!(settled, "the worker must process the due delivery");
     }
 }

@@ -296,7 +296,7 @@ pub struct AcademicSessionCsvRow {
     pub session_type: String,
     #[serde(rename = "parentSourcedId", alias = "parent")]
     pub parent: String,
-    #[serde(rename = "schoolYearSourcedId", alias = "schoolYear")]
+    #[serde(rename = "schoolYear")]
     pub school_year: String,
     pub children: String,
 }
@@ -474,7 +474,7 @@ pub struct CourseCsvRow {
     #[serde(rename = "dateLastModified")]
     pub date_last_modified: String,
     pub title: String,
-    #[serde(rename = "schoolYear")]
+    #[serde(rename = "schoolYearSourcedId", alias = "schoolYear")]
     pub school_year: String,
     #[serde(rename = "courseCode")]
     pub course_code: String,
@@ -1301,6 +1301,13 @@ mod tests {
         let row: CourseCsvRow = rdr.deserialize().next().unwrap().unwrap();
         let k = row.to_model(&ctx()).unwrap();
         assert_eq!((k.org.as_str(), k.school_year.as_deref()), ("s1", Some("sy1")));
+
+        let sessions = "sourcedId,status,dateLastModified,title,type,startDate,endDate,parentSourcedId,schoolYear\n\
+                        t1,,,Fall,term,2025-08-15,2025-12-20,sy1,2026\n";
+        let mut rdr = csv::Reader::from_reader(sessions.as_bytes());
+        let row: AcademicSessionCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let t = row.to_model(&ctx()).unwrap();
+        assert_eq!((t.parent.as_deref(), t.school_year.as_str()), (Some("sy1"), "2026"));
     }
 
     #[test]

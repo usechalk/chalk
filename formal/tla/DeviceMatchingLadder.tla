@@ -54,8 +54,6 @@ ResolvableFrom  == {"matched", "unmatched"}
 IgnorableFrom   == {"unmatched"}
 \* The ladder's person rules, highest priority first (MatchRule::as_str).
 LadderOrder     == <<"annotated_user", "recent_user">>
-\* Rule names an assignment event may carry; "manual" is the queue's own.
-AssignedRules   == {"annotated_user", "recent_user", "manual"}
 
 CONSTANTS Devices, Users, Syncs, Tabs, MaxRosterChanges
 
@@ -72,56 +70,54 @@ RuleFired(ann, rec) == IF Resolve1(ann) # None THEN LadderOrder[1]
 
 VARIABLES state,      \* device -> match_state
           owner,      \* device -> assigned_user_sourced_id (None = NULL)
-          ann, rec,   \* device -> live roster users rule 1 / rule 2 resolve to
+          ev,         \* device -> live roster users its address resolves to
           sync,       \* engine -> [walking, snap, todo]
           view,       \* tab -> devices shown in its (possibly stale) queue page
           decided,    \* device -> a human decided it through the queue
-          lastEvent,  \* device -> the latest audit event written for it
+          truthful,   \* device -> every ignore row written for it told the truth
           evTick,     \* device -> flips on every audit event (so repeats show)
           rosterChanges
 
-vars == <<state, owner, ann, rec, sync, view, decided, lastEvent, evTick, rosterChanges>>
+vars == <<state, owner, ev, sync, view, decided, truthful, evTick, rosterChanges>>
 
 Row == [state: MatchStates, owner: Owners]
-EventKinds == {"none", "imported", "assigned", "unassigned", "field_changed"}
-NoEvent == [kind |-> "none", rule |-> None, claimedOld |-> None, actualOld |-> None]
+
+\* The dynamic model drives rule 1 only; rule 2's priority and ambiguity
+\* handling are the same function, checked exhaustively by LadderIsSound.
+DeviceVerdict(d) == Verdict(ev[d], {})
 
 TypeOK ==
     /\ state \in [Devices -> MatchStates]
     /\ owner \in [Devices -> Owners]
-    /\ ann \in [Devices -> SUBSET Users]
-    /\ rec \in [Devices -> SUBSET Users]
+    /\ ev \in [Devices -> SUBSET Users]
     /\ sync \in [Syncs -> [walking: BOOLEAN, snap: [Devices -> Row], todo: SUBSET Devices]]
     /\ view \in [Tabs -> SUBSET Devices]
     /\ decided \in [Devices -> BOOLEAN]
-    /\ \A d \in Devices: lastEvent[d].kind \in EventKinds
+    /\ truthful \in [Devices -> BOOLEAN]
     /\ evTick \in [Devices -> {0, 1}]
     /\ rosterChanges \in 0..MaxRosterChanges
 
 \* Devices arrive from a first sync: matched to the verdict, or queued.
 Init ==
-    /\ ann \in [Devices -> SUBSET Users]
-    /\ rec \in [Devices -> SUBSET Users]
-    /\ owner = [d \in Devices |-> Verdict(ann[d], rec[d])]
+    /\ ev \in [Devices -> SUBSET Users]
+    /\ owner = [d \in Devices |-> DeviceVerdict(d)]
     /\ state = [d \in Devices |-> IF owner[d] # None THEN "matched" ELSE "unmatched"]
     /\ sync = [s \in Syncs |-> [walking |-> FALSE,
                                 snap |-> [d \in Devices |-> [state |-> "unmatched", owner |-> None]],
                                 todo |-> {}]]
     /\ view = [t \in Tabs |-> {}]
     /\ decided = [d \in Devices |-> FALSE]
-    /\ lastEvent = [d \in Devices |-> [NoEvent EXCEPT !.kind = "imported"]]
+    /\ truthful = [d \in Devices |-> TRUE]
     /\ evTick = [d \in Devices |-> 0]
     /\ rosterChanges = MaxRosterChanges
 
-Emit(d, e) ==
-    /\ lastEvent' = [lastEvent EXCEPT ![d] = e]
-    /\ evTick' = [evTick EXCEPT ![d] = 1 - @]
+Audit(d) == evTick' = [evTick EXCEPT ![d] = 1 - @]
 
 \* ---- plan_assignment ----------------------------------------------------
 \* The row the verdict asks for. A human-owned snapshot plans nothing (see
 \* `writes` below); otherwise the plan is written only when it differs from
 \* the snapshot.
-PlannedRow(snap, v) ==
+PlannedRow(v) ==
     IF v # None THEN [state |-> "matched", owner |-> v]
     ELSE [state |-> "unmatched", owner |-> None]
 
@@ -143,35 +139,32 @@ SyncStart(s) ==
     /\ sync' = [sync EXCEPT ![s] = [walking |-> TRUE,
                                     snap |-> [d \in Devices |-> [state |-> state[d], owner |-> owner[d]]],
                                     todo |-> Devices]]
-    /\ UNCHANGED <<state, owner, ann, rec, view, decided, lastEvent, evTick, rosterChanges>>
+    /\ UNCHANGED <<state, owner, ev, view, decided, truthful, evTick, rosterChanges>>
 
 SyncDevice(s, d) ==
-    LET snap == sync[s].snap[d]
-        v    == Verdict(ann[d], rec[d])
-        plan == PlannedRow(snap, v)
+    LET snap   == sync[s].snap[d]
+        plan   == PlannedRow(DeviceVerdict(d))
         writes == snap.state \in AutomaticStates /\ plan # snap
     IN
     /\ sync[s].walking
     /\ d \in sync[s].todo
-    /\ IF writes /\ RowGuard(d, snap)                \* the guard, on the CURRENT row
+    /\ IF writes /\ RowGuard(d, snap)
        THEN /\ state' = [state EXCEPT ![d] = PatchedState(d, snap, plan)]
             /\ owner' = [owner EXCEPT ![d] = PatchedOwner(d, snap, plan)]
-            /\ IF plan.owner # snap.owner
-               THEN Emit(d, [kind |-> IF plan.owner # None THEN "assigned" ELSE "unassigned",
-                             rule |-> RuleFired(ann[d], rec[d]),
-                             claimedOld |-> None, actualOld |-> None])
-               ELSE UNCHANGED <<lastEvent, evTick>>
-       ELSE UNCHANGED <<state, owner, lastEvent, evTick>>
+            \* `assigned` / `unassigned` ride in the same transaction, exactly
+            \* when the plan changes the assignee.
+            /\ IF plan.owner # snap.owner THEN Audit(d) ELSE UNCHANGED evTick
+       ELSE UNCHANGED <<state, owner, evTick>>
     /\ sync' = [sync EXCEPT ![s].todo = @ \ {d},
                             ![s].walking = (sync[s].todo \ {d}) # {}]
-    /\ UNCHANGED <<ann, rec, view, decided, rosterChanges>>
+    /\ UNCHANGED <<ev, view, decided, truthful, rosterChanges>>
 
 \* ---- Operators in the unmatched queue ----------------------------------
 
 \* GET /devices/unmatched: the page shows what is unmatched right now.
 LoadQueue(t) ==
     /\ view' = [view EXCEPT ![t] = {d \in Devices: state[d] = "unmatched"}]
-    /\ UNCHANGED <<state, owner, ann, rec, sync, decided, lastEvent, evTick, rosterChanges>>
+    /\ UNCHANGED <<state, owner, ev, sync, decided, truthful, evTick, rosterChanges>>
 
 \* POST /devices/{id}/resolve from a row on that page.
 ResolveDevice(t, d, u) ==
@@ -180,32 +173,29 @@ ResolveDevice(t, d, u) ==
        THEN /\ state' = [state EXCEPT ![d] = "manual"]
             /\ owner' = [owner EXCEPT ![d] = u]
             /\ decided' = [decided EXCEPT ![d] = TRUE]
-            /\ Emit(d, [kind |-> "assigned", rule |-> "manual",
-                        claimedOld |-> None, actualOld |-> None])
-       ELSE UNCHANGED <<state, owner, decided, lastEvent, evTick>>
-    /\ UNCHANGED <<ann, rec, sync, view, rosterChanges>>
+            /\ Audit(d)
+       ELSE UNCHANGED <<state, owner, decided, evTick>>
+    /\ UNCHANGED <<ev, sync, view, truthful, rosterChanges>>
 
-\* POST /devices/{id}/ignore (or a ticked row of bulk-ignore).
+\* POST /devices/{id}/ignore (or a ticked row of bulk-ignore). The audit row
+\* claims the device was unmatched.
 IgnoreDevice(t, d) ==
     /\ d \in view[t]
     /\ IF state[d] \in IgnorableFrom
        THEN /\ state' = [state EXCEPT ![d] = "ignored"]
             /\ decided' = [decided EXCEPT ![d] = TRUE]
-            /\ Emit(d, [kind |-> "field_changed", rule |-> None,
-                        claimedOld |-> "unmatched", actualOld |-> state[d]])
+            /\ truthful' = [truthful EXCEPT ![d] = @ /\ state[d] = "unmatched"]
+            /\ Audit(d)
             /\ UNCHANGED owner
-       ELSE UNCHANGED <<state, owner, decided, lastEvent, evTick>>
-    /\ UNCHANGED <<ann, rec, sync, view, rosterChanges>>
+       ELSE UNCHANGED <<state, owner, decided, truthful, evTick>>
+    /\ UNCHANGED <<ev, sync, view, rosterChanges>>
 
 \* ---- Environment: the roster changes under a run -----------------------
 RosterChange(d) ==
     /\ rosterChanges > 0
     /\ rosterChanges' = rosterChanges - 1
-    /\ \E a, r \in SUBSET Users:
-          /\ <<a, r>> # <<ann[d], rec[d]>>
-          /\ ann' = [ann EXCEPT ![d] = a]
-          /\ rec' = [rec EXCEPT ![d] = r]
-    /\ UNCHANGED <<state, owner, sync, view, decided, lastEvent, evTick>>
+    /\ \E a \in SUBSET Users \ {ev[d]}: ev' = [ev EXCEPT ![d] = a]
+    /\ UNCHANGED <<state, owner, sync, view, decided, truthful, evTick>>
 
 Next ==
     \/ \E s \in Syncs: SyncStart(s) \/ \E d \in Devices: SyncDevice(s, d)
@@ -217,12 +207,14 @@ Spec == Init /\ [][Next]_vars /\ \A s \in Syncs, d \in Devices: WF_vars(SyncDevi
 
 \* ---- Properties ---------------------------------------------------------
 
-\* The ladder: only ever a claimant, never an ambiguous address, rule 1 first.
+\* The ladder: only ever a claimant, never an ambiguous address, rule 1
+\* first, and rule 2 only when rule 1 names nobody.
 LadderIsSound ==
     \A a, r \in SUBSET Users:
         /\ Verdict(a, r) \in Owners
         /\ Verdict(a, r) # None => Verdict(a, r) \in a \cup r
-        /\ Cardinality(a) = 1 => Verdict(a, r) \in a
+        /\ Cardinality(a) = 1 => Verdict(a, r) \in a /\ RuleFired(a, r) = LadderOrder[1]
+        /\ (Cardinality(a) # 1 /\ Cardinality(r) = 1) => RuleFired(a, r) = LadderOrder[2]
         /\ (Cardinality(a) # 1 /\ Cardinality(r) # 1) => Verdict(a, r) = None
 
 \* Owner and state agree: a matched or manual device has someone; a queued
@@ -232,20 +224,10 @@ OwnerMatchesState ==
         /\ state[d] \in {"matched", "manual"} => owner[d] # None
         /\ state[d] \in {"unmatched", "ignored"} => owner[d] = None
 
-\* An automatic match is always to the person the ladder names for the
-\* evidence the run saw, never to someone the ladder could not name.
-AutomaticOwnerIsAClaimant ==
-    \A d \in Devices: state[d] = "matched" /\ ~decided[d] => owner[d] \in Users
-
 DecidedIsHumanOwned == \A d \in Devices: decided[d] => state[d] \in HumanOwned
 
 \* The audit row an ignore writes says the device was unmatched; it was.
-IgnoreEventsTellTheTruth ==
-    \A d \in Devices: lastEvent[d].kind = "field_changed" =>
-        lastEvent[d].claimedOld = lastEvent[d].actualOld
-
-AssignedEventsNameARule ==
-    \A d \in Devices: lastEvent[d].kind = "assigned" => lastEvent[d].rule \in AssignedRules
+IgnoreEventsTellTheTruth == \A d \in Devices: truthful[d]
 
 \* Once a human decided a device in the queue, nothing in this protocol (no
 \* sync, no stale tab) changes it again.

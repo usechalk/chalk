@@ -53,6 +53,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Form;
 use chalk_core::cookies::{clear_cookie, set_cookie, CookieAttrs, SameSite};
+use chalk_core::db::repository::AssetGuard;
 use chalk_core::email::looks_like_email;
 use chalk_core::models::asset::{
     ActorKind, Asset, AssetEventType, AssetFilter, AssetPatch, AssetRow, AssetSort, MatchState,
@@ -898,7 +899,12 @@ pub async fn resolve_submit(
     };
 
     match assets
-        .apply_patch_if_match_state(&id, RESOLVABLE_FROM, &patch, std::slice::from_ref(&event))
+        .apply_patch_guarded(
+            &id,
+            &AssetGuard::match_state_in(RESOLVABLE_FROM),
+            &patch,
+            std::slice::from_ref(&event),
+        )
         .await
     {
         Ok(true) => back_to(
@@ -1033,7 +1039,12 @@ async fn ignore_one(
         })),
     };
     if assets
-        .apply_patch_if_match_state(id, IGNORABLE_FROM, &patch, std::slice::from_ref(&event))
+        .apply_patch_guarded(
+            id,
+            &AssetGuard::match_state_in(IGNORABLE_FROM),
+            &patch,
+            std::slice::from_ref(&event),
+        )
         .await?
     {
         return Ok(IgnoreOutcome::Ignored);

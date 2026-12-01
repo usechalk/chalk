@@ -137,9 +137,10 @@ impl RosterIndex {
 /// The match states a rule may write over: the sync's own verdicts.
 ///
 /// Every automatic assignment write is guarded on the row *still* being in
-/// one of these (see `AssetRepository::apply_patch_if_match_state`), because a
-/// run's snapshot is minutes old by the time it reaches a device and an
-/// operator may have decided about it in between.
+/// the state the run's snapshot saw, one of these (see
+/// `AssetRepository::apply_patch_guarded`), because a run's snapshot is
+/// minutes old by the time it reaches a device and an operator may have
+/// decided about it in between.
 pub const AUTOMATIC_MATCH_STATES: &[MatchState] = &[MatchState::Matched, MatchState::Unmatched];
 
 /// True for the states a human chose (`manual`, `ignored`). No rule ever

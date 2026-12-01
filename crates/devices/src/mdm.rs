@@ -433,7 +433,7 @@ impl MdmSyncEngine {
             }
             applied = write_assignment(
                 self.assets.as_ref(),
-                &existing.id,
+                &existing,
                 &assignment,
                 &assignment_events,
             )

@@ -1814,14 +1814,70 @@ async fn sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTemplate 
         let provider_label = sis_provider_label(&config);
         tracing::info!(provider = %provider_label, "Background SIS sync started");
 
-        if let Err(e) = run_admin_console_sync(&*repo, &config, &provider_label).await {
-            tracing::error!(error = %e, "sync_trigger failed");
+        // The sync runs in its own task so a panic inside a connector is
+        // caught here, as a JoinError, instead of ending this one with the
+        // run row still Running.
+        let (worker_repo, label) = (repo.clone(), provider_label.clone());
+        let worker = tokio::spawn(async move {
+            run_admin_console_sync(&*worker_repo, &config, &label).await
+        });
+        match worker.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!(error = %e, "sync_trigger failed"),
+            Err(panicked) => {
+                tracing::error!("SIS sync task ended abnormally: {panicked}");
+                settle_abandoned_sync_run(&*repo, &provider_label).await;
+            }
         }
     });
 
     SyncResultTemplate {
         message: "SIS sync started in the background. Refresh the page to see progress."
             .to_string(),
+    }
+}
+
+/// Mark the provider's latest run Failed if a crashed sync left it Running.
+/// The in-flight guard means the console runs one SIS sync at a time, so
+/// the latest Running row is the one the crashed task opened.
+async fn settle_abandoned_sync_run(
+    repo: &dyn chalk_core::db::repository::ChalkRepository,
+    provider_label: &str,
+) {
+    use chalk_core::models::sync::SyncStatus;
+    if let Ok(Some(run)) = repo.get_latest_sync_run(provider_label).await {
+        if run.status == SyncStatus::Running {
+            if let Err(e) = repo
+                .update_sync_status(run.id, SyncStatus::Failed, Some("the sync task crashed"))
+                .await
+            {
+                tracing::error!("could not settle abandoned sync run {}: {e}", run.id);
+            }
+        }
+    }
+}
+
+/// Mark Failed the Google runs a crashed sync left Running: the runner's
+/// own row and the engine's (the guard means they belong to that crash).
+async fn settle_abandoned_google_runs(repo: &dyn chalk_core::db::repository::ChalkRepository) {
+    use chalk_core::models::google_sync::GoogleSyncRunStatus;
+    for run in repo.list_google_sync_runs(2).await.unwrap_or_default() {
+        if run.status == GoogleSyncRunStatus::Running {
+            if let Err(e) = repo
+                .update_google_sync_run(
+                    run.id,
+                    GoogleSyncRunStatus::Failed,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some("the sync task crashed"),
+                )
+                .await
+            {
+                tracing::error!("could not settle abandoned google run {}: {e}", run.id);
+            }
+        }
     }
 }
 
@@ -3086,10 +3142,18 @@ async fn google_sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTe
         let _guard = guard;
         tracing::info!("Background Google Workspace sync started");
         // The same runner the hosted scheduler uses, so the button and the
-        // cron cannot disagree about how a run is recorded.
-        match run_google_sync_for_tenant(repo, &config).await {
-            Ok(()) => tracing::info!("Google sync completed"),
-            Err(e) => tracing::error!(error = %e, "Google sync failed"),
+        // cron cannot disagree about how a run is recorded. Its own task, so
+        // a panic surfaces here and the rows it opened are settled.
+        let worker_repo = repo.clone();
+        let worker =
+            tokio::spawn(async move { run_google_sync_for_tenant(worker_repo, &config).await });
+        match worker.await {
+            Ok(Ok(())) => tracing::info!("Google sync completed"),
+            Ok(Err(e)) => tracing::error!(error = %e, "Google sync failed"),
+            Err(panicked) => {
+                tracing::error!("Google sync task ended abnormally: {panicked}");
+                settle_abandoned_google_runs(&*repo).await;
+            }
         }
     });
 

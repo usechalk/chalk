@@ -88,14 +88,19 @@
                 <input type="hidden" name="partner_id" value="{{ pid }}">
                 {% when None %}
             {% endmatch %}
+            {% match redirect %}
+                {% when Some with (target) %}
+                <input type="hidden" name="redirect" value="{{ target }}">
+                {% when None %}
+            {% endmatch %}
             <button type="submit">Sign In</button>
         </form>
         <div class="alt-methods">
             {% if qr_badge_enabled %}
-            <a href="/idp/login/qr-scan">Sign in with QR Badge</a>
+            <a href="{{ qr_href }}">Sign in with QR Badge</a>
             {% endif %}
             {% if picture_passwords_enabled %}
-            <a href="/idp/login/picture-select">Sign in with Picture Password</a>
+            <a href="{{ picture_href }}">Sign in with Picture Password</a>
             {% endif %}
         </div>
     </div>

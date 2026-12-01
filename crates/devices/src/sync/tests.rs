@@ -207,23 +207,25 @@ impl AssetRepository for FakeAssets {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
-        self.apply_patch_if_match_state(id, &[], patch, std::slice::from_ref(event))
+        self.apply_patch_guarded(id, &AssetGuard::NONE, patch, std::slice::from_ref(event))
             .await
     }
 
     /// The engine writes every assignment through here, guarded on the row
-    /// still being in an automatic state. The fake honours the guard exactly
-    /// as the SQL `WHERE match_state IN (...)` does.
-    async fn apply_patch_if_match_state(
+    /// still being what its snapshot saw. The fake honours the guard exactly
+    /// as the SQL `WHERE match_state IN (...) AND assignee IS ...` does.
+    async fn apply_patch_guarded(
         &self,
         id: &str,
-        expected: &[MatchState],
+        guard: &AssetGuard<'_>,
         patch: &AssetPatch,
         events: &[NewAssetEvent],
     ) -> Result<bool> {
         let mut rows = self.rows.lock().unwrap();
         match rows.iter_mut().find(|a| a.id == id) {
-            Some(asset) if expected.is_empty() || expected.contains(&asset.match_state) => {
+            Some(asset)
+                if guard.admits(asset.match_state, asset.assigned_user_sourced_id.as_deref()) =>
+            {
                 apply_patch(asset, patch);
                 drop(rows);
                 self.compound_events

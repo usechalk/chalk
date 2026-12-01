@@ -47,6 +47,7 @@ use crate::webhooks::models::{
     WebhookSecurityMode, WebhookSource,
 };
 
+use super::escape_like;
 use super::repository::{
     AcademicSessionRepository, AccessTokenRepository, AdSyncConfigRecord, AdSyncRunRepository,
     AdSyncStateRepository, AdminAuditRepository, AdminSessionRepository, ApiTokenRepository,
@@ -61,7 +62,6 @@ use super::repository::{
     SisConfigRecord, SsoPartnerRepository, SyncRepository, TenantConfigRepo, TicketRepository,
     UserRepository, WebhookDeliveryRepository, WebhookEndpointRepository,
 };
-use super::escape_like;
 
 use sha2::{Digest, Sha256};
 
@@ -4146,13 +4146,13 @@ use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::Postgres;
 
 use super::repository::{
+    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
+};
+use super::repository::{
     AssetEventRepository, AssetRepository, CannedResponseRepository, ChangeSetRepository,
     ChargeRepository, ConsoleUserRepository, CsatRepository, CustodyRepository,
     GoogleDeviceSyncRepository, KbRepository, RepairRepository, RoutingRuleRepository,
     SavedViewRepository,
-};
-use super::repository::{
-    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
 };
 
 type PgQuery<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
@@ -4788,21 +4788,26 @@ impl AssetRepository for PostgresRepository {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
-        self.apply_patch_if_match_state(id, &[], patch, std::slice::from_ref(event))
-            .await
+        self.apply_patch_guarded(
+            id,
+            &super::repository::AssetGuard::NONE,
+            patch,
+            std::slice::from_ref(event),
+        )
+        .await
     }
 
-    async fn apply_patch_if_match_state(
+    async fn apply_patch_guarded(
         &self,
         id: &str,
-        expected: &[MatchState],
+        guard: &super::repository::AssetGuard<'_>,
         patch: &AssetPatch,
         events: &[NewAssetEvent],
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = update_asset_on(&mut *tx, id, patch, expected).await?;
+        let updated = update_asset_guarded_on(&mut *tx, id, patch, guard).await?;
         // Roll back rather than log an event against a change that did not
-        // happen (a missing id, or a match state that moved on), matching
+        // happen (a missing id, or a row that no longer passes the guard), matching
         // SQLite exactly — the parity test asserts both backends agree.
         if !updated {
             tx.rollback().await?;
@@ -4828,9 +4833,30 @@ async fn update_asset_on<'e, E>(
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
+    update_asset_guarded_on(
+        exec,
+        id,
+        patch,
+        &super::repository::AssetGuard::match_state_in(guard),
+    )
+    .await
+}
+
+/// [`update_asset_on`] with the full [`AssetGuard`](super::repository::AssetGuard):
+/// a match-state set and, optionally, the exact assignee the row must hold.
+async fn update_asset_guarded_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    asset_guard: &super::repository::AssetGuard<'_>,
+) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let guard = asset_guard.match_states;
     let changes = patch.changes();
 
-    if changes.is_empty() && guard.is_empty() && patch.require_status.is_empty() {
+    if changes.is_empty() && asset_guard.is_none() && patch.require_status.is_empty() {
         let exists = sqlx::query("SELECT 1 FROM assets WHERE id = $1")
             .bind(id)
             .fetch_optional(exec)
@@ -4864,6 +4890,13 @@ where
             .collect();
         sql.push_str(&format!(" AND match_state IN ({})", slots.join(", ")));
     }
+    if asset_guard.assignee.is_some() {
+        // NULL-safe equality: `=` would never match an unassigned row.
+        n += 1;
+        sql.push_str(&format!(
+            " AND assigned_user_sourced_id IS NOT DISTINCT FROM ${n}"
+        ));
+    }
     // The patch's own status compare-and-set (desk lifecycle moves): closed
     // enum literals, interpolated by the model so both drivers agree.
     sql.push_str(&patch.status_guard_sql());
@@ -4878,6 +4911,9 @@ where
     q = q.bind(id);
     for state in guard {
         q = q.bind(state.as_str());
+    }
+    if let Some(assignee) = asset_guard.assignee {
+        q = q.bind(assignee.map(str::to_string));
     }
     let result = q.execute(exec).await?;
     Ok(result.rows_affected() > 0)

@@ -773,6 +773,43 @@ use crate::models::ticket::{
     TicketScope,
 };
 
+/// What a guarded asset write requires of the row it lands on. Checked in the
+/// same `UPDATE` as the write, so nothing can change the row in between.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssetGuard<'a> {
+    /// The row's `match_state` must be one of these. Empty: any.
+    pub match_states: &'a [MatchState],
+    /// When set, the row's assignee must be exactly this (`Some(None)`:
+    /// unassigned). `None`: any assignee.
+    pub assignee: Option<Option<&'a str>>,
+}
+
+impl<'a> AssetGuard<'a> {
+    /// No requirement: the plain unguarded write.
+    pub const NONE: AssetGuard<'static> = AssetGuard {
+        match_states: &[],
+        assignee: None,
+    };
+
+    /// The row's `match_state` must be one of `states`.
+    pub fn match_state_in(states: &'a [MatchState]) -> Self {
+        Self {
+            match_states: states,
+            assignee: None,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.match_states.is_empty() && self.assignee.is_none()
+    }
+
+    /// The in-memory twin of the SQL check, for test doubles.
+    pub fn admits(&self, state: MatchState, assignee: Option<&str>) -> bool {
+        (self.match_states.is_empty() || self.match_states.contains(&state))
+            && self.assignee.is_none_or(|want| want == assignee)
+    }
+}
+
 /// Up to `limit` rows starting at `offset`, read through a lister whose every
 /// call is clamped to [`MAX_PAGE_LIMIT`].
 ///
@@ -925,20 +962,21 @@ pub trait AssetRepository: Send + Sync {
 
     /// [`apply_patch_with_event`](Self::apply_patch_with_event), guarded:
     /// the patch and every event land in one transaction **only while the
-    /// row's `match_state` is one of `expected`**. Returns `false`, writing
-    /// nothing, when the row is gone or its state has moved on.
+    /// row still satisfies `guard`**, checked in the `UPDATE` itself. Returns
+    /// `false`, writing nothing, when the row is gone or has moved on.
     ///
     /// This is the compare-and-set that keeps "a human always wins" true under
     /// concurrency. A sync run reads the fleet once and walks it for minutes;
     /// an operator who resolves or ignores a device in that window has made a
-    /// decision the run's snapshot has never seen. An unguarded write from the
-    /// stale snapshot would silently overwrite it. Likewise two console tabs:
-    /// ignoring a device that another tab (or a sync) has just matched must
-    /// not leave a "shared" device with an owner.
-    async fn apply_patch_if_match_state(
+    /// decision the run's snapshot has never seen, and an unguarded write from
+    /// the stale snapshot would silently overwrite it. Likewise two console
+    /// tabs: ignoring a device another tab (or a sync) has just matched must
+    /// not leave a "shared" device with an owner. (`formal/tla/
+    /// DeviceMatchingLadder.tla` is the model; TLC found each of these.)
+    async fn apply_patch_guarded(
         &self,
         id: &str,
-        expected: &[MatchState],
+        guard: &AssetGuard<'_>,
         patch: &AssetPatch,
         events: &[NewAssetEvent],
     ) -> Result<bool>;
@@ -1989,22 +2027,94 @@ impl ContentionShape {
 /// under each strategy, and the conformance test reads each driver's method
 /// body to confirm it really is implemented this way.
 pub const ATOMIC_OPERATIONS: [(&str, AtomicStrategy, ContentionShape); 18] = [
-    ("create_ticket", AtomicStrategy::WriteFirst, ContentionShape::Counter),
-    ("consume_reset_token", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("consume_magic_login_token", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("take_totp_challenge", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("respond_attestation", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("record_csat_score", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("create_csat", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("revoke_badge", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("claim", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("discard_change_set", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("finish_commit", AtomicStrategy::SingleStatement, ContentionShape::Guard),
-    ("claim_for_commit", AtomicStrategy::LockedRead, ContentionShape::Guard),
-    ("rearm_failed_items", AtomicStrategy::WriteFirst, ContentionShape::Guard),
-    ("create_attestation", AtomicStrategy::WriteFirst, ContentionShape::Guard),
-    ("create_repair", AtomicStrategy::WriteFirst, ContentionShape::Guard),
-    ("consume_for_repair", AtomicStrategy::WriteFirst, ContentionShape::Budget),
-    ("create_holding", AtomicStrategy::WriteFirst, ContentionShape::Budget),
-    ("adjust_item_total", AtomicStrategy::WriteFirst, ContentionShape::Budget),
+    (
+        "create_ticket",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Counter,
+    ),
+    (
+        "consume_reset_token",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "consume_magic_login_token",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "take_totp_challenge",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "respond_attestation",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "record_csat_score",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "create_csat",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "revoke_badge",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "claim",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "discard_change_set",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "finish_commit",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "claim_for_commit",
+        AtomicStrategy::LockedRead,
+        ContentionShape::Guard,
+    ),
+    (
+        "rearm_failed_items",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Guard,
+    ),
+    (
+        "create_attestation",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Guard,
+    ),
+    (
+        "create_repair",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Guard,
+    ),
+    (
+        "consume_for_repair",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Budget,
+    ),
+    (
+        "create_holding",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Budget,
+    ),
+    (
+        "adjust_item_total",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Budget,
+    ),
 ];

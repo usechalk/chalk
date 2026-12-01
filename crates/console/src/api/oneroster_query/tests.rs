@@ -114,3 +114,35 @@ fn field_selection_keeps_sourced_id_always() {
     keys.sort();
     assert_eq!(keys, vec!["email", "role", "sourcedId"]);
 }
+
+/// Regression: a non-ASCII character outside quotes panicked the parser
+/// (`&str` sliced inside a multi-byte character), and Unicode lowercasing
+/// shifted byte offsets for characters like `İ`.
+#[test]
+fn non_ascii_filters_parse_instead_of_panicking() {
+    let f = parse_filter("givenName~José and role='student'").unwrap();
+    assert!(matches(&json!({"givenName": "José Luis", "role": "student"}), &f));
+    let f = parse_filter("familyName='İnan' AND role='student'").unwrap();
+    let s = json!({"familyName": "İnan", "role": "student"});
+    assert!(matches(&s, &f));
+    // A non-ASCII field name is refused (fields are ASCII identifiers),
+    // not a panic.
+    assert!(parse_filter("é=1 and İ=2").is_err());
+    assert!(parse_filter("İ~x").is_err());
+}
+
+/// Regression: mixed-type values compared "equal" across types while
+/// ordering within a type -- not a total order, which `sort_by` may panic on.
+#[test]
+fn sorting_mixed_types_is_a_total_order() {
+    let mut items: Vec<Value> = vec![
+        json!({"sourcedId": "s2", "metadata": {"k": "b"}}),
+        json!({"sourcedId": "n2", "metadata": {"k": 2}}),
+        json!({"sourcedId": "s1", "metadata": {"k": "a"}}),
+        json!({"sourcedId": "t", "metadata": {"k": true}}),
+        json!({"sourcedId": "n1", "metadata": {"k": 1}}),
+    ];
+    sort_items(&mut items, "metadata.k", false);
+    let ids: Vec<_> = items.iter().map(|v| v["sourcedId"].clone()).collect();
+    assert_eq!(ids, vec![json!("t"), json!("n1"), json!("n2"), json!("s1"), json!("s2")]);
+}

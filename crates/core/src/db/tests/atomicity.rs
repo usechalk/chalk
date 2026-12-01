@@ -79,7 +79,10 @@ fn every_atomic_operation_is_implemented_as_declared_in_both_drivers() {
                     );
                 }
                 AtomicStrategy::LockedRead => {
-                    assert!(first.starts_with("SELECT"), "{ctx}: first statement `{first}`");
+                    assert!(
+                        first.starts_with("SELECT"),
+                        "{ctx}: first statement `{first}`"
+                    );
                     if driver == "postgres" {
                         assert!(
                             body.contains(".begin()") && first.contains("FOR UPDATE"),
@@ -108,10 +111,7 @@ async fn memory_repo() -> SqliteRepository {
 /// SQLite uses a shared cache whose table locks behave differently from the
 /// file locking production sees.
 async fn file_repo(dir: &tempfile::TempDir) -> Arc<SqliteRepository> {
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("race.db").display()
-    );
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("race.db").display());
     match DatabasePool::new_sqlite(&url).await.unwrap() {
         DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
         DatabasePool::Postgres(_) => unreachable!("tests use sqlite"),
@@ -164,7 +164,10 @@ async fn rearm_refuses_a_set_whose_commit_is_still_running() {
     ));
 
     assert_eq!(repo.rearm_failed_items("cs-live").await.unwrap(), 0);
-    assert_eq!(status_of(&repo, "cs-live").await, ChangeSetStatus::Committing);
+    assert_eq!(
+        status_of(&repo, "cs-live").await,
+        ChangeSetStatus::Committing
+    );
     assert!(
         matches!(
             repo.claim_for_commit("cs-live", "h", 1).await.unwrap(),
@@ -196,7 +199,10 @@ async fn rearm_never_resurrects_a_discarded_set() {
     assert!(repo.discard_change_set("cs-gone").await.unwrap());
 
     assert_eq!(repo.rearm_failed_items("cs-gone").await.unwrap(), 0);
-    assert_eq!(status_of(&repo, "cs-gone").await, ChangeSetStatus::Discarded);
+    assert_eq!(
+        status_of(&repo, "cs-gone").await,
+        ChangeSetStatus::Discarded
+    );
 }
 
 /// `finish_commit` used to stamp `committed` whatever the status, so a slow
@@ -260,7 +266,10 @@ async fn racing_ticket_submissions_get_distinct_numbers() {
         .collect();
     let mut numbers = BTreeSet::new();
     for h in handles {
-        assert!(numbers.insert(h.await.unwrap().unwrap()), "a number was shared");
+        assert!(
+            numbers.insert(h.await.unwrap().unwrap()),
+            "a number was shared"
+        );
     }
     assert_eq!(numbers.len(), 8);
 }
