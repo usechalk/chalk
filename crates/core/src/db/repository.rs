@@ -205,6 +205,21 @@ pub trait AdminAuditRepository: Send + Sync {
 pub trait PasswordRepository: Send + Sync {
     async fn get_password_hash(&self, user_sourced_id: &str) -> Result<Option<String>>;
     async fn set_password_hash(&self, user_sourced_id: &str, hash: &str) -> Result<()>;
+    /// Set the hash only while the user has none (NULL or empty), in one
+    /// conditional write; returns whether it was written. Default-password
+    /// generators use this so a password the user chooses mid-run is not
+    /// overwritten by a decision made before they chose it. SQLite and
+    /// Postgres do it atomically; this default (for test doubles) is the
+    /// unguarded read-then-write it replaces.
+    async fn set_password_hash_if_absent(&self, user_sourced_id: &str, hash: &str) -> Result<bool> {
+        match self.get_password_hash(user_sourced_id).await? {
+            Some(existing) if !existing.is_empty() => Ok(false),
+            _ => {
+                self.set_password_hash(user_sourced_id, hash).await?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -355,6 +370,45 @@ pub trait AdSyncRunRepository: Send + Sync {
     async fn get_ad_sync_run(&self, id: &str) -> Result<Option<AdSyncRun>>;
     async fn get_latest_ad_sync_run(&self) -> Result<Option<AdSyncRun>>;
     async fn list_ad_sync_runs(&self, limit: i64) -> Result<Vec<AdSyncRun>>;
+    /// Start a run unless one is already running (`None` then): first mark
+    /// rows `running` since before `stale_before` as failed (their process
+    /// is gone and they would block every later run), then insert a
+    /// `running` row only if no row is running. SQLite and Postgres make the
+    /// insert one atomic step (formal/tla/DirectorySyncRun.tla); this
+    /// default (for test doubles) is the same check without the atomicity.
+    async fn claim_ad_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AdSyncRun>> {
+        let mut in_flight = false;
+        for run in self.list_ad_sync_runs(100).await? {
+            if run.status != AdSyncRunStatus::Running {
+                continue;
+            }
+            if run.started_at < stale_before {
+                self.update_ad_sync_run(
+                    &run.id,
+                    AdSyncRunStatus::Failed,
+                    run.users_created,
+                    run.users_updated,
+                    run.users_disabled,
+                    run.users_skipped,
+                    run.groups_created,
+                    run.groups_updated,
+                    run.errors,
+                    Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS),
+                )
+                .await?;
+            } else {
+                in_flight = true;
+            }
+        }
+        if in_flight {
+            return Ok(None);
+        }
+        self.create_ad_sync_run(dry_run).await.map(Some)
+    }
 }
 
 #[async_trait]
@@ -382,6 +436,38 @@ pub trait EntraSyncRunRepository: Send + Sync {
     ) -> Result<()>;
     async fn get_latest_entra_sync_run(&self) -> Result<Option<EntraSyncRun>>;
     async fn list_entra_sync_runs(&self, limit: i64) -> Result<Vec<EntraSyncRun>>;
+    /// [`AdSyncRunRepository::claim_ad_sync_run`] for the Entra run table.
+    async fn claim_entra_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<EntraSyncRun>> {
+        let mut in_flight = false;
+        for run in self.list_entra_sync_runs(100).await? {
+            if run.status != EntraRunStatus::Running {
+                continue;
+            }
+            if run.started_at < stale_before {
+                self.update_entra_sync_run(
+                    &run.id,
+                    EntraRunStatus::Failed,
+                    run.users_created,
+                    run.users_updated,
+                    run.users_disabled,
+                    run.users_skipped,
+                    run.errors,
+                    Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS),
+                )
+                .await?;
+            } else {
+                in_flight = true;
+            }
+        }
+        if in_flight {
+            return Ok(None);
+        }
+        self.create_entra_sync_run(dry_run).await.map(Some)
+    }
 }
 
 #[async_trait]

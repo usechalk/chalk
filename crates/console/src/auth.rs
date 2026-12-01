@@ -162,44 +162,89 @@ fn unauthorized_response(reason: &str) -> Response {
 
 /// Extract session token from cookie header.
 fn extract_session_token(req: &Request<Body>) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
-    for cookie in cookie_str.split(';') {
-        let cookie = cookie.trim();
-        if let Some(value) = cookie.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    crate::csrf::csrf_named_cookie(req.headers(), SESSION_COOKIE_NAME)
 }
 
-/// Authentication middleware that checks for valid session cookie.
+/// What a session cookie amounts to on this request.
+enum SessionCheck {
+    /// A live session for an active account, resolved to what it may do.
+    Live(crate::authz::Principal),
+    /// No session: unknown, expired, or naming an account that is disabled
+    /// or gone. Expired and signed-out rows are deleted on the way.
+    Invalid,
+    /// The store could not be read; serve nothing.
+    Unavailable,
+}
+
+/// The single definition of "this token is a live console session", shared
+/// by [`auth_middleware`] and [`admin_principal`] so the two cannot drift.
+async fn check_session(state: &Arc<AppState>, token: &str) -> SessionCheck {
+    use crate::authz::Resolution;
+    let session = match state.repo.get_admin_session(token).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return SessionCheck::Invalid,
+        Err(e) => {
+            warn!("admin session lookup failed: {e}");
+            return SessionCheck::Unavailable;
+        }
+    };
+    if session.expires_at <= Utc::now() {
+        let _ = state.repo.delete_admin_session(token).await;
+        return SessionCheck::Invalid;
+    }
+    match state.resolve_principal(&session.actor()).await {
+        Resolution::Granted(principal) => SessionCheck::Live(principal),
+        // Disabled or removed since sign-in: this session is over now, not
+        // when its 24 hours run out.
+        Resolution::SignedOut => {
+            let _ = state.repo.delete_admin_session(token).await;
+            SessionCheck::Invalid
+        }
+        Resolution::Unavailable => SessionCheck::Unavailable,
+    }
+}
+
+/// The resolved principal behind this request's administrator session, or
+/// `None` without a live one.
+///
+/// For handlers on public paths (`/attachments/`) that must decide for
+/// themselves: a `Some` says who is asking and what they may do; whether
+/// that covers the object is still the handler's question.
+pub async fn admin_principal(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<crate::authz::Principal> {
+    if open_console(state) {
+        return Some(crate::authz::Principal::unrestricted(
+            chalk_core::models::console_user::Actor::shared_admin(),
+        ));
+    }
+    let token = crate::csrf::csrf_named_cookie(headers, SESSION_COOKIE_NAME)?;
+    match check_session(state, &token).await {
+        SessionCheck::Live(principal) => Some(principal),
+        SessionCheck::Invalid | SessionCheck::Unavailable => None,
+    }
+}
+
+/// The OSS local-dev shortcut: no admin password and no magic link means
+/// every request is already the administrator.
+fn open_console(state: &AppState) -> bool {
+    state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled()
+}
+
 /// Whether this request carries a valid administrator session.
 ///
 /// Lives beside [`auth_middleware`] because it must agree with it, including
 /// the local-development shortcut: in a console with no password and no
 /// magic-link, every request is already admin-authenticated, and a handler
 /// that decided otherwise would refuse the operator on their own machine.
+/// A session whose account has since been disabled is not valid.
 pub async fn has_admin_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    if state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled() {
-        return true;
-    }
-    let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let Some(token) = raw
-        .split(';')
-        .map(str::trim)
-        .find_map(|c| c.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")))
-    else {
-        return false;
-    };
-    matches!(
-        state.repo.get_admin_session(token).await,
-        Ok(Some(s)) if s.expires_at > Utc::now()
-    )
+    admin_principal(state, headers).await.is_some()
 }
 
+/// Authentication middleware that checks for a valid session cookie, then
+/// the route's declared permission, before any handler runs.
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -216,7 +261,7 @@ pub async fn auth_middleware(
     // magic-link login not enabled. When magic-link is on (hosted cloud), the
     // session is always enforced — this closes the "no chalk.toml password =>
     // open console" gap for hosted tenants.
-    if state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled() {
+    if open_console(&state) {
         // No session, so no per-person identity: the open console acts as the
         // anonymous administrator, which is what attribution falls back to.
         let actor = chalk_core::models::console_user::Actor::shared_admin();
@@ -227,87 +272,99 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // Check for valid session
-    if let Some(token) = extract_session_token(&req) {
-        if let Ok(Some(session)) = state.repo.get_admin_session(&token).await {
-            if session.expires_at > Utc::now() {
-                let actor = session.actor();
+    let principal = match extract_session_token(&req) {
+        Some(token) => match check_session(&state, &token).await {
+            SessionCheck::Live(principal) => principal,
+            SessionCheck::Invalid => return Redirect::to("/login").into_response(),
+            SessionCheck::Unavailable => return unavailable(),
+        },
+        None => return Redirect::to("/login").into_response(),
+    };
 
-                // Permission enforcement, before the handler runs (GP-2).
-                // Resolved live, not from the session, so a revocation bites
-                // on the next request rather than the next login. The shared
-                // password and magic-link have no console-user row and
-                // resolve to unrestricted, so self-host is unaffected.
-                let principal = state.resolve_principal(&actor).await;
-                let matched = req
-                    .extensions()
-                    .get::<axum::extract::MatchedPath>()
-                    .map(|m| m.as_str().to_owned());
-                use crate::authz::RouteAuthz;
-                match matched
-                    .as_deref()
-                    .and_then(|m| crate::authz::route_authz(req.method(), m))
-                {
-                    Some(RouteAuthz::Public) | Some(RouteAuthz::SelfService) => {}
-                    Some(RouteAuthz::Read(p)) | Some(RouteAuthz::Write(p)) => {
-                        if !principal.allows(p) {
-                            return forbidden("Your account does not have access to this.");
-                        }
-                    }
-                    // FAIL CLOSED: a mutating route nobody declared is a
-                    // route nobody decided about. The lint catches this at
-                    // build time; this catches whatever slips past it.
-                    None if is_mutating(req.method()) => {
-                        return forbidden("This action has no declared permission.");
-                    }
-                    // Undeclared reads stay open — the pre-GP-2 contract —
-                    // and row-level scoping still filters what they show.
-                    None => {}
-                }
+    // Permission enforcement, before the handler runs (GP-2). Resolved live,
+    // not from the session, so a revocation bites on the next request rather
+    // than the next login. The shared password and magic-link have no
+    // console-user row and resolve to unrestricted, so self-host is
+    // unaffected.
+    let matched = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_owned());
+    if let Err(message) = route_gate(req.method(), matched.as_deref(), &principal) {
+        return forbidden(message);
+    }
 
-                // Product analytics (hosted-only): the sink is absent on
-                // self-host, and the event type has no field that could
-                // carry PII — route template + method + role, nothing else.
-                if let Some(sink) = &state.analytics {
-                    if let Some(m) = matched.as_deref() {
-                        sink.capture(chalk_core::analytics::AnalyticsEvent {
-                            name: if is_mutating(req.method()) {
-                                "console_action"
-                            } else {
-                                "console_pageview"
-                            },
-                            route: m.to_string(),
-                            method: req.method().to_string(),
-                            role: actor.role.as_str().to_string(),
-                        });
-                    }
-                }
-
-                // Hand the handler the identity captured at login, so audit
-                // events and ticket comments name a real person, plus the
-                // resolved principal for row-level scope decisions.
-                let mut req = req;
-                req.extensions_mut().insert(principal);
-                req.extensions_mut().insert(actor);
-                return next.run(req).await;
-            }
-            // Expired session - clean it up
-            let _ = state.repo.delete_admin_session(&token).await;
+    // Product analytics (hosted-only): the sink is absent on self-host, and
+    // the event type has no field that could carry PII — route template +
+    // method + role, nothing else.
+    if let Some(sink) = &state.analytics {
+        if let Some(m) = matched.as_deref() {
+            sink.capture(chalk_core::analytics::AnalyticsEvent {
+                name: if is_mutating(req.method()) {
+                    "console_action"
+                } else {
+                    "console_pageview"
+                },
+                route: m.to_string(),
+                method: req.method().to_string(),
+                role: principal.actor.role.as_str().to_string(),
+            });
         }
     }
 
-    // Redirect to login
-    Redirect::to("/login").into_response()
+    // Hand the handler the identity (with its live role), so audit events
+    // and ticket comments name a real person, plus the resolved principal
+    // for row-level scope decisions.
+    let actor = principal.actor.clone();
+    let mut req = req;
+    req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(actor);
+    next.run(req).await
 }
 
-/// A method that changes state. GET/HEAD/OPTIONS are reads; everything else a
-/// read-only account is refused.
-fn is_mutating(method: &axum::http::Method) -> bool {
-    !matches!(
-        *method,
-        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-    )
+/// The route gate: may this principal reach the handler for this matched
+/// route? `Err` carries the refusal message. Pure, so the decision table is
+/// unit-tested and checked against `ConsoleAuthorization`'s `Allowed`.
+fn route_gate(
+    method: &axum::http::Method,
+    matched: Option<&str>,
+    principal: &crate::authz::Principal,
+) -> Result<(), &'static str> {
+    use crate::authz::RouteAuthz;
+    match matched.and_then(|m| crate::authz::route_authz(method, m)) {
+        Some(RouteAuthz::Public) | Some(RouteAuthz::SelfService) => Ok(()),
+        Some(RouteAuthz::Read(p)) | Some(RouteAuthz::Write(p)) => {
+            if principal.allows(p) {
+                Ok(())
+            } else {
+                Err("Your account does not have access to this.")
+            }
+        }
+        // FAIL CLOSED: a mutating route nobody declared is a route nobody
+        // decided about. The lint catches this at build time; this catches
+        // whatever slips past it.
+        None if is_mutating(method) => Err("This action has no declared permission."),
+        // Undeclared reads stay open — the pre-GP-2 contract — and row-level
+        // scoping still filters what they show.
+        None => Ok(()),
+    }
 }
+
+/// `503` when the account behind a session cannot be read: we cannot tell an
+/// active account from a disabled one, so nothing is served.
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Html(
+            "<!doctype html><meta charset=utf-8><title>Try again</title>\
+             <p>The console could not check your account just now. Try again in a moment.</p>"
+                .to_string(),
+        ),
+    )
+        .into_response()
+}
+
+use crate::authz::is_mutating;
 
 /// `message` is always a fixed literal from this module, so it needs no
 /// escaping. Kept as a parameter only so the two call sites read clearly.
