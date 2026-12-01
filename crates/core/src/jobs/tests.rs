@@ -10,8 +10,8 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::db::sqlite::SqliteRepository;
-use crate::db::DatabasePool;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
 use chalk_model::error::ChalkError;
 use chalk_model::models::job::NewJob;
 

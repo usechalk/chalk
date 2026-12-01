@@ -15,7 +15,7 @@
 (* count as listed), and the repository's claim_roster_records (one        *)
 (* transaction) and mark_absent_records (one locked-read transaction:     *)
 (* read the active rows of the source, apply the guard, mark) in          *)
-(* crates/core/src/db/sqlite.rs and postgres.rs; and the callers: `chalk *)
+(* crates/db/src/db/sqlite.rs and postgres.rs; and the callers: `chalk *)
 (* sync` and `chalk import` (and their --dry-run previews), and the       *)
 (* console's "Sync now" (run_admin_console_sync).                         *)
 (*                                                                         *)
@@ -43,8 +43,8 @@
 \* @covers crates/core/src/connectors/mod.rs
 \* @covers crates/core/src/oneroster_csv/reader.rs
 \* @covers crates/model/src/repository.rs
-\* @covers crates/core/src/db/sqlite.rs
-\* @covers crates/core/src/db/postgres.rs
+\* @covers crates/db/src/db/sqlite.rs
+\* @covers crates/db/src/db/postgres.rs
 \* @covers crates/cli/src/commands/sync.rs
 \* @covers crates/cli/src/commands/import.rs
 \* @covers crates/console/src/lib.rs

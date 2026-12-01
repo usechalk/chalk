@@ -2,17 +2,17 @@
 //! Postgres (testcontainer) producing matching results. `#[ignore]` because
 //! the Postgres half needs Docker — run with `cargo test -- --ignored`.
 
-use chalk_core::db::postgres::PostgresRepository;
-use chalk_core::db::repository::{ChalkRepository, TicketRepository, UserRepository};
-use chalk_core::db::sqlite::SqliteRepository;
-use chalk_core::db::DatabasePool;
-use chalk_core::models::common::{OrgType, RoleType, Status};
-use chalk_core::models::org::Org;
-use chalk_core::models::sync::UserFilter;
-use chalk_core::models::ticket::{
+use chalk_db::db::postgres::PostgresRepository;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
+use chalk_model::models::common::{OrgType, RoleType, Status};
+use chalk_model::models::org::Org;
+use chalk_model::models::sync::UserFilter;
+use chalk_model::models::ticket::{
     NewTicketComment, Ticket, TicketFilter, TicketScope, TicketStatus,
 };
-use chalk_core::models::user::User;
+use chalk_model::models::user::User;
+use chalk_model::repository::{ChalkRepository, TicketRepository, UserRepository};
 use chrono::Utc;
 use std::sync::Arc;
 use testcontainers_modules::postgres::Postgres;
@@ -160,23 +160,23 @@ async fn parity_sqlite_vs_postgres() {
 //     leave the asset and the item untouched.
 // ===========================================================================
 
-use chalk_core::db::repository::{
-    AssetEventRepository, AssetRepository, ChangeSetRepository, DeviceConfigRecord,
-    GoogleDeviceSyncRepository, JobRepository, OrgRepository, TenantConfigRepo,
-};
-use chalk_core::models::asset::{
+use chalk_model::models::asset::{
     ActorKind, Asset, AssetEventFilter, AssetEventType, AssetFilter, AssetPatch, AssetSort,
     AssetSource, AssetStatus, MatchState, NewAssetEvent, Patch,
 };
-use chalk_core::models::change_set::{
+use chalk_model::models::change_set::{
     ChangeSet, ChangeSetItemStatus, ChangeSetKind, ChangeSetOp, ChangeSetProgress, CommitClaim,
     NewChangeSetItem, RemoteTarget,
 };
-use chalk_core::models::device_sync::{
+use chalk_model::models::device_sync::{
     DeviceSyncCounters, DeviceSyncMode, DeviceSyncRun, DeviceSyncRunStatus,
 };
-use chalk_core::models::job::{JobKind, JobStatus, NewJob};
-use chalk_core::models::page::{Page, PageRequest, SortDirection};
+use chalk_model::models::job::{JobKind, JobStatus, NewJob};
+use chalk_model::models::page::{Page, PageRequest, SortDirection};
+use chalk_model::repository::{
+    AssetEventRepository, AssetRepository, ChangeSetRepository, DeviceConfigRecord,
+    GoogleDeviceSyncRepository, JobRepository, OrgRepository, TenantConfigRepo,
+};
 use chrono::{DateTime, Duration, TimeZone};
 
 /// A counter value that a 32-bit bind would silently truncate.
@@ -987,7 +987,7 @@ where
         author_email: Some("parent@example.org".into()),
         body: "sent by email".into(),
         is_internal: false,
-        source: chalk_core::models::ticket::TicketSource::Email,
+        source: chalk_model::models::ticket::TicketSource::Email,
         email_message_id: Some("mail-abc@example.org".into()),
     })
     .await
@@ -1336,8 +1336,8 @@ async fn parity_devices_sqlite_vs_postgres() {
 /// store and clear `status_reason` the same way.
 async fn exercise_google_sync_state(
     repo: Arc<dyn ChalkRepository>,
-) -> Vec<chalk_core::models::google_sync::GoogleSyncUserState> {
-    use chalk_core::models::google_sync::{GoogleSyncStatus, GoogleSyncUserState};
+) -> Vec<chalk_model::models::google_sync::GoogleSyncUserState> {
+    use chalk_model::models::google_sync::{GoogleSyncStatus, GoogleSyncUserState};
     repo.upsert_org(&sample_org()).await.unwrap();
     repo.upsert_user(&sample_user()).await.unwrap();
     let at = fixed_ts();
@@ -1409,11 +1409,11 @@ async fn exercise_absences(
     repo: Arc<dyn ChalkRepository>,
 ) -> (
     Vec<Vec<(String, Status)>>,
-    Vec<chalk_core::models::sync::AbsenceSweep>,
+    Vec<chalk_model::models::sync::AbsenceSweep>,
     Option<String>,
 ) {
-    use chalk_core::models::sync::AbsenceRequest;
-    use chalk_core::webhooks::models::EntityType;
+    use chalk_model::models::sync::AbsenceRequest;
+    use chalk_model::webhooks::models::EntityType;
     use std::collections::HashSet;
 
     repo.upsert_org(&sample_org()).await.unwrap();

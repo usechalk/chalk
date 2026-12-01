@@ -54,16 +54,24 @@
         }
       ]
     },
-    "chalk-core": {
-      "root": "crates/core",
-      "description": "Domain core: the repository ports' SQLite/Postgres implementations, SIS connectors, and the domain services every other crate builds on; re-exports chalk-model under its historical paths.",
-      "tags": ["layer:domain"],
+    "chalk-db": {
+      "root": "crates/db",
+      "description": "Persistence: pool setup, migrations, secret sealing, and the SQLite/Postgres implementations of chalk-model's repository ports.",
+      "tags": ["layer:domain", "domain:persistence"],
       "modules": {
-        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations and chalk-model re-exports only."},
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
         "db": {
           "tags": ["tier:persistence"],
-          "description": "Pool setup, SQLite/Postgres repository implementations, secret sealing."
-        },
+          "description": "Pool setup, SQLite/Postgres repository implementations, secret sealing; re-exports chalk-model's repository as db::repository."
+        }
+      }
+    },
+    "chalk-core": {
+      "root": "crates/core",
+      "description": "Domain core: SIS connectors and the domain services every other crate builds on; re-exports chalk-model and chalk-db under their historical paths.",
+      "tags": ["layer:domain"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations and chalk-model / chalk-db re-exports only."},
         "connectors": {
           "tags": ["tier:connector"],
           "description": "SIS connectors (PowerSchool, Infinite Campus, Skyward, OneRoster API/CSV)."
@@ -88,20 +96,14 @@
       },
       "moduleConstraints": [
         {
-          "sourceTag": "tier:persistence",
-          "onlyDependOnModulesWithTags": ["tier:persistence"],
-          "bannedExternalImports": ["reqwest", "lettre"],
-          "description": "Persistence makes no network calls."
-        },
-        {
           "sourceTag": "tier:connector",
           "onlyDependOnModulesWithTags": ["tier:connector"],
-          "bannedExternalImports": ["sqlx", "lettre"]
+          "bannedExternalImports": ["sqlx", "lettre", "chalk-db"]
         },
         {
           "sourceTag": "tier:service",
           "onlyDependOnModulesWithTags": ["tier:connector", "tier:service"],
-          "bannedExternalImports": ["sqlx", "lettre"],
+          "bannedExternalImports": ["sqlx", "lettre", "chalk-db"],
           "description": "Services reach storage through chalk-model's repository ports and mail through mail::Notifier."
         }
       ]
@@ -391,6 +393,12 @@
       "sourceTag": "domain:model",
       "onlyDependOnLibsWithTags": ["layer:foundation"],
       "description": "The model is the bottom of the domain: it depends on no other domain crate, so an edit above it never rebuilds it."
+    },
+    {
+      "sourceTag": "domain:persistence",
+      "onlyDependOnLibsWithTags": ["domain:model", "layer:foundation"],
+      "bannedExternalImports": ["reqwest", "lettre"],
+      "description": "Persistence implements the model's ports and makes no network calls."
     },
     {
       "sourceTag": "layer:foundation",

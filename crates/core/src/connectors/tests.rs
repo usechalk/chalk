@@ -278,12 +278,13 @@ fn without_users_withholds_what_it_drops() {
 async fn per_provider_token_urls_round_trip_and_build_connectors() {
     use chalk_model::repository::TenantConfigRepo;
 
-    let crate::db::DatabasePool::Sqlite(pool) =
-        crate::db::DatabasePool::new_sqlite_memory().await.unwrap()
+    let chalk_db::db::DatabasePool::Sqlite(pool) = chalk_db::db::DatabasePool::new_sqlite_memory()
+        .await
+        .unwrap()
     else {
         unreachable!("an in-memory pool is SQLite")
     };
-    let repo = crate::db::sqlite::SqliteRepository::new(pool);
+    let repo = chalk_db::db::sqlite::SqliteRepository::new(pool);
     let record = chalk_model::repository::SisConfigRecord {
         enabled: true,
         provider: Some("skyward".into()),

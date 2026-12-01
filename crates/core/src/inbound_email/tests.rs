@@ -8,8 +8,8 @@
 use super::providers::{clean_message_id, parser_for, GenericInbound, PostmarkInbound};
 use super::*;
 
-use crate::db::sqlite::SqliteRepository;
-use crate::db::DatabasePool;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
 use chalk_model::config::HelpdeskConfig;
 use chalk_model::models::common::{RoleType, Status};
 use chalk_model::repository::{TicketRepository, UserRepository};

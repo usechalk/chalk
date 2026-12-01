@@ -616,8 +616,8 @@ pub fn next_retry_at(attempt: i32) -> chrono::DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::sqlite::SqliteRepository;
-    use crate::db::DatabasePool;
+    use chalk_db::db::sqlite::SqliteRepository;
+    use chalk_db::db::DatabasePool;
     use chalk_model::repository::{WebhookDeliveryRepository, WebhookEndpointRepository};
     use chalk_model::webhooks::models::{
         ChangeAction, EntityChange, EntityType, WebhookMode, WebhookScoping, WebhookSecurityMode,

@@ -7,8 +7,8 @@
 
 use super::*;
 
-use crate::db::sqlite::SqliteRepository;
-use crate::db::DatabasePool;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
 use chalk_model::models::asset::{AssetEventFilter, AssetSort};
 use chalk_model::models::change_set::ChangeSetStatus;
 use chalk_model::models::common::{OrgType, RoleType, Status};

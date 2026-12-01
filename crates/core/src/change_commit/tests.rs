@@ -7,9 +7,9 @@
 use super::*;
 
 use crate::change_plan::{plan_change, PlannedChange};
-use crate::db::sqlite::SqliteRepository;
-use crate::db::DatabasePool;
 use crate::remote_write::{RemoteOutcome, RemoteResult, RemoteWriter};
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
 use chalk_model::models::asset::{Asset, AssetEventFilter, AssetEventType, AssetFilter, AssetSort};
 use chalk_model::models::change_set::ChangeSetStatus;
 use chalk_model::models::common::{OrgType, RoleType, Status};

@@ -656,6 +656,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "base64 0.23.1",
+ "chalk-db",
  "chalk-formal",
  "chalk-model",
  "chrono",
@@ -672,8 +673,6 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "testcontainers",
- "testcontainers-modules",
  "thiserror",
  "tokio",
  "toml",
@@ -681,6 +680,25 @@ dependencies = [
  "urlencoding",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "chalk-db"
+version = "1.48.0"
+dependencies = [
+ "async-trait",
+ "chalk-formal",
+ "chalk-model",
+ "chrono",
+ "futures-util",
+ "hex",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "testcontainers-modules",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

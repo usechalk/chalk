@@ -13,8 +13,8 @@ use super::*;
 
 use crate::asset_csv;
 use crate::change_commit::commit_change_set;
-use crate::db::sqlite::SqliteRepository;
-use crate::db::DatabasePool;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
 use chalk_model::models::asset::{AssetEventFilter, AssetStatus, AssetType};
 use chalk_model::models::change_set::ChangeSetItemStatus;
 use chalk_model::models::page::PageRequest;

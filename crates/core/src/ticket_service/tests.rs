@@ -9,8 +9,8 @@ use super::*;
 
 use chrono::TimeZone;
 
-use crate::db::sqlite::SqliteRepository;
-use crate::db::DatabasePool;
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
 use chalk_model::models::asset::Asset;
 use chalk_model::models::common::{OrgType, RoleType, Status};
 use chalk_model::models::org::Org;

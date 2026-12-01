@@ -15,7 +15,7 @@ description: Add a database migration — paired SQLite/Postgres files, registra
    test `sqlite_migrations_have_no_semicolons_in_comments` fails the suite;
    it has caught this four separate times. Write comments without them, use
    `--` dashes for punctuation.
-3. **Register in BOTH arms** of `crates/core/src/db/mod.rs`: the postgres
+3. **Register in BOTH arms** of `crates/db/src/db/mod.rs`: the postgres
    list uses the bare name (`"0NN_name"`), the sqlite list keeps the suffix
    (`"0NN_name.sql"`). The migration-count guard tests fail if one arm is
    missing.

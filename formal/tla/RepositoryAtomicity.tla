@@ -5,7 +5,7 @@
 (*                                                                         *)
 (* Models: crates/model/src/repository.rs (the contracts, and the       *)
 (* ATOMIC_OPERATIONS table naming each operation's implementation          *)
-(* strategy), crates/core/src/db/sqlite.rs and crates/core/src/db/         *)
+(* strategy), crates/db/src/db/sqlite.rs and crates/db/src/db/         *)
 (* postgres.rs (the implementations).                                      *)
 (*                                                                         *)
 (* Isolation, as the drivers really provide it:                            *)
@@ -34,8 +34,8 @@
 (* discarded; every request finishes.                                      *)
 (***************************************************************************)
 \* @covers crates/model/src/repository.rs
-\* @covers crates/core/src/db/sqlite.rs
-\* @covers crates/core/src/db/postgres.rs
+\* @covers crates/db/src/db/sqlite.rs
+\* @covers crates/db/src/db/postgres.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

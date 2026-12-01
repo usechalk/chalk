@@ -542,9 +542,9 @@ impl<R: ChalkRepository> SyncEngine<R> {
 mod tests {
     use super::*;
     use crate::connectors::{SnapshotScope, SyncPayload};
-    use crate::db::sqlite::SqliteRepository;
-    use crate::db::DatabasePool;
     use async_trait::async_trait;
+    use chalk_db::db::sqlite::SqliteRepository;
+    use chalk_db::db::DatabasePool;
     use chalk_model::error::ChalkError;
     use chalk_model::models::{
         academic_session::AcademicSession,

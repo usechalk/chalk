@@ -3,7 +3,7 @@
 (* SQLite and Postgres implement the same repository: the same operation   *)
 (* sequence must leave the same observable state on both.                  *)
 (*                                                                         *)
-(* Models: crates/core/src/db/sqlite.rs and crates/core/src/db/postgres.rs *)
+(* Models: crates/db/src/db/sqlite.rs and crates/db/src/db/postgres.rs *)
 (* where their SQL dialects differ in meaning, not just spelling:          *)
 (*  1. Upserts. Postgres `INSERT ... ON CONFLICT (pk) DO UPDATE` updates   *)
 (*     the row in place. SQLite `INSERT OR REPLACE` DELETES the old row    *)
@@ -25,8 +25,8 @@
 (* the same dependents and the same success/failure; every expiry or       *)
 (* retry comparison SQLite makes agrees with the instant comparison.       *)
 (***************************************************************************)
-\* @covers crates/core/src/db/sqlite.rs
-\* @covers crates/core/src/db/postgres.rs
+\* @covers crates/db/src/db/sqlite.rs
+\* @covers crates/db/src/db/postgres.rs
 EXTENDS Naturals
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

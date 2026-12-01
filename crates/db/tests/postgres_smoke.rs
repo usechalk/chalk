@@ -5,14 +5,14 @@
 //! runs migrations into each, inserts a user into A, asserts B sees zero.
 //! This validates schema-level isolation for the OSS Postgres path.
 
-use chalk_core::config::is_valid_pg_schema;
-use chalk_core::db::postgres::PostgresRepository;
-use chalk_core::db::repository::{OrgRepository, UserRepository};
-use chalk_core::db::DatabasePool;
-use chalk_core::models::common::{OrgType, RoleType, Status};
-use chalk_core::models::org::Org;
-use chalk_core::models::sync::UserFilter;
-use chalk_core::models::user::User;
+use chalk_db::db::postgres::PostgresRepository;
+use chalk_db::db::DatabasePool;
+use chalk_model::config::is_valid_pg_schema;
+use chalk_model::models::common::{OrgType, RoleType, Status};
+use chalk_model::models::org::Org;
+use chalk_model::models::sync::UserFilter;
+use chalk_model::models::user::User;
+use chalk_model::repository::{OrgRepository, UserRepository};
 use chrono::Utc;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -149,7 +149,7 @@ async fn concurrent_migrations_serialize() {
     // `futures::future::join_all` rather than `tokio::spawn` because the sqlx
     // pool's HRTB-bound futures don't satisfy the `'static + Send` bound that
     // `tokio::spawn` requires when borrowing `&str` arguments.
-    async fn migrate_once(url: String, schema: String) -> chalk_core::error::Result<()> {
+    async fn migrate_once(url: String, schema: String) -> chalk_model::error::Result<()> {
         let pool = DatabasePool::new_postgres(&url, &schema).await?;
         pool.run_migrations_postgres(&schema).await
     }
