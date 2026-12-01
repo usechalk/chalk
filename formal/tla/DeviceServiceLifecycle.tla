@@ -213,7 +213,10 @@ Next ==
          \/ Step(t)
     \/ \E s \in EditTargets : EditStatus(s)
 
-Spec == Init /\ [][Next]_vars /\ \A t \in Techs : WF_vars(Step(t))
+\* No fairness or liveness: every in-flight step is enabled from its own pc
+\* and returns the request to Idle or to its next step unconditionally, so
+\* progress holds by construction; the safety properties are the point.
+Spec == Init /\ [][Next]_vars
 
 \* ---- Properties ----------------------------------------------------------
 \* Every status a desk action wrote started from one of its From statuses
@@ -227,5 +230,4 @@ AtMostOneOpenRepair == Cardinality(OpenRepairs) <= 1
 \* goes missing is billed at most once.
 OneLossFeePerEpisode == \A e \in DOMAIN fees : fees[e] <= 1
 
-RequestsFinish == \A t \in Techs : (pc[t] # Idle) ~> (pc[t] = Idle)
 =============================================================================

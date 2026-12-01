@@ -97,7 +97,6 @@ RunRecord == [phase: {"off", "fetching", "ingesting"},
               prior: 0..MaxStamp,   \* prior.last_full_sync_at, read at start
               dry: BOOLEAN,
               status: {"none"} \cup RunStatuses,
-              page: 0..NumPages,    \* page being ingested
               lastPage: 0..NumPages]
 
 TypeOK ==
@@ -119,7 +118,7 @@ Init ==
     /\ rs = [r \in Runs |-> [phase |-> "off", walk |-> "walking", token |-> NoToken,
                              tokStale |-> FALSE, resume |-> NoToken,
                              resumeStale |-> FALSE, prior |-> 0, dry |-> FALSE,
-                             status |-> "none", page |-> 0, lastPage |-> 0]]
+                             status |-> "none", lastPage |-> 0]]
 
 \* The cursor upsert. last_full_sync_at keeps the GREATEST of stored and
 \* written (COALESCE(MAX(..)) on SQLite, GREATEST on Postgres): a run that
@@ -139,15 +138,14 @@ Start(r, dry) ==
                  token |-> cursor.token, tokStale |-> cursorStale,
                  resume |-> cursor.token, resumeStale |-> cursorStale,
                  prior |-> cursor.lastFull, dry |-> dry, status |-> "running",
-                 page |-> 0, lastPage |-> 0]]
+                 lastPage |-> 0]]
     /\ UNCHANGED <<cursor, cursorStale, failures, expiries, crashes, clock>>
 
 \* list_devices succeeds: Google honours the token (and no failure is drawn).
 FetchOk(r) ==
     /\ rs[r].phase = "fetching"
     /\ ~(rs[r].token # NoToken /\ rs[r].tokStale)
-    /\ rs' = [rs EXCEPT ![r].phase = "ingesting", ![r].page = PageFor(rs[r].token),
-                        ![r].walk = "walking"]
+    /\ rs' = [rs EXCEPT ![r].phase = "ingesting", ![r].walk = "walking"]
     /\ UNCHANGED <<cursor, cursorStale, failures, expiries, crashes, clock>>
 
 \* list_devices fails: an expired token (every time), or a transient failure.
@@ -175,7 +173,8 @@ FetchFail(r) ==
 \* Every device on the page ingested; persist the cursor; finish if last.
 IngestOk(r) ==
     LET run  == rs[r]
-        nxt  == NextToken(run.page)
+        page == PageFor(run.token)   \* the token is not advanced until ingested
+        nxt  == NextToken(page)
         last == nxt = NoToken
         stamp == Min(clock + 1, MaxStamp)
     IN
@@ -186,7 +185,7 @@ IngestOk(r) ==
                       IF last THEN stamp ELSE run.prior, FALSE)
             /\ clock' = IF last THEN stamp ELSE clock
     /\ rs' = [rs EXCEPT ![r].token = nxt, ![r].tokStale = FALSE,
-                        ![r].lastPage = run.page,
+                        ![r].lastPage = page,
                         ![r].phase = IF last THEN "off" ELSE "fetching",
                         ![r].status = IF last THEN "succeeded" ELSE "running"]
     /\ UNCHANGED <<failures, expiries, crashes>>
