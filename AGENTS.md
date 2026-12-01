@@ -38,6 +38,47 @@
    that on its own. New lints should arrive in a reviewed commit, never as a
    surprise failure on someone else's PR.
 
+## Formal Verification (TLA+) is required
+ - **Every behavioural change ships with its TLA+ spec.** All shipped code is
+   modelled in `formal/tla/` (conventions: `formal/README.md`, how-to: the
+   `formal-spec` skill). A new feature, a new module, or a change to how an
+   existing one behaves is not done until its spec is written or updated,
+   model-checks clean, and a conformance test ties it to the code.
+ - Three guards enforce this, so none of it depends on remembering:
+   `scripts/formal-coverage-lint.sh` fails on any `.rs` file under
+   `crates/*/src` that no spec claims with `\* @covers` (the list is derived
+   from the tree); `scripts/tla-check.sh` fails on any TLC violation; and the
+   `chalk_formal::Spec::load` conformance tests in `cargo test` fail when a
+   spec's states, transitions or limits disagree with the code.
+ - **Write the spec first for anything with state or concurrency.** Model the
+   change, let TLC find the interleaving you did not think of, then write the
+   code. A counterexample costs minutes in TLC and an incident in production.
+ - **Never weaken an invariant to get green.** If TLC finds a counterexample
+   the code also exhibits, that is a bug: fix the code, add a regression unit
+   test, keep the invariant.
+ - Run `scripts/formal-coverage-lint.sh && scripts/tla-check.sh` before
+   pushing, next to clippy and fmt. Needs Java 11+.
+
+## Architecture is declared and enforced (`architecture.json`)
+ - `architecture.json` is the map of the workspace, in Nx's vocabulary: every
+   crate is a project with tags (`layer:app` → `layer:interface` →
+   `layer:integration` → `layer:domain` → `layer:foundation`), every top-level
+   module of every crate is declared with tier/scope tags, and
+   `depConstraints` / `moduleConstraints` say who may depend on whom, plus
+   `bannedExternalImports` (no web framework in the domain, sqlx only in
+   persistence, and so on).
+ - `scripts/architecture-lint.sh` derives the crates from `cargo metadata`
+   and the module graph from the source and templates. It fails on any crate
+   or module that isn't declared, any declaration that no longer exists, any
+   forbidden edge, and any cycle. `--graph [crate]` prints the derived graph.
+ - **A new crate or module is declared in the same change that adds it**,
+   with tags that say where it sits. If it doesn't fit an existing tier or
+   scope, that is a design conversation, not a reason to widen a rule.
+ - `exceptions` is a ratchet. Each entry needs a reason that names the
+   refactor that removes it. An exception that is no longer needed fails the
+   lint as stale, so the list can only shrink. Never add one to get green
+   without that reason.
+
  ## Code Quality
  - Always unit test code that we write ALWAYS.
  - Always ensure the code is linted and or type checked

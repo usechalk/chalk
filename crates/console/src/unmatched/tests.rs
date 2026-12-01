@@ -25,7 +25,7 @@ use chalk_core::db::repository::{
 };
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
-use chalk_core::models::asset::{Asset, AssetEventFilter, AssetStatus};
+use chalk_core::models::asset::{ActorKind, Asset, AssetEventFilter, AssetStatus};
 use chalk_core::models::common::{OrgType, RoleType, Status};
 use chalk_core::models::org::Org;
 use chalk_core::models::page::PageRequest;
@@ -463,11 +463,17 @@ fn the_bulk_body_parser_handles_repeated_keys_and_encoding() {
 /// believe a fleet is tidier than it is.
 #[test]
 fn bulk_summary_states_the_parts_that_did_not_work() {
-    let clean = bulk_summary(3, 0, 0);
+    let tally = |ignored, missing, failed| BulkTally {
+        ignored,
+        missing,
+        decided: 0,
+        failed,
+    };
+    let clean = bulk_summary(&tally(3, 0, 0));
     assert!(clean.contains('3'));
     assert!(!clean.contains("could not"));
 
-    let messy = bulk_summary(2, 1, 4);
+    let messy = bulk_summary(&tally(2, 1, 4));
     assert!(messy.contains('2'));
     assert!(
         messy.contains('1') && messy.contains('4'),
@@ -475,7 +481,7 @@ fn bulk_summary_states_the_parts_that_did_not_work() {
     );
 
     assert!(
-        bulk_summary(1, 0, 0).contains("1 device"),
+        bulk_summary(&tally(1, 0, 0)).contains("1 device"),
         "singular, not '1 devices'"
     );
 }
@@ -788,4 +794,421 @@ fn flash_values_are_bounded_and_stripped() {
     );
 
     assert_eq!(take_flash(&HeaderMap::new()), "");
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency and the site boundary (formal/tla/DeviceMatchingLadder.tla,
+// formal/tla/DeviceInventoryScope.tla)
+// ---------------------------------------------------------------------------
+
+/// Regression (DeviceMatchingLadder, OwnerMatchesState): an ignore from a
+/// page loaded before a sync matched the device used to mark it "shared"
+/// with its new owner still attached, under an audit row claiming it had
+/// been unmatched. The ignore is now refused and nothing is written.
+#[tokio::test]
+async fn an_ignore_from_a_stale_page_does_not_touch_a_matched_device() {
+    let f = fixture().await;
+    seed_base(&f).await;
+    let mut d = device("a", MatchState::Matched, Some("jane.doe@example.edu"));
+    d.assigned_user_sourced_id = Some("u-1".into());
+    f.repo.create_asset(&d).await.unwrap();
+
+    post(
+        f.state.clone(),
+        "/devices/a/ignore",
+        "back=/devices/unmatched",
+    )
+    .await;
+    let a = f.repo.get_asset("a").await.unwrap().unwrap();
+    assert_eq!(a.match_state, MatchState::Matched);
+    assert_eq!(a.assigned_user_sourced_id.as_deref(), Some("u-1"));
+    let events = f
+        .repo
+        .list_events(&AssetEventFilter::for_asset("a"), PageRequest::new(10, 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        events.total, 0,
+        "no audit row for a change that did not happen"
+    );
+}
+
+/// Regression (HumanDecisionIsFinal): a second tab's resolve used to replace
+/// the first tab's decision silently.
+#[tokio::test]
+async fn a_second_tab_cannot_silently_replace_a_decision() {
+    let f = fixture().await;
+    seed_base(&f).await;
+    f.repo
+        .upsert_user(&user("u-2", "John", "Roe"))
+        .await
+        .unwrap();
+    f.repo
+        .create_asset(&device("a", MatchState::Unmatched, None))
+        .await
+        .unwrap();
+
+    post(
+        f.state.clone(),
+        "/devices/a/resolve",
+        "user=u-1&back=/devices/unmatched",
+    )
+    .await;
+    post(
+        f.state.clone(),
+        "/devices/a/resolve",
+        "user=u-2&back=/devices/unmatched",
+    )
+    .await;
+    let a = f.repo.get_asset("a").await.unwrap().unwrap();
+    assert_eq!(a.assigned_user_sourced_id.as_deref(), Some("u-1"));
+    assert_eq!(a.match_state, MatchState::Manual);
+
+    // Ignoring it from a stale page is refused too.
+    post(
+        f.state.clone(),
+        "/devices/a/ignore",
+        "back=/devices/unmatched",
+    )
+    .await;
+    let a = f.repo.get_asset("a").await.unwrap().unwrap();
+    assert_eq!(a.match_state, MatchState::Manual);
+}
+
+/// A device a sync matched is still the operator's to resolve: a human
+/// outranks a rule.
+#[tokio::test]
+async fn resolving_overrides_an_automatic_match() {
+    let f = fixture().await;
+    seed_base(&f).await;
+    let mut d = device("a", MatchState::Matched, None);
+    d.assigned_user_sourced_id = Some("u-1".into());
+    f.repo.create_asset(&d).await.unwrap();
+    f.repo
+        .upsert_user(&user("u-2", "John", "Roe"))
+        .await
+        .unwrap();
+    post(
+        f.state.clone(),
+        "/devices/a/resolve",
+        "user=u-2&back=/devices/unmatched",
+    )
+    .await;
+    let a = f.repo.get_asset("a").await.unwrap().unwrap();
+    assert_eq!(a.assigned_user_sourced_id.as_deref(), Some("u-2"));
+    assert_eq!(a.match_state, MatchState::Manual);
+}
+
+#[test]
+fn bulk_summary_reports_devices_decided_meanwhile() {
+    let text = bulk_summary(&BulkTally {
+        ignored: 2,
+        missing: 0,
+        decided: 1,
+        failed: 0,
+    });
+    assert!(text.contains("Marked 2 devices"), "{text}");
+    assert!(text.contains("1 had been decided about"), "{text}");
+}
+
+#[test]
+fn conforms_to_tla_device_matching_ladder_queue_guards() {
+    let spec = chalk_formal::Spec::load("DeviceMatchingLadder");
+    spec.assert_strings("ResolvableFrom", RESOLVABLE_FROM.iter().map(|s| s.as_str()));
+    spec.assert_strings("IgnorableFrom", IGNORABLE_FROM.iter().map(|s| s.as_str()));
+}
+
+/// A wired console with a password set, a technician granted `org-a` only,
+/// and devices in `org-a` (`d-in`), `org-b` (`d-out`) and no school
+/// (`d-pool`), each unmatched with one history row.
+struct ScopedFx {
+    state: Arc<AppState>,
+    repo: Arc<SqliteRepository>,
+    token: String,
+}
+
+async fn scoped_fixture() -> ScopedFx {
+    use chalk_core::db::repository::{
+        AdminSessionRepository, ConsoleUserRepository, PermissionSetRepository,
+    };
+    use chalk_core::models::audit::AdminSession;
+    use chalk_core::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+    use chalk_core::models::permission::ConsoleAuthz;
+
+    let repo = match DatabasePool::new_sqlite_memory().await.unwrap() {
+        DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+        DatabasePool::Postgres(_) => unreachable!(),
+    };
+    let mut config = crate::tests::default_config();
+    config.chalk.admin_password_hash = Some(crate::auth::hash_password("unused").unwrap());
+    let state = Arc::new(crate::tests::wire_all(repo.clone(), config));
+
+    for (sid, name) in [("org-a", "Alpha High"), ("org-b", "Beta Middle")] {
+        repo.upsert_org(&org(sid, name)).await.unwrap();
+    }
+    repo.upsert_user(&user("u-1", "Jane", "Doe")).await.unwrap();
+    for (id, school) in [
+        ("d-in", Some("org-a")),
+        ("d-out", Some("org-b")),
+        ("d-pool", None),
+    ] {
+        let mut a = device(id, MatchState::Unmatched, None);
+        a.school_org_sourced_id = school.map(str::to_string);
+        repo.create_asset(&a).await.unwrap();
+        repo.append_event(&NewAssetEvent {
+            asset_id: id.into(),
+            actor: "system:google-sync".into(),
+            actor_kind: ActorKind::System,
+            event_type: AssetEventType::Imported,
+            payload: Some(serde_json::json!({"source": "google"})),
+        })
+        .await
+        .unwrap();
+    }
+
+    let now = Utc::now();
+    repo.create_console_user(&ConsoleUser {
+        id: "site-tech".into(),
+        email: "site-tech@district.test".into(),
+        display_name: "Sam Site".into(),
+        password_hash: None,
+        role: ConsoleRole::Technician,
+        status: ConsoleUserStatus::Active,
+        totp_secret: None,
+        totp_confirmed: false,
+        totp_recovery: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.create_admin_session(&AdminSession {
+        token: "tok-site".into(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(1),
+        ip_address: None,
+        actor_id: Some("console_user:site-tech".into()),
+        actor_label: Some("Sam Site".into()),
+        actor_role: Some(ConsoleRole::Technician.as_str().into()),
+    })
+    .await
+    .unwrap();
+    repo.set_console_authz(
+        "site-tech",
+        &ConsoleAuthz {
+            permission_set_id: None,
+            include_unscoped: false,
+            sites: vec!["org-a".into()],
+        },
+    )
+    .await
+    .unwrap();
+    ScopedFx {
+        state,
+        repo,
+        token: "tok-site".into(),
+    }
+}
+
+impl ScopedFx {
+    async fn send(&self, method: &str, uri: &str, body: &str) -> (StatusCode, String) {
+        let csrf = crate::csrf::generate_csrf_token();
+        let response = router(self.state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(
+                        "cookie",
+                        format!("chalk_session={}; chalk_csrf={csrf}", self.token),
+                    )
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn untouched(&self, id: &str) -> bool {
+        let a = self.repo.get_asset(id).await.unwrap().unwrap();
+        let events = self
+            .repo
+            .list_events(&AssetEventFilter::for_asset(id), PageRequest::new(10, 0))
+            .await
+            .unwrap();
+        a.match_state == MatchState::Unmatched && events.total == 1
+    }
+}
+
+/// Regressions (DeviceInventoryScope): the district history, the resolve
+/// picker, resolve, ignore and bulk ignore had no site check; the queue's
+/// and the inventory's counts were district-wide; queue writes were all
+/// attributed to "console:admin". Driven from the spec's own lists, so a
+/// handler added to the spec is a handler this test must exercise.
+#[tokio::test]
+async fn conforms_to_tla_device_inventory_scope() {
+    use crate::api::devices::devices_router;
+    use crate::auth::ScopeContext;
+    use chalk_core::models::token_scope::TokenScope;
+
+    let spec = chalk_formal::Spec::load("DeviceInventoryScope");
+    let fx = scoped_fixture().await;
+    let out_tag = "CB-d-out";
+    let pool_tag = "CB-d-pool";
+
+    let api = |uri: String| {
+        let state = fx.state.clone();
+        async move {
+            let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ScopeContext(Some(TokenScope {
+                orgs: vec!["org-a".into()],
+                ..TokenScope::default()
+            })));
+            let res = devices_router()
+                .with_state(state)
+                .oneshot(req)
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).to_string())
+        }
+    };
+
+    for listing in spec.strings("ScopedListings") {
+        let (status, body) = match listing.as_str() {
+            "inventory" => fx.send("GET", "/devices", "").await,
+            "export" => fx.send("GET", "/devices/export.csv", "").await,
+            "unmatched_queue" => fx.send("GET", "/devices/unmatched", "").await,
+            "history" => fx.send("GET", "/devices/history", "").await,
+            "api_devices" => api("/devices".into()).await,
+            other => panic!("the spec names a listing this test does not drive: {other}"),
+        };
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert!(
+            !body.contains(out_tag),
+            "{listing} leaked another school's device"
+        );
+        assert!(
+            !body.contains(pool_tag),
+            "{listing} leaked the unassigned pool"
+        );
+        if listing != "history" {
+            assert!(
+                body.contains("CB-d-in"),
+                "{listing} must still show its own device"
+            );
+        }
+    }
+
+    for count in spec.strings("ScopedCounts") {
+        match count.as_str() {
+            "inventory_unmatched" => {
+                let (_, html) = fx.send("GET", "/devices", "").await;
+                assert!(html.contains("1 need a person"), "{html}");
+            }
+            "inventory_matched" => {
+                let (_, html) = fx.send("GET", "/devices", "").await;
+                assert!(html.contains("0 of 1 attached"), "{count}");
+            }
+            "inventory_total_unfiltered" => {
+                // A filter that matches nothing in scope: the empty state is
+                // "filtered to zero", decided by the scoped total (1), never
+                // by the district's.
+                let (_, html) = fx.send("GET", "/devices?q=no-such-device", "").await;
+                assert!(html.contains("No devices match"), "{count}");
+            }
+            "queue_total_devices" | "queue_matched_devices" => {
+                let (_, html) = fx.send("GET", "/devices/unmatched", "").await;
+                assert!(
+                    html.contains("0 of 1 devices are already attached"),
+                    "{count}: the queue counted the district"
+                );
+            }
+            other => panic!("the spec names a count this test does not check: {other}"),
+        }
+    }
+
+    for handler in spec.strings("ByIdHandlers") {
+        let (status, _) = match handler.as_str() {
+            "device_detail" => fx.send("GET", "/devices/d-out", "").await,
+            "resolve_picker" => fx.send("GET", "/devices/d-out/resolve?q=jane", "").await,
+            "resolve_submit" => {
+                fx.send(
+                    "POST",
+                    "/devices/d-out/resolve",
+                    "user=u-1&back=/devices/unmatched",
+                )
+                .await
+            }
+            "ignore_submit" => {
+                fx.send("POST", "/devices/d-out/ignore", "back=/devices/unmatched")
+                    .await
+            }
+            "bulk_ignore" => {
+                fx.send(
+                    "POST",
+                    "/devices/unmatched/bulk-ignore",
+                    "ids=d-out&ids=d-pool&back=/devices/unmatched",
+                )
+                .await
+            }
+            "api_get_device" => api("/devices/d-out".into()).await,
+            "api_device_events" => api("/devices/d-out/events".into()).await,
+            other => panic!("the spec names a handler this test does not drive: {other}"),
+        };
+        if spec.strings("WritingHandlers").contains(&handler) {
+            assert_eq!(status, StatusCode::SEE_OTHER, "{handler}");
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{handler}: out of scope reads as absent"
+            );
+        }
+        assert!(
+            fx.untouched("d-out").await,
+            "{handler} wrote across the boundary"
+        );
+        assert!(fx.untouched("d-pool").await, "{handler} wrote to the pool");
+    }
+
+    // In scope, the write lands and names its author.
+    let (status, _) = fx
+        .send("POST", "/devices/d-in/ignore", "back=/devices/unmatched")
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let events = fx
+        .repo
+        .list_events(
+            &AssetEventFilter::for_asset("d-in"),
+            PageRequest::new(10, 0),
+        )
+        .await
+        .unwrap();
+    let ignore = &events.items[0];
+    assert_eq!(
+        ignore.actor, "Sam Site",
+        "the technician, not console:admin"
+    );
+    assert_eq!(ignore.actor_kind, ActorKind::Technician);
+}
+
+/// Regression: the shared table summary named every table's rows "devices";
+/// the queue names its own.
+#[test]
+fn an_empty_queue_is_summarised_in_unmatched_devices() {
+    assert_eq!(
+        UnmatchedQuery::default().to_nav(0).range_summary(),
+        "0 unmatched devices"
+    );
 }

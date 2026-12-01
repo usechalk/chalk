@@ -33,10 +33,11 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+use chalk_core::db::repository::fetch_window;
 use chalk_core::models::asset::{
     AssetEventFilter, AssetFilter, AssetSort, AssetStatus, AssetType, MatchState,
 };
-use chalk_core::models::page::{PageRequest, SortDirection};
+use chalk_core::models::page::SortDirection;
 use chalk_core::models::token_scope::{OneRosterResource, TokenScope};
 
 use crate::auth::ScopeContext;
@@ -71,10 +72,17 @@ struct DeviceQuery {
 }
 
 impl DeviceQuery {
-    fn page(&self) -> PageRequest {
-        PageRequest::new(
-            self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
+    /// The `(offset, limit)` window this request is served, limit clamped to
+    /// `1..=MAX_LIMIT`.
+    ///
+    /// Served in full: the repository caps one listing at 500 rows, so the
+    /// window is read through `fetch_window`. Answering `limit=1000` with 500
+    /// rows used to end the walk of every client that stops at a short page,
+    /// silently dropping the rest of the fleet.
+    fn window(&self) -> (i64, i64) {
+        (
             self.offset.unwrap_or(0).max(0),
+            self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
         )
     }
 
@@ -186,7 +194,8 @@ async fn list_devices(
     }
 
     let filter = query.to_filter(scope.as_ref());
-    match assets.list_assets(&filter, query.page()).await {
+    let (offset, limit) = query.window();
+    match assets.list_assets_window(&filter, offset, limit).await {
         Ok(page) => (
             total_header(page.total),
             Json(json!({ "devices": page.items })),
@@ -266,7 +275,8 @@ async fn list_device_events(
         asset_id: Some(id),
         ..Default::default()
     };
-    match events.list_events(&filter, query.page()).await {
+    let (offset, limit) = query.window();
+    match fetch_window(offset, limit, |page| events.list_events(&filter, page)).await {
         Ok(page) => (
             total_header(page.total),
             Json(json!({ "events": page.items })),

@@ -6,7 +6,7 @@
 //! text input and a form submit, and a human with a keyboard can drive it
 //! identically (which is also how the tests drive it).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use askama::Template;
@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Redirect, Response};
 use chalk_core::db::repository::AssetRepository;
 use chalk_core::models::asset::{Asset, AssetFilter};
 use chalk_core::models::common::OrgType;
-use chalk_core::models::page::PageRequest;
 use serde::Deserialize;
 
 use crate::devices::DevicesQuery;
@@ -37,8 +36,40 @@ pub const MAX_AUDIT_SCOPE: i64 = 5_000;
 // Scan lookup
 // ---------------------------------------------------------------------------
 
-/// Resolve one scanned code to assets, in the order a sticker is trusted:
-/// exact asset tag first (it is what the district printed), then exact serial.
+/// An identifier a scanned code is tried against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanKey {
+    AssetTag,
+    SerialNumber,
+}
+
+impl ScanKey {
+    /// The order a sticker is trusted: the asset tag the district printed,
+    /// then the manufacturer's serial. One order for the scan box, the audit's
+    /// reconciliation and what a label encodes, so a printed label always
+    /// scans back to the device it was printed for.
+    pub const ORDER: [ScanKey; 2] = [ScanKey::AssetTag, ScanKey::SerialNumber];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScanKey::AssetTag => "asset_tag",
+            ScanKey::SerialNumber => "serial_number",
+        }
+    }
+
+    /// This identifier on a device, when it has a usable one.
+    fn of(self, asset: &Asset) -> Option<&str> {
+        match self {
+            ScanKey::AssetTag => asset.asset_tag.as_deref(),
+            ScanKey::SerialNumber => asset.serial_number.as_deref(),
+        }
+        .filter(|v| !v.trim().is_empty())
+    }
+}
+
+/// Resolve one scanned code to assets, in [`ScanKey::ORDER`]: every device
+/// carrying it as its asset tag or, when none does, the device carrying it as
+/// its serial.
 ///
 /// Multiple hits are possible — duplicate tags exist in real inventories — and
 /// the caller decides what ambiguity means for its surface.
@@ -47,13 +78,50 @@ pub async fn resolve_scan(assets: &Arc<dyn AssetRepository>, code: &str) -> Vec<
     if code.is_empty() {
         return Vec::new();
     }
-    match assets.find_assets_by_asset_tag(code).await {
-        Ok(hits) if !hits.is_empty() => return hits,
-        _ => {}
+    for key in ScanKey::ORDER {
+        let hits = match key {
+            ScanKey::AssetTag => assets.find_assets_by_asset_tag(code).await.ok(),
+            ScanKey::SerialNumber => assets
+                .get_asset_by_serial(code)
+                .await
+                .ok()
+                .map(|hit| hit.into_iter().collect()),
+        }
+        .unwrap_or_default();
+        if !hits.is_empty() {
+            return hits;
+        }
     }
-    match assets.get_asset_by_serial(code).await {
-        Ok(Some(a)) => vec![a],
-        _ => Vec::new(),
+    Vec::new()
+}
+
+/// The in-memory twin of [`resolve_scan`] over a loaded set of devices, for
+/// the audit, which resolves every scanned code on every scan and must not
+/// pay two queries each time. Same order, same answer.
+pub(crate) struct ScanIndex<'a> {
+    by_key: [HashMap<&'a str, Vec<&'a Asset>>; 2],
+}
+
+impl<'a> ScanIndex<'a> {
+    pub(crate) fn new(devices: &'a [Asset]) -> Self {
+        let mut by_key = [HashMap::new(), HashMap::new()];
+        for (slot, key) in by_key.iter_mut().zip(ScanKey::ORDER) {
+            for a in devices {
+                if let Some(v) = key.of(a) {
+                    slot.entry(v).or_insert_with(Vec::new).push(a);
+                }
+            }
+        }
+        Self { by_key }
+    }
+
+    /// The devices `code` names, in [`ScanKey::ORDER`].
+    pub(crate) fn resolve(&self, code: &str) -> &[&'a Asset] {
+        self.by_key
+            .iter()
+            .find_map(|slot| slot.get(code.trim()).filter(|hits| !hits.is_empty()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -67,12 +135,22 @@ pub struct ScanQuery {
 ///
 /// One hit goes to the device page; anything else (none, or a duplicated tag)
 /// lands on the inventory searched for the code, whose empty and multi-row
-/// states already say the right things.
-pub async fn scan(State(state): State<Arc<AppState>>, Query(q): Query<ScanQuery>) -> Response {
+/// states already say the right things. Hits outside the principal's site
+/// boundary are dropped first, so a scan never discloses another school's
+/// device id.
+pub async fn scan(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ScanQuery>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
-    let hits = resolve_scan(&assets, &q.code).await;
+    let hits: Vec<Asset> = resolve_scan(&assets, &q.code)
+        .await
+        .into_iter()
+        .filter(|a| principal.permits_school(a.school_org_sourced_id.as_deref()))
+        .collect();
     if let [only] = hits.as_slice() {
         return Redirect::to(&format!("/devices/{}", only.id)).into_response();
     }
@@ -111,16 +189,27 @@ impl LabelsTemplate {
     }
 }
 
-/// What one label's QR encodes: the same string the scan lookup resolves, tag
-/// first. A label for a device with neither tag nor serial would scan to
-/// nothing, so those devices get no label and the sheet says how many were
-/// skipped.
-fn qr_payload(asset: &Asset) -> Option<String> {
-    asset
-        .asset_tag
-        .clone()
-        .or_else(|| asset.serial_number.clone())
-        .filter(|s| !s.trim().is_empty())
+/// What one label's QR encodes: the first identifier in [`ScanKey::ORDER`]
+/// the device actually has, which is what the scan lookup resolves first. A
+/// label for a device with neither tag nor serial would scan to nothing, so
+/// those devices get no label and the sheet says how many were skipped.
+///
+/// "Has" means a non-blank value: a tag stored as an empty string used to
+/// win over a real serial and leave the device with no label at all.
+pub(crate) fn qr_payload(asset: &Asset) -> Option<String> {
+    ScanKey::ORDER
+        .iter()
+        .find_map(|k| k.of(asset))
+        .map(str::to_string)
+}
+
+/// What a label prints for an identifier: the value, or a dash for none.
+fn printed(value: &Option<String>) -> String {
+    value
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("—")
+        .to_string()
 }
 
 fn qr_svg(payload: &str) -> Option<String> {
@@ -144,10 +233,14 @@ pub async fn labels(
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
+    // Windowed: one listing is clamped to `MAX_PAGE_LIMIT` (500) rows, so a
+    // single request for MAX_LABELS silently printed 500 labels for a
+    // 501-1,000 device filter and the sheet claimed to be complete.
     let page = match assets
-        .list_assets(
+        .list_assets_window(
             &principal.scope_asset_filter(query.to_asset_filter()),
-            PageRequest::new(MAX_LABELS, 0),
+            0,
+            MAX_LABELS,
         )
         .await
     {
@@ -165,8 +258,8 @@ pub async fn labels(
             let payload = qr_payload(a)?;
             Some(LabelView {
                 qr_svg: qr_svg(&payload)?,
-                asset_tag: a.asset_tag.clone().unwrap_or_else(|| "—".into()),
-                serial_number: a.serial_number.clone().unwrap_or_else(|| "—".into()),
+                asset_tag: printed(&a.asset_tag),
+                serial_number: printed(&a.serial_number),
                 model: a.model.clone().unwrap_or_default(),
             })
         })
@@ -194,14 +287,19 @@ pub async fn labels(
 }
 
 /// `GET /devices/labels/{id}` — one device's label, for the sticker that got
-/// damaged or the device that just arrived.
-pub async fn label_one(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+/// damaged or the device that just arrived. Another school's device reads as
+/// absent, like its detail page.
+pub async fn label_one(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
     let asset = match assets.get_asset(&id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return not_found(),
+        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref()) => a,
+        Ok(_) => return not_found(),
         Err(e) => {
             tracing::error!("label lookup failed: {e}");
             return load_failed();
@@ -211,8 +309,8 @@ pub async fn label_one(State(state): State<Arc<AppState>>, Path(id): Path<String
         .and_then(|p| qr_svg(&p))
         .map(|qr_svg| LabelView {
             qr_svg,
-            asset_tag: asset.asset_tag.clone().unwrap_or_else(|| "—".into()),
-            serial_number: asset.serial_number.clone().unwrap_or_else(|| "—".into()),
+            asset_tag: printed(&asset.asset_tag),
+            serial_number: printed(&asset.serial_number),
             model: asset.model.clone().unwrap_or_default(),
         })
         .into_iter()
@@ -317,25 +415,116 @@ impl AuditTemplate {
     pub fn started(&self) -> bool {
         self.form.scoped()
     }
+
+    /// The most devices one audit reconciles ([`MAX_AUDIT_SCOPE`]), for the
+    /// truncation warning. The warning used to say the scope "holds more
+    /// than" its own total, which is both false and silent about the cap.
+    pub fn scope_cap(&self) -> String {
+        crate::table::thousands(MAX_AUDIT_SCOPE)
+    }
+
+    /// How many devices the scope holds, grouped for reading.
+    pub fn expected_label(&self) -> String {
+        crate::table::thousands(self.expected_total)
+    }
 }
 
 fn audit_row(a: &Asset) -> AuditRow {
     AuditRow {
         id: a.id.clone(),
-        label: a
-            .asset_tag
-            .clone()
-            .or_else(|| a.serial_number.clone())
-            .unwrap_or_else(|| a.id.clone()),
+        label: qr_payload(a).unwrap_or_else(|| a.id.clone()),
         model: a.model.clone().unwrap_or_default(),
         status: crate::devices::status_label(a.status),
     }
 }
 
-/// Whether a scanned code names this asset — the same tag-or-serial identity
-/// the labels print and the scan lookup resolves.
-fn code_names(asset: &Asset, code: &str) -> bool {
-    asset.asset_tag.as_deref() == Some(code) || asset.serial_number.as_deref() == Some(code)
+/// The audit's reconciliation, as a pure function of the scope and the
+/// scanned codes: which expected devices were found, which are missing, and
+/// which codes no expected device accounts for.
+///
+/// A code means what the scan box says it means ([`ScanIndex`]): tag first,
+/// so scanning one device's sticker can never tick off a different device
+/// whose *serial* happens to read the same. And a code finds a device only
+/// when it names exactly one: a tag carried by two expected devices says one
+/// of them is here, not which, so it finds neither and stays on the list
+/// until the serial settles it — ticking both would hide the one that is
+/// actually missing, which is the finding an audit exists to produce.
+///
+/// Every code that names a found device is accounted for — scanning a
+/// device's tag sticker *and* the serial on its underside is one device
+/// found, not one found plus a "not in this scope" stray for the same device.
+pub(crate) struct Reconciliation<'a> {
+    pub found: Vec<&'a Asset>,
+    pub missing: Vec<&'a Asset>,
+    pub unmatched_codes: Vec<&'a str>,
+}
+
+pub(crate) fn reconcile<'a>(expected: &'a [Asset], codes: &'a [String]) -> Reconciliation<'a> {
+    let index = ScanIndex::new(expected);
+    let found_ids: HashSet<&str> = codes
+        .iter()
+        .filter_map(|c| match index.resolve(c) {
+            [only] => Some(only.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (found, missing): (Vec<&Asset>, Vec<&Asset>) = expected
+        .iter()
+        .partition(|a| found_ids.contains(a.id.as_str()));
+    let unmatched_codes = codes
+        .iter()
+        .map(String::as_str)
+        .filter(|c| {
+            !index
+                .resolve(c)
+                .iter()
+                .any(|a| found_ids.contains(a.id.as_str()))
+        })
+        .collect();
+    Reconciliation {
+        found,
+        missing,
+        unmatched_codes,
+    }
+}
+
+/// What an unexpected scan turns out to be, by how many devices the whole
+/// inventory resolves it to, and what the audit page says about it.
+pub(crate) fn stray_kind(hits: usize) -> (&'static str, &'static str) {
+    match hits {
+        0 => ("absent", "Not in the inventory at all"),
+        1 => ("elsewhere", "In the inventory, but not in this scope"),
+        _ => (
+            "ambiguous",
+            "Ambiguous — more than one device carries this tag",
+        ),
+    }
+}
+
+/// The schools an operator may pick: only those inside their site boundary.
+/// Offering another school's audit ended in an empty expected list, so every
+/// device the auditor scanned read as "not in this scope".
+async fn school_options(
+    state: &AppState,
+    principal: &crate::authz::Principal,
+    selected: &str,
+) -> Vec<SchoolOption> {
+    match state.repo.list_orgs().await {
+        Ok(orgs) => orgs
+            .into_iter()
+            .filter(|o| o.org_type == OrgType::School)
+            .filter(|o| principal.permits_school(Some(&o.sourced_id)))
+            .map(|o| SchoolOption {
+                selected: o.sourced_id == selected,
+                sourced_id: o.sourced_id,
+                name: o.name,
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("could not load schools for the audit picker: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// `GET`/`POST /devices/audit` — scan a room against what the inventory says
@@ -375,21 +564,7 @@ async fn render_audit(
         return not_configured();
     };
 
-    let schools = match state.repo.list_orgs().await {
-        Ok(orgs) => orgs
-            .into_iter()
-            .filter(|o| o.org_type == OrgType::School)
-            .map(|o| SchoolOption {
-                selected: o.sourced_id == form.school,
-                sourced_id: o.sourced_id,
-                name: o.name,
-            })
-            .collect(),
-        Err(e) => {
-            tracing::warn!("could not load schools for the audit picker: {e}");
-            Vec::new()
-        }
-    };
+    let schools = school_options(&state, &principal, &form.school).await;
 
     let (expected, expected_total) = if form.scoped() {
         let filter = principal.scope_asset_filter(AssetFilter {
@@ -397,10 +572,11 @@ async fn render_audit(
             org_unit_path_prefix: Some(form.ou.trim().to_string()).filter(|s| !s.is_empty()),
             ..AssetFilter::default()
         });
-        match assets
-            .list_assets(&filter, PageRequest::new(MAX_AUDIT_SCOPE, 0))
-            .await
-        {
+        // Windowed for the same reason as the label sheet: one listing is
+        // clamped to 500 rows, so a 501-5,000 device scope reconciled its
+        // first 500, called the rest "not in this scope" when scanned, and
+        // never said it was partial.
+        match assets.list_assets_window(&filter, 0, MAX_AUDIT_SCOPE).await {
             Ok(p) => (p.items, p.total),
             Err(e) => {
                 tracing::error!("audit scope query failed: {e}");
@@ -412,45 +588,28 @@ async fn render_audit(
     };
 
     let codes = form.all_codes();
-    let mut found = Vec::new();
-    let mut missing = Vec::new();
-    let mut matched_codes: HashSet<&str> = HashSet::new();
-    for a in &expected {
-        match codes.iter().find(|c| code_names(a, c)) {
-            Some(c) => {
-                matched_codes.insert(c.as_str());
-                found.push(audit_row(a));
-            }
-            None => missing.push(audit_row(a)),
-        }
-    }
+    let rec = reconcile(&expected, &codes);
+    let found: Vec<AuditRow> = rec.found.iter().map(|a| audit_row(a)).collect();
+    let missing: Vec<AuditRow> = rec.missing.iter().map(|a| audit_row(a)).collect();
 
     // Everything scanned that is not accounted for by the scope: a device
     // from another school (misplaced — the audit's other finding) or a code
     // the inventory has never heard of.
     let mut strays = Vec::new();
-    for code in &codes {
-        if matched_codes.contains(code.as_str()) {
-            continue;
-        }
+    for code in rec.unmatched_codes {
         let hits = resolve_scan(&assets, code).await;
-        match hits.as_slice() {
-            [] => strays.push(StrayRow {
-                code: code.clone(),
-                device_id: String::new(),
-                note: "Not in the inventory at all".to_string(),
-            }),
-            [a] => strays.push(StrayRow {
-                code: code.clone(),
-                device_id: a.id.clone(),
-                note: "In the inventory, but not in this scope".to_string(),
-            }),
-            _ => strays.push(StrayRow {
-                code: code.clone(),
-                device_id: String::new(),
-                note: "Ambiguous — more than one device carries this tag".to_string(),
-            }),
-        }
+        let (_, note) = stray_kind(hits.len());
+        strays.push(StrayRow {
+            code: code.to_string(),
+            // Linked only when it is one device the auditor may open:
+            // another school's device id is not theirs to see, but "it is
+            // misplaced" is.
+            device_id: match hits.as_slice() {
+                [a] if principal.permits_school(a.school_org_sourced_id.as_deref()) => a.id.clone(),
+                _ => String::new(),
+            },
+            note: note.to_string(),
+        });
     }
 
     AuditTemplate {
@@ -496,4 +655,4 @@ fn load_failed() -> Response {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

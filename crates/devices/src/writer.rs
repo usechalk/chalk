@@ -46,18 +46,7 @@ fn per_device(outcome: BatchOutcome) -> Vec<RemoteOutcome> {
         .chunks
         .into_iter()
         .flat_map(|chunk| {
-            let result = match &chunk.result {
-                ChunkResult::Applied => RemoteResult::Applied,
-                ChunkResult::Failed { reason, message } => RemoteResult::Failed {
-                    // Both, because they answer different questions: the reason
-                    // is what to fix (`forbidden` means delegation), and the
-                    // message is what Google actually said.
-                    message: format!("{reason}: {message}"),
-                },
-                ChunkResult::Indeterminate { detail } => RemoteResult::Indeterminate {
-                    detail: detail.clone(),
-                },
-            };
+            let result = chunk_verdict(&chunk.result);
             chunk
                 .device_ids
                 .into_iter()
@@ -67,6 +56,23 @@ fn per_device(outcome: BatchOutcome) -> Vec<RemoteOutcome> {
                 })
         })
         .collect()
+}
+
+/// One chunk's answer, as every device in it will hear it. Never narrowed:
+/// an unknown chunk is unknown for each of its devices.
+pub(crate) fn chunk_verdict(result: &ChunkResult) -> RemoteResult {
+    match result {
+        ChunkResult::Applied => RemoteResult::Applied,
+        ChunkResult::Failed { reason, message } => RemoteResult::Failed {
+            // Both, because they answer different questions: the reason
+            // is what to fix (`forbidden` means delegation), and the
+            // message is what Google actually said.
+            message: format!("{reason}: {message}"),
+        },
+        ChunkResult::Indeterminate { detail } => RemoteResult::Indeterminate {
+            detail: detail.clone(),
+        },
+    }
 }
 
 #[async_trait]
@@ -120,15 +126,16 @@ impl RemoteWriter for ChromeOsWriter {
             }
         };
         // One PATCH per device, serially, mirroring run_chunks' discipline:
-        // a failed device must not cancel the ones behind it.
+        // a failed device must not cancel the ones behind it. Each answer is
+        // classified like a chunk of one, so a definite refusal is `failed`
+        // (provably unchanged) and a timeout or a 5xx after sending is
+        // `indeterminate`. The client used to collapse the class, which left
+        // this writer two wrong choices: every error `failed` (a timed-out
+        // write read as safe to re-arm) or every error `indeterminate` (a
+        // plain 403 read as "may have applied").
         let mut out = Vec::with_capacity(device_ids.len());
         for id in device_ids {
-            let result = match self.client.update_annotated_fields(id, &fields).await {
-                Ok(()) => RemoteResult::Applied,
-                Err(e) => RemoteResult::Failed {
-                    message: e.to_string(),
-                },
-            };
+            let result = chunk_verdict(&self.client.update_annotated_fields(id, &fields).await);
             out.push(RemoteOutcome {
                 device_id: id.clone(),
                 result,

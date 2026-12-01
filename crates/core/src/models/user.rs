@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::{RoleType, Status};
+use super::common::{wire, RoleType, Status};
 
 /// A user identifier from an external system.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -23,6 +23,7 @@ pub struct User {
     pub username: String,
     #[serde(default)]
     pub user_ids: Vec<UserIdentifier>,
+    #[serde(deserialize_with = "wire::bool_value")]
     pub enabled_user: bool,
     pub given_name: String,
     pub family_name: String,
@@ -37,8 +38,9 @@ pub struct User {
     pub sms: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::ref_ids")]
     pub agents: Vec<String>,
+    #[serde(deserialize_with = "wire::ref_ids")]
     pub orgs: Vec<String>,
     #[serde(default)]
     pub grades: Vec<String>,

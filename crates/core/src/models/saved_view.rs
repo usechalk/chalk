@@ -36,3 +36,22 @@ impl SavedView {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved view stores the queue's query string exactly as given (the
+    /// queue's parser is the only thing that interprets it), and travels in
+    /// the shape formal/tla/ReportSharing.tla names.
+    #[test]
+    fn conforms_to_tla_report_sharing() {
+        let spec = chalk_formal::Spec::load("ReportSharing");
+        let raw = "status=open&q=a%20b&&unknown=1";
+        let view = SavedView::new("v-1", "Mine", raw);
+        assert_eq!(view.query_string, raw, "stored verbatim, never re-encoded");
+        let json = serde_json::to_value(&view).unwrap();
+        let keys = json.as_object().unwrap().keys().cloned();
+        spec.assert_strings("SavedViewJsonKeys", keys);
+    }
+}

@@ -1,7 +1,10 @@
 [package]
 name = "chalk-agent"
-version = "1.46.0"
+version = "1.47.0"
 edition = "2021"
 
 [dependencies]
 chalk-core = { path = "../core" }
+
+[dev-dependencies]
+chalk-formal = { path = "../formal" }

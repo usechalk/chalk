@@ -94,6 +94,75 @@ impl TicketStatus {
             Self::Closed => "Closed",
         }
     }
+
+    /// What moving *into* this status does to `resolved_at`.
+    ///
+    /// Resolving stamps it; reopening clears it (a ticket that is open again
+    /// was not resolved, and leaving the stamp would make the report lie);
+    /// closing keeps whatever is there, so "resolved, then closed" remembers
+    /// when it was fixed and "closed straight from open" never claims it was.
+    pub fn resolved_at_on_enter(&self) -> StampEffect {
+        match self {
+            Self::Resolved => StampEffect::Set,
+            Self::Closed => StampEffect::Keep,
+            Self::Open | Self::InProgress | Self::Waiting => StampEffect::Clear,
+        }
+    }
+
+    /// What moving *into* this status does to `closed_at`: only a closed
+    /// ticket carries one. Moving a closed ticket back to `resolved` used to
+    /// keep the stamp, leaving a resolved ticket that also claimed to be
+    /// closed.
+    pub fn closed_at_on_enter(&self) -> StampEffect {
+        match self {
+            Self::Closed => StampEffect::Set,
+            Self::Open | Self::InProgress | Self::Waiting | Self::Resolved => StampEffect::Clear,
+        }
+    }
+
+    /// Where a reply from the requester leaves a ticket in this status.
+    ///
+    /// The portal tells a requester looking at a finished ticket "if it
+    /// happens again, reply and it will come back to IT", and `waiting` means
+    /// waiting on exactly that reply. So a reply to a waiting, resolved or
+    /// closed ticket reopens it; a ticket IT is already on stays put.
+    pub fn after_requester_reply(&self) -> TicketStatus {
+        match self {
+            Self::Waiting | Self::Resolved | Self::Closed => Self::Open,
+            Self::Open | Self::InProgress => *self,
+        }
+    }
+}
+
+/// What a status change does to one of the stamp columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampEffect {
+    /// Write the time of the change.
+    Set,
+    /// Write NULL.
+    Clear,
+    /// Leave the column as it is.
+    Keep,
+}
+
+impl StampEffect {
+    pub const ALL: &'static [StampEffect] = &[Self::Set, Self::Clear, Self::Keep];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Clear => "clear",
+            Self::Keep => "keep",
+        }
+    }
+
+    fn patch(self, now: DateTime<Utc>) -> super::asset::Patch<DateTime<Utc>> {
+        match self {
+            Self::Set => super::asset::Patch::Set(now),
+            Self::Clear => super::asset::Patch::Clear,
+            Self::Keep => super::asset::Patch::Unchanged,
+        }
+    }
 }
 
 str_enum! {
@@ -147,6 +216,49 @@ str_enum! {
         Agent => "agent",
     }
     with_default
+}
+
+impl TicketSource {
+    /// Whether a comment from this source can be a technician's first
+    /// response. Inbound mail is always somebody outside IT writing in — the
+    /// requester or whoever they copied — so it never stops the
+    /// first-response clock, whoever's address it came from.
+    pub fn may_carry_first_response(&self) -> bool {
+        match self {
+            Self::Portal | Self::Api | Self::Agent => true,
+            Self::Email => false,
+        }
+    }
+}
+
+/// Who a ticket's requester is, as the comment rules need to know it.
+///
+/// `email` is the address on the ticket, or failing that the roster user's
+/// own, so a roster ticket raised without an address still recognises mail
+/// from its requester.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequesterIdentity<'a> {
+    pub user_sourced_id: Option<&'a str>,
+    pub email: Option<&'a str>,
+}
+
+/// Whether an author (roster id and/or address) is the requester. Either
+/// identifier matching is enough: a portal reply carries both, an email reply
+/// carries the address and — only when its domain authenticated — the id.
+fn authored_by(
+    author_user_sourced_id: Option<&str>,
+    author_email: Option<&str>,
+    requester: &RequesterIdentity<'_>,
+) -> bool {
+    let by_roster = matches!(
+        (author_user_sourced_id, requester.user_sourced_id),
+        (Some(a), Some(r)) if !a.is_empty() && a == r
+    );
+    let by_email = matches!(
+        (author_email.map(str::trim), requester.email.map(str::trim)),
+        (Some(a), Some(r)) if !a.is_empty() && a.eq_ignore_ascii_case(r)
+    );
+    by_roster || by_email
 }
 
 /// A row of `tickets`.
@@ -270,6 +382,18 @@ pub struct TicketComment {
     pub created_at: DateTime<Utc>,
 }
 
+impl TicketComment {
+    /// Whether the requester wrote this — the same rule
+    /// [`NewTicketComment::is_by_requester`] applies when it is appended.
+    pub fn is_by_requester(&self, requester: &RequesterIdentity<'_>) -> bool {
+        authored_by(
+            self.author_user_sourced_id.as_deref(),
+            self.author_email.as_deref(),
+            requester,
+        )
+    }
+}
+
 /// A comment to append. No `id` and no `created_at` — the database assigns
 /// both, which is what makes the thread append-only rather than authored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +471,66 @@ impl NewTicketComment {
             ..Self::reply(ticket_id, author, body)
         }
     }
+
+    /// The same comment, also carrying the author's address. The portal sets
+    /// it so a reply on a ticket that was mailed in — owned by address, with
+    /// no roster id on the row — is still recognised as the requester's.
+    pub fn with_author_email(self, email: Option<String>) -> Self {
+        Self {
+            author_email: email.filter(|e| !e.trim().is_empty()),
+            ..self
+        }
+    }
+
+    /// Whether the requester wrote this.
+    pub fn is_by_requester(&self, requester: &RequesterIdentity<'_>) -> bool {
+        authored_by(
+            self.author_user_sourced_id.as_deref(),
+            self.author_email.as_deref(),
+            requester,
+        )
+    }
+
+    /// Whether appending this is the technician's first response: visible to
+    /// the requester, from a source IT answers through, not written by the
+    /// requester themselves, and nobody has answered yet.
+    pub fn is_first_response(
+        &self,
+        requester: &RequesterIdentity<'_>,
+        already_answered: bool,
+    ) -> bool {
+        !already_answered
+            && !self.is_internal
+            && self.source.may_carry_first_response()
+            && !self.is_by_requester(requester)
+    }
+
+    /// What appending this comment does to its ticket, as one patch the
+    /// repository applies **in the same transaction** as the insert: the
+    /// first-response stamp, and a requester's reply bringing a waiting or
+    /// finished ticket back to IT ([`TicketStatus::after_requester_reply`]).
+    ///
+    /// One rule for both drivers. Each used to carry its own SQL for the
+    /// stamp and they disagreed: Postgres' `IS DISTINCT FROM` never stamped a
+    /// console reply on a mailed-in ticket (NULL is not distinct from NULL),
+    /// and both stamped the requester's own emailed follow-up.
+    pub fn ticket_patch(
+        &self,
+        requester: &RequesterIdentity<'_>,
+        status: TicketStatus,
+        already_answered: bool,
+        now: DateTime<Utc>,
+    ) -> TicketPatch {
+        let mut patch = if !self.is_internal && self.is_by_requester(requester) {
+            TicketPatch::status_change(status, status.after_requester_reply(), now)
+        } else {
+            TicketPatch::default()
+        };
+        if self.is_first_response(requester, already_answered) {
+            patch.first_response_at = super::asset::Patch::Set(now);
+        }
+        patch
+    }
 }
 
 /// A stored attachment.
@@ -376,6 +560,12 @@ pub struct TicketFilter {
     /// Only tickets owned by this technician (console_user). Powers "my queue".
     pub assignee_console_user_id: Option<String>,
     pub requester_user_sourced_id: Option<String>,
+    /// Only tickets raised by this person under *either* identity — the help
+    /// portal's "my requests". A ticket mailed in before their account
+    /// synced, or from an unauthenticated domain, carries only the address,
+    /// and the portal already lets them open it; a list that showed only the
+    /// roster-linked ones hid it from the page that lists their requests.
+    pub requested_by: Option<RequesterMatch>,
     pub school_org_sourced_id: Option<String>,
     pub asset_id: Option<String>,
     /// Only tickets carrying this tag (exact, lowercased match).
@@ -388,6 +578,53 @@ pub struct TicketFilter {
     pub search: Option<String>,
     pub sort: TicketSort,
     pub direction: super::page::SortDirection,
+}
+
+/// "This person's tickets": requester roster id, or requester address
+/// (case-insensitive), whichever the row carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequesterMatch {
+    pub user_sourced_id: String,
+    /// Absent for a roster user with no address; then only the id matches.
+    pub email: Option<String>,
+}
+
+impl RequesterMatch {
+    /// A roster user, by both of the identities a ticket can name them by.
+    pub fn of(user: &super::user::User) -> Self {
+        Self {
+            user_sourced_id: user.sourced_id.clone(),
+            email: user.email.clone(),
+        }
+    }
+
+    /// The same person as the comment rules see an author.
+    pub fn identity(&self) -> RequesterIdentity<'_> {
+        RequesterIdentity {
+            user_sourced_id: Some(&self.user_sourced_id),
+            email: self.email.as_deref(),
+        }
+    }
+
+    /// The address as the listing SQL compares it (`LOWER(requester_email)`),
+    /// or `None` when there is no usable one.
+    pub fn email_lowercase(&self) -> Option<String> {
+        self.email
+            .as_deref()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+    }
+
+    /// The same rule for one loaded ticket — what the portal's ownership
+    /// check asks, so the list and the by-id check cannot disagree.
+    pub fn matches(&self, ticket: &Ticket) -> bool {
+        let by_roster = ticket.requester_user_sourced_id.as_deref() == Some(&self.user_sourced_id);
+        let by_email = match (&ticket.requester_email, self.email_lowercase()) {
+            (Some(a), Some(b)) => a.trim().to_ascii_lowercase() == b,
+            _ => false,
+        };
+        by_roster || by_email
+    }
 }
 
 /// Which schools' tickets a caller is allowed to see.
@@ -428,6 +665,22 @@ impl TicketScope {
     /// True when this scope can see nothing at all.
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Schools(s) if s.is_empty())
+    }
+
+    /// Whether one loaded ticket's school is inside this boundary — the
+    /// by-id check, stated so it agrees row for row with the listing SQL
+    /// (`school_org_sourced_id IN (...)`): a ticket with no school is visible
+    /// only to an unrestricted caller, because a scope that names specific
+    /// schools never named "none of them".
+    ///
+    /// Every by-id read or write of a ticket asks this, so a ticket a caller
+    /// cannot find in their queue is also one they cannot open by guessing
+    /// its id, and the other way round.
+    pub fn permits(&self, school: Option<&str>) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Schools(schools) => school.is_some_and(|s| schools.iter().any(|x| x == s)),
+        }
     }
 }
 
@@ -549,6 +802,33 @@ pub struct TicketPatch {
     pub first_response_at: super::asset::Patch<DateTime<Utc>>,
     pub resolved_at: super::asset::Patch<DateTime<Utc>>,
     pub closed_at: super::asset::Patch<DateTime<Utc>>,
+}
+
+impl TicketPatch {
+    /// The patch for moving a ticket from `from` (the status the caller read)
+    /// to `to`: the status and both stamps, written together in one UPDATE so
+    /// no interleaving of two writers can leave a stamp describing a status
+    /// the ticket is not in.
+    ///
+    /// Asking for the status a ticket already has is no write at all.
+    /// Re-submitting "Resolved" used to re-stamp `resolved_at`, quietly moving
+    /// "when was this fixed" to whenever somebody last pressed the button.
+    pub fn status_change(from: TicketStatus, to: TicketStatus, now: DateTime<Utc>) -> Self {
+        if from == to {
+            return Self::default();
+        }
+        Self {
+            status: Some(to),
+            resolved_at: to.resolved_at_on_enter().patch(now),
+            closed_at: to.closed_at_on_enter().patch(now),
+            ..Self::default()
+        }
+    }
+
+    /// True when applying this would change nothing but `updated_at`.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[cfg(test)]

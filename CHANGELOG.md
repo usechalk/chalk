@@ -4,6 +4,126 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.47.0] - 2026-12-01
+
+### Upgrade notes (read before upgrading)
+- **AD and Google OU paths now use the school's name for `{school}`**, as the
+  docs always said (it used to be the org's sourcedId). On the first AD sync
+  after upgrading, users move from ID-named OUs to name-based ones, and new
+  OUs are created when `manage_ous` is on. Google users move as their
+  roster fields next change. Preview the AD moves with `chalk ad-sync
+  --dry-run` (counted as "updated"), and relink any Group Policy or Chrome
+  policy attached to the old ID-named OUs.
+- **IdP access tokens issued before the upgrade stop working.** Tokens now
+  live in their own table and are bound to their partner and protocol;
+  partners re-authenticate (tokens lived one hour).
+- **Webhook event types now match the partner docs**: `user.created` (not
+  `entity.created`) and `sync.completed` (not `sync.changes`). Retries
+  redeliver the original event and stop after 5 attempts (~2.6 h).
+- **`chalk init` never overwrites an existing install** and generates the
+  admin password instead of using the fixed `chalk-admin`.
+- `chalk export` writes standard OneRoster 1.1 CSV headers; the reader still
+  accepts the old ones.
+- Three migrations run on startup: 051 (webhook delivery payload), 052
+  (change set `claimed_at`), 053 (console TOTP last step).
+
+### Added
+- **Formal verification of the whole codebase with TLA+.** 79 specs in
+  `formal/tla/` model every shipped module: state machines, concurrency,
+  retries, authorization and data transformations. TLC model-checks every
+  spec in CI. Each spec's literal facts (states, transitions, limits) are
+  asserted against the code by a conformance test, so spec and code cannot
+  drift. `scripts/formal-coverage-lint.sh` derives the module list from the
+  source tree and fails on any file no spec models. A spec is now part of
+  "done" for every feature (AGENTS.md, the `formal-spec` skill).
+- **`architecture.json`**: an Nx-style map of every crate and module with
+  layer, tier and scope tags and the dependency rules between them, enforced
+  by `scripts/architecture-lint.sh` in CI (undeclared, stale, forbidden or
+  cyclic dependencies fail the build; exceptions can only shrink).
+
+### Security
+- IdP: removed unauthenticated badge routes that let anyone mint a login
+  badge for any user; authorization codes are single-use under concurrent
+  redemption; codes and tokens are no longer interchangeable and tokens are
+  bound to an enabled partner of their own protocol; Clever API tokens read
+  only their own and related users; partner role/audience restrictions and
+  account status are enforced on every login path; switched-off login
+  methods refuse; failed logins are throttled; the consent deny button no
+  longer redirects anywhere; SAML values are escaped.
+- Console: authorization fails closed on database errors (a hiccup used to
+  widen a site-scoped account to the whole district); disabled accounts are
+  signed out on their next request; ticket attachments respect scope and
+  permissions; the login limiter cannot be dodged with a spoofed
+  `X-Forwarded-For`; TOTP challenges, codes and recovery codes are
+  single-use; restarting enrollment cannot strip 2FA; CSRF covers every
+  mutating method; site scope is enforced on device history, the unmatched
+  queue, attestation campaigns and bulk change planning.
+- Inbound email: a blank webhook secret no longer accepts unauthenticated
+  requests; sender attribution requires aligned SPF or Postmark DKIM.
+- Webhooks: demographics never reach org- or role-scoped endpoints, and the
+  documented `demographics.birthDate` exclusion now works.
+- `chalk init` writes secrets 0600; CSV exports escape spreadsheet formulas.
+
+### Fixed
+About 250 functional bugs found while modelling the code, each fixed with
+a regression test (678 new tests in all). The largest:
+- **Rostering**: PowerSchool, Infinite Campus and Skyward syncs could not
+  read standard OneRoster 1.1 payloads; servers that cap page size gave
+  silently partial rosters; standard OneRoster CSV bundles (including Clever
+  and ClassLink exports) can now be imported; a student listed before their
+  guardian no longer fails every sync; OneRoster API next links work.
+- **Data integrity**: SQLite upserts no longer delete and re-insert rows
+  (every roster sync wiped school memberships, and device syncs failed on
+  devices with history); fresh installs no longer crash on an empty roster;
+  stock, custody, charges and repairs are atomic and guarded; a sync never
+  overwrites an operator's decision.
+- **Change sets and jobs**: devices edited after preview are no longer
+  silently overwritten; the planner no longer stops at 500 devices; two
+  workers can no longer apply one set; jobs no longer strand as "running"
+  after a restart; `chalk sync`, `import` and `migrate` exit non-zero on
+  failure.
+- **Directory sync**: AD/Entra/Google re-enable returning users, create
+  missing parent OUs, honour `provision_users = false`, keep unmanaged group
+  members, handle accented names and non-ASCII passwords, and refuse to run
+  twice at once.
+- **Devices**: MDM fleets past 500 devices sync and export whole; Jamf syncs
+  use Jamf's real OAuth endpoint; an expired page token no longer wedges the
+  ChromeOS sync.
+- **IdP**: JWKS works with the key `chalk init` generates (it returned 500
+  on every default install); signed SAML assertions verify at standard
+  service providers; the session timeout setting, the auth log and
+  "sign in, then continue" redirects work.
+- **Webhooks**: retries resend the real event, keep encryption and stop
+  after 5 attempts; a recorded outcome is never overwritten; documented TOML
+  keys are honoured; removed endpoints stop receiving.
+- **Server**: background tasks are supervised and restarted; stop signals
+  are honoured during startup and as PID 1; SSO partner changes apply
+  without a restart; `chalk update` never downgrades or installs a short
+  download.
+- `cargo audit` is green again: jsonwebtoken 12, sqlx 0.9.1 and patched
+  transitive crates.
+
+### Changed
+- **Faster builds, half the disk.** Dev and test builds keep line tables
+  only (backtraces keep file:line) and dependencies carry no debuginfo.
+  Measured against 1.46.0 on an idle 4-core machine, even though this
+  release compiles about 40,000 more lines and 678 more tests: clean build
+  150 s to 125 s, rebuild after a chalk-core edit 18.3 s to 13.4 s, after a
+  console edit 19.4 s to 12.7 s, and `target/` 11 GB to 5.9 GB. CI runs
+  lint, test, release and formal jobs in parallel with a dependency cache
+  and no longer needs its two-minute disk-freeing step: a full run went
+  from about 13 minutes to about 4.5 (the slowest job, the test suite with
+  Postgres, takes 263 s).
+- **Release binaries are less than half the size**: 43.0 MB to 19.1 MB for
+  `chalk` on x86_64 Linux. A new `dist` profile (fat LTO, one codegen unit,
+  size-optimized, symbols stripped) builds every shipped binary and the
+  Docker image, compiles faster than plain `--release` (387 s to 302 s), and
+  did not slow anything users feel: crypto, password hashing, SQLite and
+  JSON stay fully optimized, and `chalk init` got faster (762 to 664 ms).
+- Unused dependency features dropped: sqlx's `macros`/`any` (a second,
+  host-side copy of the sqlx stack on every clean build) and reqwest's
+  `rustls-tls` (dead code next to the native-tls backend it actually uses).
+
 ## [1.46.0] - 2026-08-09
 
 ### Added

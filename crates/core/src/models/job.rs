@@ -23,6 +23,43 @@ str_enum! {
     with_default
 }
 
+impl JobStatus {
+    /// True when nothing will move this job again, whatever the outcome.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled
+        )
+    }
+
+    /// Every status change any code path makes: the claim (queued →
+    /// running), a retryable failure (running → queued), and the two
+    /// settlements (running → succeeded | failed), the second of which is
+    /// also what the abandoned-lease sweep writes.
+    ///
+    /// Nothing writes `cancelled` today. The repository's `finish` refuses a
+    /// status this table does not allow from `running`, so a caller cannot
+    /// put a job back on the queue by "finishing" it as `queued` and dodge
+    /// the requeue path's bookkeeping. `formal/tla/JobQueue.tla` holds the
+    /// same table as `Transitions`.
+    pub fn can_transition_to(&self, to: JobStatus) -> bool {
+        matches!(
+            (self, to),
+            (JobStatus::Queued, JobStatus::Running)
+                | (JobStatus::Running, JobStatus::Queued)
+                | (JobStatus::Running, JobStatus::Succeeded)
+                | (JobStatus::Running, JobStatus::Failed)
+        )
+    }
+
+    /// A status `finish` may write: terminal, and reachable from `running`.
+    /// `queued` is reachable too, but only through `requeue`, which clears
+    /// `started_at` and sets the retry delay.
+    pub fn is_settlement(&self) -> bool {
+        self.is_terminal() && JobStatus::Running.can_transition_to(*self)
+    }
+}
+
 str_enum! {
     /// What a job does.
     ///
@@ -96,10 +133,7 @@ impl Job {
 
     /// True when this job has stopped moving, whatever the outcome.
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self.status,
-            JobStatus::Succeeded | JobStatus::Failed | JobStatus::Cancelled
-        )
+        self.status.is_terminal()
     }
 }
 
@@ -228,6 +262,22 @@ mod tests {
             "the third of three attempts exhausts the budget"
         );
         assert!(!job(1, 1, JobStatus::Failed).may_retry());
+    }
+
+    /// Terminal is terminal: no status leaves a settled job, and nothing
+    /// enters `queued` except a requeue out of `running`.
+    #[test]
+    fn no_transition_leaves_a_terminal_status() {
+        for from in JobStatus::ALL {
+            for to in JobStatus::ALL {
+                if from.is_terminal() {
+                    assert!(!from.can_transition_to(*to), "{from:?} -> {to:?}");
+                }
+            }
+        }
+        assert!(JobStatus::Running.can_transition_to(JobStatus::Queued));
+        assert!(!JobStatus::Queued.can_transition_to(JobStatus::Succeeded));
+        assert!(!JobStatus::Running.can_transition_to(JobStatus::Running));
     }
 
     #[test]

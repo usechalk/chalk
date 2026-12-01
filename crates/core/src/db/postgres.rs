@@ -47,6 +47,7 @@ use crate::webhooks::models::{
     WebhookSecurityMode, WebhookSource,
 };
 
+use super::escape_like;
 use super::repository::{
     AcademicSessionRepository, AccessTokenRepository, AdSyncConfigRecord, AdSyncRunRepository,
     AdSyncStateRepository, AdminAuditRepository, AdminSessionRepository, ApiTokenRepository,
@@ -169,29 +170,14 @@ fn session_type_to_str(t: &SessionType) -> &'static str {
     }
 }
 
+/// The stored role, by its OneRoster name (`RoleType::parse`, so a role
+/// added to `RoleType` is read back as itself rather than as a student).
 fn parse_role_type(s: &str) -> RoleType {
-    match s {
-        "administrator" => RoleType::Administrator,
-        "aide" => RoleType::Aide,
-        "guardian" => RoleType::Guardian,
-        "parent" => RoleType::Parent,
-        "proctor" => RoleType::Proctor,
-        "student" => RoleType::Student,
-        "teacher" => RoleType::Teacher,
-        _ => RoleType::Student,
-    }
+    RoleType::parse(s).unwrap_or(RoleType::Student)
 }
 
 fn role_type_to_str(r: &RoleType) -> &'static str {
-    match r {
-        RoleType::Administrator => "administrator",
-        RoleType::Aide => "aide",
-        RoleType::Guardian => "guardian",
-        RoleType::Parent => "parent",
-        RoleType::Proctor => "proctor",
-        RoleType::Student => "student",
-        RoleType::Teacher => "teacher",
-    }
+    r.as_str()
 }
 
 fn parse_class_type(s: &str) -> ClassType {
@@ -290,40 +276,21 @@ fn auth_method_to_str(m: &AuthMethod) -> &'static str {
     }
 }
 
+// The status vocabulary lives on the model types, shared with SQLite.
 fn parse_google_sync_status(s: &str) -> GoogleSyncStatus {
-    match s {
-        "pending" => GoogleSyncStatus::Pending,
-        "synced" => GoogleSyncStatus::Synced,
-        "error" => GoogleSyncStatus::Error,
-        "suspended" => GoogleSyncStatus::Suspended,
-        _ => GoogleSyncStatus::Pending,
-    }
+    GoogleSyncStatus::from_db(s)
 }
 
 fn google_sync_status_to_str(s: &GoogleSyncStatus) -> &'static str {
-    match s {
-        GoogleSyncStatus::Pending => "pending",
-        GoogleSyncStatus::Synced => "synced",
-        GoogleSyncStatus::Error => "error",
-        GoogleSyncStatus::Suspended => "suspended",
-    }
+    s.as_str()
 }
 
 fn parse_google_sync_run_status(s: &str) -> GoogleSyncRunStatus {
-    match s {
-        "running" => GoogleSyncRunStatus::Running,
-        "completed" => GoogleSyncRunStatus::Completed,
-        "failed" => GoogleSyncRunStatus::Failed,
-        _ => GoogleSyncRunStatus::Running,
-    }
+    GoogleSyncRunStatus::from_db(s)
 }
 
 fn google_sync_run_status_to_str(s: &GoogleSyncRunStatus) -> &'static str {
-    match s {
-        GoogleSyncRunStatus::Running => "running",
-        GoogleSyncRunStatus::Completed => "completed",
-        GoogleSyncRunStatus::Failed => "failed",
-    }
+    s.as_str()
 }
 
 fn parse_sso_protocol(s: &str) -> SsoProtocol {
@@ -2299,6 +2266,18 @@ impl PasswordRepository for PostgresRepository {
             .await?;
         Ok(())
     }
+
+    async fn set_password_hash_if_absent(&self, user_sourced_id: &str, hash: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE users SET password_hash = $1 \
+             WHERE sourced_id = $2 AND (password_hash IS NULL OR password_hash = '')",
+        )
+        .bind(hash)
+        .bind(user_sourced_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 // -- AdminSessionRepository --
@@ -2585,6 +2564,17 @@ impl SsoPartnerRepository for PostgresRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn set_sso_partner_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE sso_partners SET enabled = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(enabled)
+                .bind(Utc::now())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 // -- OidcCodeRepository --
@@ -2726,6 +2716,7 @@ fn row_to_webhook_delivery(row: sqlx::postgres::PgRow) -> WebhookDelivery {
         response_body: row.get("response_body"),
         attempt_count: row.get("attempt_count"),
         next_retry_at: row.get("next_retry_at"),
+        payload: row.get("payload"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -2797,14 +2788,34 @@ impl WebhookEndpointRepository for PostgresRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn update_webhook_endpoint(&self, endpoint: &WebhookEndpoint) -> Result<bool> {
+        let scoping_json = serde_json::to_value(&endpoint.scoping).unwrap_or(serde_json::json!({}));
+        let result = sqlx::query(
+            "UPDATE webhook_endpoints SET name = $1, url = $2, secret = $3, enabled = $4, mode = $5,
+                security_mode = $6, scoping_json = $7, updated_at = now()
+             WHERE id = $8 AND source = 'database'",
+        )
+        .bind(&endpoint.name)
+        .bind(&endpoint.url)
+        .bind(&endpoint.secret)
+        .bind(endpoint.enabled)
+        .bind(webhook_mode_to_str(&endpoint.mode))
+        .bind(webhook_security_mode_to_str(&endpoint.security_mode))
+        .bind(&scoping_json)
+        .bind(&endpoint.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[async_trait]
 impl WebhookDeliveryRepository for PostgresRepository {
     async fn create_webhook_delivery(&self, delivery: &WebhookDelivery) -> Result<i64> {
         let row = sqlx::query(
-            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
         )
         .bind(&delivery.webhook_endpoint_id)
         .bind(&delivery.event_id)
@@ -2814,11 +2825,56 @@ impl WebhookDeliveryRepository for PostgresRepository {
         .bind(&delivery.response_body)
         .bind(delivery.attempt_count)
         .bind(delivery.next_retry_at)
+        .bind(&delivery.payload)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<i64, _>("id"))
     }
 
+    async fn claim_delivery_attempt(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET next_retry_at = $1, updated_at = now()
+             WHERE id = $2 AND attempt_count = $3 AND status IN ('pending', 'retrying')
+               AND (next_retry_at IS NULL OR next_retry_at <= now())",
+        )
+        .bind(lease_until)
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn record_delivery_outcome(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        outcome: &crate::webhooks::models::DeliveryOutcome,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3,
+                next_retry_at = $4, attempt_count = attempt_count + $5, updated_at = now()
+             WHERE id = $6 AND attempt_count = $7 AND status IN ('pending', 'retrying')",
+        )
+        .bind(delivery_status_to_str(&outcome.status))
+        .bind(outcome.http_status)
+        .bind(&outcome.response_body)
+        .bind(outcome.next_retry_at)
+        .bind(i32::from(outcome.attempted))
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Guarded like `record_delivery_outcome`: a terminal delivery
+    /// (`delivered` / `failed`) is never rewritten.
     async fn update_delivery_status(
         &self,
         id: i64,
@@ -2827,7 +2883,7 @@ impl WebhookDeliveryRepository for PostgresRepository {
         response_body: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3, attempt_count = attempt_count + 1, updated_at = now() WHERE id = $4",
+            "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3, attempt_count = attempt_count + 1, updated_at = now() WHERE id = $4 AND status IN ('pending', 'retrying')",
         )
         .bind(delivery_status_to_str(&status))
         .bind(http_status)
@@ -3067,6 +3123,75 @@ impl AdSyncRunRepository for PostgresRepository {
             .await?;
         Ok(rows.iter().map(row_to_ad_sync_run).collect())
     }
+
+    async fn claim_ad_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AdSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "ad_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| AdSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: AdSyncRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            groups_created: 0,
+            groups_updated: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
+    }
+}
+
+/// The claim behind `claim_ad_sync_run` / `claim_entra_sync_run`: under a
+/// table lock that serialises claimers (and waits out a finishing run's
+/// write), mark stale `running` rows failed, then insert a `running` row
+/// only if none is running. READ COMMITTED alone would let two concurrent
+/// `INSERT ... WHERE NOT EXISTS` both succeed; the lock is what makes the
+/// claim one atomic step. `table` is one of the two literal table names.
+async fn claim_directory_sync_run(
+    pool: &PgPool,
+    table: &'static str,
+    dry_run: bool,
+    stale_before: DateTime<Utc>,
+) -> Result<Option<(String, DateTime<Utc>)>> {
+    let now = Utc::now();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+    // `table` is a 'static literal chosen by the caller, so interpolating it
+    // cannot inject anything; every value is still a bind parameter.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET status = 'failed', completed_at = $1, error_details = $2 \
+         WHERE status = 'running' AND started_at < $3"
+    )))
+    .bind(now)
+    .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+    .bind(stale_before)
+    .execute(&mut *tx)
+    .await?;
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} (id, started_at, status, dry_run) \
+         SELECT $1, $2, 'running', $3 \
+         WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE status = 'running')"
+    )))
+    .bind(&id)
+    .bind(now)
+    .bind(dry_run)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((inserted.rows_affected() == 1).then_some((id, now)))
 }
 
 // -- ExternalIdRepository --
@@ -3085,16 +3210,19 @@ fn pg_row_to_entra_state(r: &sqlx::postgres::PgRow) -> EntraUserState {
 }
 
 fn pg_row_to_entra_run(r: &sqlx::postgres::PgRow) -> EntraSyncRun {
+    // The counters are INTEGER (INT4) columns: decoding them straight into
+    // i64 panics in sqlx ("INT8 is not compatible with INT4"), so read i32
+    // and widen, exactly as row_to_ad_sync_run does for the AD table.
     EntraSyncRun {
         id: r.get("id"),
         started_at: r.get("started_at"),
         completed_at: r.get("completed_at"),
         status: EntraRunStatus::parse(r.get("status")),
-        users_created: r.get("users_created"),
-        users_updated: r.get("users_updated"),
-        users_disabled: r.get("users_disabled"),
-        users_skipped: r.get("users_skipped"),
-        errors: r.get("errors"),
+        users_created: r.get::<i32, _>("users_created") as i64,
+        users_updated: r.get::<i32, _>("users_updated") as i64,
+        users_disabled: r.get::<i32, _>("users_disabled") as i64,
+        users_skipped: r.get::<i32, _>("users_skipped") as i64,
+        errors: r.get::<i32, _>("errors") as i64,
         error_details: r.get("error_details"),
         dry_run: r.get("dry_run"),
     }
@@ -3196,11 +3324,11 @@ impl EntraSyncRunRepository for PostgresRepository {
         .bind(id)
         .bind(Utc::now())
         .bind(status.as_str())
-        .bind(users_created)
-        .bind(users_updated)
-        .bind(users_disabled)
-        .bind(users_skipped)
-        .bind(errors)
+        .bind(users_created as i32)
+        .bind(users_updated as i32)
+        .bind(users_disabled as i32)
+        .bind(users_skipped as i32)
+        .bind(errors as i32)
         .bind(error_details)
         .execute(&self.pool)
         .await?;
@@ -3220,6 +3348,28 @@ impl EntraSyncRunRepository for PostgresRepository {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.iter().map(pg_row_to_entra_run).collect())
+    }
+
+    async fn claim_entra_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<EntraSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "entra_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| EntraSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: EntraRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
     }
 }
 
@@ -3974,7 +4124,7 @@ use crate::models::device_sync::{
     DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
     DeviceSyncResource, DeviceSyncRun, DeviceSyncRunStatus,
 };
-use crate::models::item::{Item, ItemHolding, ItemType, RepairPart};
+use crate::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
 use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
 use crate::models::kb::KbArticle;
 use crate::models::page::{Page, PageRequest};
@@ -3985,12 +4135,15 @@ use crate::models::report::{AssetReport, ReportBucket, ReportDimension};
 use crate::models::routing::RoutingRule;
 use crate::models::saved_view::SavedView;
 use crate::models::ticket::{
-    NewTicketComment, Ticket, TicketAttachment, TicketComment, TicketFilter, TicketPatch,
-    TicketPriority, TicketScope, TicketSource, TicketStatus,
+    NewTicketComment, RequesterIdentity, Ticket, TicketAttachment, TicketComment, TicketFilter,
+    TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::Postgres;
 
+use super::repository::{
+    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
+};
 use super::repository::{
     AssetEventRepository, AssetRepository, CannedResponseRepository, ChangeSetRepository,
     ChargeRepository, ConsoleUserRepository, CsatRepository, CustodyRepository,
@@ -4073,19 +4226,6 @@ impl PgWhere {
         }
         q
     }
-}
-
-/// Escape the `LIKE`/`ILIKE` metacharacters so a user typing `100%` searches
-/// for the literal string. Paired with `ESCAPE '\'` at every use site.
-fn escape_like(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
-    for c in input.chars() {
-        if c == '\\' || c == '%' || c == '_' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 const ASSET_COLUMNS: &str = "id, asset_tag, serial_number, asset_type, make, model, status, \
@@ -4186,10 +4326,44 @@ fn bind_patch_value<'q>(q: PgQuery<'q>, column: &str, value: &PatchValue) -> PgQ
         PatchValue::Null => match column {
             "purchase_cost_cents" => q.bind(Option::<i64>::None),
             "aue_date" | "purchase_date" | "warranty_expires" => q.bind(Option::<NaiveDate>::None),
-            "last_sync_at" => q.bind(Option::<DateTime<Utc>>::None),
+            // Every timestamptz column a patch can clear, tickets' included: a
+            // NULL bound as text is a type error against timestamptz, which
+            // made reopening a ticket (clearing resolved_at/closed_at) fail.
+            "last_sync_at" | "sla_due_at" | "resolution_due_at" | "first_response_at"
+            | "resolved_at" | "closed_at" => q.bind(Option::<DateTime<Utc>>::None),
             _ => q.bind(Option::<String>::None),
         },
     }
+}
+
+/// A site boundary over `assets.school_org_sourced_id`, numbered from `w`'s
+/// next placeholder: `IN (…)`, widened to `(… OR IS NULL)` when the
+/// unassigned pool is granted. Returned rather than appended so the caller
+/// places it — on the assets table directly, or inside the event filter's
+/// `assets` subquery — and the two cannot drift on how a boundary reads.
+/// `None` for an empty list, which means no restriction.
+fn school_scope_condition(
+    w: &PgWhere,
+    schools: &[String],
+    include_unscoped: bool,
+) -> Option<(String, Vec<PgBind>)> {
+    if schools.is_empty() {
+        return None;
+    }
+    let start = w.next_idx();
+    let placeholders: Vec<String> = (0..schools.len())
+        .map(|i| format!("${}", start + i))
+        .collect();
+    let in_list = format!("school_org_sourced_id IN ({})", placeholders.join(", "));
+    let condition = if include_unscoped {
+        format!("({in_list} OR school_org_sourced_id IS NULL)")
+    } else {
+        in_list
+    };
+    Some((
+        condition,
+        schools.iter().map(|v| PgBind::Text(v.clone())).collect(),
+    ))
 }
 
 /// Push every [`AssetFilter`] field into SQL. Called once per list/count.
@@ -4211,45 +4385,32 @@ fn asset_where(filter: &AssetFilter) -> PgWhere {
     if let Some(v) = &filter.school_org_sourced_id {
         w.eq("school_org_sourced_id", PgBind::Text(v.clone()));
     }
-    if !filter.school_org_sourced_ids.is_empty() {
-        // ANDed with the single filter above, so an operator's choice narrows
-        // within a token's boundary and can never widen past it.
-        let start = w.next_idx();
-        let placeholders: Vec<String> = (0..filter.school_org_sourced_ids.len())
-            .map(|i| format!("${}", start + i))
-            .collect();
-        let in_list = format!("school_org_sourced_id IN ({})", placeholders.join(", "));
-        let condition = if filter.include_unscoped_school {
-            format!("({in_list} OR school_org_sourced_id IS NULL)")
-        } else {
-            in_list
-        };
-        w.raw(
-            condition,
-            filter
-                .school_org_sourced_ids
-                .iter()
-                .map(|v| PgBind::Text(v.clone()))
-                .collect(),
-        );
+    // ANDed with the single filter above, so an operator's choice narrows
+    // within a token's boundary and can never widen past it.
+    if let Some((condition, binds)) = school_scope_condition(
+        &w,
+        &filter.school_org_sourced_ids,
+        filter.include_unscoped_school,
+    ) {
+        w.raw(condition, binds);
+    }
+    if filter.no_school {
+        w.raw("school_org_sourced_id IS NULL".to_string(), vec![]);
     }
     if let Some(v) = &filter.assigned_user_sourced_id {
         w.eq("assigned_user_sourced_id", PgBind::Text(v.clone()));
     }
     if let Some(prefix) = &filter.org_unit_path_prefix {
-        // The path itself plus everything strictly below it. A plain
-        // `LIKE prefix || '%'` would also match a sibling OU whose name merely
-        // starts with the same characters (`/Students2` under `/Students`).
+        // The path itself plus everything strictly below it, normalised the
+        // same way as the SQLite driver (`ou_prefix_patterns`).
+        let (exact, like) = super::ou_prefix_patterns(prefix);
         let i = w.next_idx();
         w.raw(
             format!(
                 "(org_unit_path = ${i} OR org_unit_path LIKE ${} ESCAPE '\\')",
                 i + 1
             ),
-            vec![
-                PgBind::Text(prefix.clone()),
-                PgBind::Text(format!("{}/%", escape_like(prefix.trim_end_matches('/')))),
-            ],
+            vec![PgBind::Text(exact), PgBind::Text(like)],
         );
     }
     if let Some(assigned) = filter.assigned {
@@ -4270,6 +4431,17 @@ fn asset_where(filter: &AssetFilter) -> PgWhere {
     if let Some(d) = filter.warranty_before {
         let i = w.next_idx();
         w.raw(format!("warranty_expires < ${i}"), vec![PgBind::Date(d)]);
+    }
+    if let Some(d) = filter.aue_from {
+        let i = w.next_idx();
+        w.raw(format!("aue_date >= ${i}"), vec![PgBind::Date(d)]);
+    }
+    if let Some(d) = filter.warranty_from {
+        let i = w.next_idx();
+        w.raw(format!("warranty_expires >= ${i}"), vec![PgBind::Date(d)]);
+    }
+    if filter.aue_unknown {
+        w.raw("aue_date IS NULL".to_string(), vec![]);
     }
     if let Some(q) = &filter.search {
         // ILIKE, not LIKE: Postgres `LIKE` is case-sensitive and the filter is
@@ -4319,6 +4491,18 @@ fn asset_event_where(filter: &AssetEventFilter) -> PgWhere {
         w.raw(
             format!("asset_id IN (SELECT id FROM assets WHERE school_org_sourced_id = ${i})"),
             vec![PgBind::Text(v.clone())],
+        );
+    }
+    // The site boundary: every granted school at once (and the pool when
+    // granted), through the same subquery, ANDed with the pick above.
+    if let Some((condition, binds)) = school_scope_condition(
+        &w,
+        &filter.school_org_sourced_ids,
+        filter.include_unscoped_school,
+    ) {
+        w.raw(
+            format!("asset_id IN (SELECT id FROM assets WHERE {condition})"),
+            binds,
         );
     }
     if let Some(t) = filter.since {
@@ -4393,7 +4577,7 @@ fn device_run_from_row(r: &PgRow) -> Result<DeviceSyncRun> {
 
 const CHANGE_SET_COLUMNS: &str =
     "id, kind, status, created_by, plan_hash, expected_item_count, summary, created_at, \
-     committed_at";
+     committed_at, claimed_at";
 
 fn change_set_from_row(r: &PgRow) -> Result<ChangeSet> {
     let summary: String = r.get("summary");
@@ -4408,6 +4592,7 @@ fn change_set_from_row(r: &PgRow) -> Result<ChangeSet> {
             .map_err(|e| ChalkError::Serialization(format!("change_sets.summary: {e}")))?,
         created_at: r.get("created_at"),
         committed_at: r.get("committed_at"),
+        claimed_at: r.get("claimed_at"),
     })
 }
 
@@ -4633,7 +4818,7 @@ impl AssetRepository for PostgresRepository {
     }
 
     async fn update_asset(&self, id: &str, patch: &AssetPatch) -> Result<bool> {
-        update_asset_on(&self.pool, id, patch).await
+        update_asset_on(&self.pool, id, patch, &[]).await
     }
 
     async fn apply_patch_with_event(
@@ -4642,15 +4827,34 @@ impl AssetRepository for PostgresRepository {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
+        self.apply_patch_guarded(
+            id,
+            &super::repository::AssetGuard::NONE,
+            patch,
+            std::slice::from_ref(event),
+        )
+        .await
+    }
+
+    async fn apply_patch_guarded(
+        &self,
+        id: &str,
+        guard: &super::repository::AssetGuard<'_>,
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = update_asset_on(&mut *tx, id, patch).await?;
-        // Roll back rather than log an event against an id that does not exist,
-        // matching SQLite exactly — the parity test asserts both backends agree.
+        let updated = update_asset_guarded_on(&mut *tx, id, patch, guard).await?;
+        // Roll back rather than log an event against a change that did not
+        // happen (a missing id, or a row that no longer passes the guard), matching
+        // SQLite exactly — the parity test asserts both backends agree.
         if !updated {
             tx.rollback().await?;
             return Ok(false);
         }
-        append_event_on(&mut *tx, event).await?;
+        for event in events {
+            append_event_on(&mut *tx, event).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -4659,13 +4863,39 @@ impl AssetRepository for PostgresRepository {
 /// The `UPDATE assets` statement, over any executor, so the plain and the
 /// transactional callers cannot drift on set-clause, `updated_at` stamping or
 /// the empty-patch case.
-async fn update_asset_on<'e, E>(exec: E, id: &str, patch: &AssetPatch) -> Result<bool>
+async fn update_asset_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    guard: &[MatchState],
+) -> Result<bool>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
+    update_asset_guarded_on(
+        exec,
+        id,
+        patch,
+        &super::repository::AssetGuard::match_state_in(guard),
+    )
+    .await
+}
+
+/// [`update_asset_on`] with the full [`AssetGuard`](super::repository::AssetGuard):
+/// a match-state set and, optionally, the exact assignee the row must hold.
+async fn update_asset_guarded_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    asset_guard: &super::repository::AssetGuard<'_>,
+) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let guard = asset_guard.match_states;
     let changes = patch.changes();
 
-    if changes.is_empty() {
+    if changes.is_empty() && asset_guard.is_none() && patch.require_status.is_empty() {
         let exists = sqlx::query("SELECT 1 FROM assets WHERE id = $1")
             .bind(id)
             .fetch_optional(exec)
@@ -4673,24 +4903,58 @@ where
         return Ok(exists.is_some());
     }
 
+    // A guarded empty patch is still an UPDATE (of nothing), so the check
+    // takes the row lock and cannot race the events appended after it.
     let mut sets: Vec<String> = changes
         .iter()
         .enumerate()
         .map(|(i, (col, _))| format!("{col} = ${}", i + 1))
         .collect();
-    let updated_idx = changes.len() + 1;
-    sets.push(format!("updated_at = ${updated_idx}"));
-    let sql = format!(
-        "UPDATE assets SET {} WHERE id = ${}",
-        sets.join(", "),
-        updated_idx + 1
-    );
+    let mut n = changes.len();
+    if changes.is_empty() {
+        sets.push("match_state = match_state".to_string());
+    } else {
+        n += 1;
+        sets.push(format!("updated_at = ${n}"));
+    }
+    n += 1;
+    let mut sql = format!("UPDATE assets SET {} WHERE id = ${n}", sets.join(", "));
+    if !guard.is_empty() {
+        let slots: Vec<String> = guard
+            .iter()
+            .map(|_| {
+                n += 1;
+                format!("${n}")
+            })
+            .collect();
+        sql.push_str(&format!(" AND match_state IN ({})", slots.join(", ")));
+    }
+    if asset_guard.assignee.is_some() {
+        // NULL-safe equality: `=` would never match an unassigned row.
+        n += 1;
+        sql.push_str(&format!(
+            " AND assigned_user_sourced_id IS NOT DISTINCT FROM ${n}"
+        ));
+    }
+    // The patch's own status compare-and-set (desk lifecycle moves): closed
+    // enum literals, interpolated by the model so both drivers agree.
+    sql.push_str(&patch.status_guard_sql());
 
     let mut q = super::dyn_query(&sql);
-    for (col, value) in &changes {
-        q = bind_patch_value(q, col, value);
+    if !changes.is_empty() {
+        for (col, value) in &changes {
+            q = bind_patch_value(q, col, value);
+        }
+        q = q.bind(Utc::now());
     }
-    let result = q.bind(Utc::now()).bind(id).execute(exec).await?;
+    q = q.bind(id);
+    for state in guard {
+        q = q.bind(state.as_str());
+    }
+    if let Some(assignee) = asset_guard.assignee {
+        q = q.bind(assignee.map(str::to_string));
+    }
+    let result = q.execute(exec).await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -4800,9 +5064,12 @@ impl JobRepository for PostgresRepository {
     }
 
     async fn claim(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
+        // `run_after` re-checked: a stale selection must not bypass the retry
+        // delay of a job re-queued since it was selected.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'running', started_at = $1, attempt = attempt + 1, \
-             updated_at = $1 WHERE id = $2 AND status = 'queued'",
+             updated_at = $1 WHERE id = $2 AND status = 'queued' \
+             AND (run_after IS NULL OR run_after <= $1)",
         )
         .bind(now)
         .bind(id)
@@ -4812,6 +5079,12 @@ impl JobRepository for PostgresRepository {
     }
 
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool> {
+        if !status.is_settlement() {
+            return Err(crate::error::ChalkError::Sync(format!(
+                "a running job cannot be finished as {}",
+                status.as_str()
+            )));
+        }
         let now = Utc::now();
         let result = sqlx::query(
             "UPDATE jobs SET status = $1, finished_at = $2, last_error = $3, updated_at = $2 \
@@ -4847,11 +5120,23 @@ impl JobRepository for PostgresRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE jobs SET updated_at = $1 WHERE id = $2 AND status = 'running'")
+                .bind(now)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn fail_abandoned(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        // The lease is `updated_at` (claim, then every heartbeat), not
+        // `started_at`, which would sweep a live job that runs long.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'failed', finished_at = $1, updated_at = $1, \
-             last_error = 'abandoned (process restart)' \
-             WHERE status = 'running' AND started_at IS NOT NULL AND started_at < $2",
+             last_error = 'abandoned (its worker stopped renewing the lease)' \
+             WHERE status = 'running' AND updated_at < $2",
         )
         .bind(Utc::now())
         .bind(cutoff)
@@ -4940,14 +5225,10 @@ fn console_user_from_pg_row(r: &PgRow) -> ConsoleUser {
         email: r.get("email"),
         display_name: r.get("display_name"),
         password_hash: r.get("password_hash"),
-        role: r
-            .get::<String, _>("role")
-            .parse()
-            .unwrap_or(ConsoleRole::Technician),
-        status: r
-            .get::<String, _>("status")
-            .parse()
-            .unwrap_or(ConsoleUserStatus::Active),
+        // Fail closed on an unreadable value (it used to read as an active
+        // technician): see `ConsoleRole::from_stored`.
+        role: ConsoleRole::from_stored(&r.get::<String, _>("role")),
+        status: ConsoleUserStatus::from_stored(&r.get::<String, _>("status")),
         totp_secret: r.get("totp_secret"),
         totp_confirmed: r.get("totp_confirmed"),
         totp_recovery: r.get("totp_recovery"),
@@ -5064,12 +5345,31 @@ impl ConsoleUserRepository for PostgresRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn set_totp_recovery(&self, id: &str, recovery_json: &str) -> Result<bool> {
+    async fn swap_totp_recovery(
+        &self,
+        id: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE console_users SET totp_recovery = $2, updated_at = NOW() WHERE id = $1",
+            "UPDATE console_users SET totp_recovery = $3, updated_at = NOW() \
+             WHERE id = $1 AND totp_recovery = $2",
         )
         .bind(id)
-        .bind(recovery_json)
+        .bind(expected)
+        .bind(replacement)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn claim_totp_step(&self, id: &str, step: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE console_users SET totp_last_step = $2 \
+             WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
+        )
+        .bind(id)
+        .bind(step)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -5256,17 +5556,22 @@ impl ChargeRepository for PostgresRepository {
         id: &str,
         status: ChargeStatus,
         insurance_applied: bool,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        // Compare-and-set: only an outstanding charge changes disposition.
+        if !ChargeStatus::Assessed.can_transition_to(status) {
+            return Ok(false);
+        }
+        let result = sqlx::query(
             "UPDATE charges SET status = $1, insurance_applied = $2, updated_at = now() \
-             WHERE id = $3",
+             WHERE id = $3 AND status = $4",
         )
         .bind(status.as_str())
         .bind(insurance_applied)
         .bind(id)
+        .bind(ChargeStatus::Assessed.as_str())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -5304,8 +5609,10 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT (resource_type) DO UPDATE SET \
                page_token = EXCLUDED.page_token, \
-               last_full_sync_at = EXCLUDED.last_full_sync_at, \
-               last_delta_at = EXCLUDED.last_delta_at, \
+               last_full_sync_at = GREATEST(google_device_sync_cursors.last_full_sync_at, \
+                 EXCLUDED.last_full_sync_at), \
+               last_delta_at = GREATEST(google_device_sync_cursors.last_delta_at, \
+                 EXCLUDED.last_delta_at), \
                status = EXCLUDED.status, \
                error_message = EXCLUDED.error_message, \
                updated_at = EXCLUDED.updated_at",
@@ -5347,6 +5654,54 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
         })
     }
 
+    /// Under a table lock that excludes other claimers (but not readers):
+    /// abandon stale `running` rows, then insert a `running` row only if no
+    /// row is running. Two claimers serialise on the lock, so at most one
+    /// inserts.
+    async fn claim_run(
+        &self,
+        mode: DeviceSyncMode,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeviceSyncRun>> {
+        let started_at = Utc::now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("LOCK TABLE google_device_sync_runs IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE google_device_sync_runs SET status = 'failed', completed_at = $1, \
+             error_message = $2 WHERE status = 'running' AND started_at < $3",
+        )
+        .bind(started_at)
+        .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+        .bind(stale_before)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "INSERT INTO google_device_sync_runs (started_at, status, mode, dry_run) \
+             SELECT $1, 'running', $2, $3 \
+             WHERE NOT EXISTS (SELECT 1 FROM google_device_sync_runs WHERE status = 'running') \
+             RETURNING id",
+        )
+        .bind(started_at)
+        .bind(mode.as_str())
+        .bind(dry_run)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(|row| DeviceSyncRun {
+            id: row.get("id"),
+            started_at,
+            completed_at: None,
+            status: DeviceSyncRunStatus::Running,
+            mode,
+            counters: DeviceSyncCounters::default(),
+            dry_run,
+            error_message: None,
+        }))
+    }
+
     async fn update_run_counters(&self, id: i64, counters: &DeviceSyncCounters) -> Result<()> {
         // Every counter is BIGINT and every bind is `i64`. Narrowing to `i32`
         // here (as `update_google_sync_run` above does) truncates silently
@@ -5381,7 +5736,7 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
             "UPDATE google_device_sync_runs SET status = $1, completed_at = $2, \
              devices_seen = $3, devices_created = $4, devices_updated = $5, \
              devices_matched = $6, devices_unmatched = $7, api_calls = $8, \
-             throttle_events = $9, error_message = $10 WHERE id = $11",
+             throttle_events = $9, error_message = $10 WHERE id = $11 AND status = 'running'",
         )
         .bind(status.as_str())
         .bind(Utc::now())
@@ -5452,8 +5807,8 @@ impl ChangeSetRepository for PostgresRepository {
 
         sqlx::query(
             "INSERT INTO change_sets (id, kind, status, created_by, plan_hash, \
-             expected_item_count, summary, created_at, committed_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             expected_item_count, summary, created_at, committed_at, claimed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&set.id)
         .bind(set.kind.as_str())
@@ -5464,6 +5819,7 @@ impl ChangeSetRepository for PostgresRepository {
         .bind(summary)
         .bind(set.created_at)
         .bind(set.committed_at)
+        .bind(set.claimed_at)
         .execute(&mut *tx)
         .await?;
 
@@ -5648,10 +6004,13 @@ impl ChangeSetRepository for PostgresRepository {
             });
         }
 
+        // claimed_at is what the interrupted-commit window runs from.
         let result = sqlx::query(
-            "UPDATE change_sets SET status = 'committing' WHERE id = $1 AND status = 'planned'",
+            "UPDATE change_sets SET status = 'committing', claimed_at = $2 \
+             WHERE id = $1 AND status = 'planned'",
         )
         .bind(id)
+        .bind(Utc::now())
         .execute(&mut *tx)
         .await?;
 
@@ -5683,15 +6042,48 @@ impl ChangeSetRepository for PostgresRepository {
         // the whole thing back.
         let mut tx = self.pool.begin().await?;
 
-        // (a) the item's asset id.
-        let row = sqlx::query("SELECT asset_id FROM change_set_items WHERE id = $1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        // (a) the item's asset id, and what its preview showed.
+        let row = sqlx::query(
+            "SELECT asset_id, field, old_value, remote_target, op \
+             FROM change_set_items WHERE id = $1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else {
             return Err(ChalkError::Database(sqlx::Error::RowNotFound));
         };
         let asset_id: Option<String> = row.get("asset_id");
+
+        // (a2) compare-and-set: a local item writes only over the value its
+        // preview showed. FOR UPDATE holds the asset row until the write.
+        // Google items are not checked: Google already applied them.
+        let local = row.get::<String, _>("remote_target") == RemoteTarget::Local.as_str()
+            && row.get::<String, _>("op") != ChangeSetOp::Create.as_str();
+        let column = crate::models::change_set::drift_checked_column(
+            row.get::<Option<String>, _>("field").as_deref(),
+        );
+        if let (true, Some(_), Some(column), Some(asset_id)) =
+            (local, asset_patch, column, asset_id.as_deref())
+        {
+            // `column` comes from DRIFT_CHECKED_COLUMNS, never from the row.
+            let current: Option<String> = super::dyn_query(&format!(
+                "SELECT {column}::text AS v FROM assets WHERE id = $1 FOR UPDATE"
+            ))
+            .bind(asset_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|r| r.get("v"));
+            let previewed: Option<String> = row.get("old_value");
+            if let Some(reason) = crate::models::change_set::drift_reason(
+                column,
+                previewed.as_deref(),
+                current.as_deref(),
+            ) {
+                // Returning drops `tx`: Postgres rolls back, nothing written.
+                return Err(ChalkError::Validation(reason));
+            }
+        }
 
         // (b) the asset write, when there is one.
         if let (Some(patch), Some(asset_id)) = (asset_patch, asset_id.as_deref()) {
@@ -5812,37 +6204,92 @@ impl ChangeSetRepository for PostgresRepository {
             ));
         }
 
-        sqlx::query("UPDATE change_set_items SET status = $1, error = $2 WHERE id = $3")
-            .bind(status.as_str())
-            .bind(error)
-            .bind(item_id)
-            .execute(&self.pool)
-            .await?;
+        // `applied_at = NULL` as SQLite does: a non-applied outcome must not
+        // keep the timestamp of an application that is no longer true.
+        sqlx::query(
+            "UPDATE change_set_items SET status = $1, error = $2, applied_at = NULL WHERE id = $3",
+        )
+        .bind(status.as_str())
+        .bind(error)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     async fn finish_commit(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE change_sets SET status = $1, committed_at = $2 WHERE id = $3")
-            .bind(ChangeSetStatus::Committed.as_str())
+        let op = "finish_commit";
+        let sql = format!(
+            "UPDATE change_sets SET status = $1, committed_at = $2 WHERE id = $3 AND {}",
+            change_set_move_guard(op, "$4")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
             .bind(Utc::now())
             .bind(id)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() != 1 {
+            return Err(ChalkError::Sync(format!(
+                "change set {id} is not committing; refusing to mark it committed"
+            )));
+        }
         Ok(())
     }
 
     async fn discard_change_set(&self, id: &str) -> Result<bool> {
+        let op = "discard_change_set";
+        // Only a set no commit ever claimed: a re-armed set is planned again
+        // but may have partly landed (see the SQLite driver).
+        let sql = format!(
+            "UPDATE change_sets SET status = $1 WHERE id = $2 AND claimed_at IS NULL AND {}",
+            change_set_move_guard(op, "$3")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn exclude_item(&self, change_set_id: &str, item_id: i64) -> Result<bool> {
+        // FOR SHARE on the set row: a concurrent claim (which updates that
+        // row) waits for this statement, so an item is never struck out of a
+        // set that has already started committing.
         let result = sqlx::query(
-            "UPDATE change_sets SET status = 'discarded' WHERE id = $1 AND status = 'planned'",
+            "UPDATE change_set_items SET status = 'skipped', error = NULL, applied_at = NULL \
+             WHERE id = $1 AND change_set_id = $2 AND status = 'pending' \
+             AND EXISTS (SELECT 1 FROM change_sets WHERE id = $2 AND status = 'planned' \
+             FOR SHARE)",
         )
-        .bind(id)
+        .bind(item_id)
+        .bind(change_set_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
     }
 
     async fn rearm_failed_items(&self, change_set_id: &str) -> Result<i64> {
+        // Status first, conditionally — the write takes the row lock, and
+        // when it does not land nothing else is touched. See the SQLite
+        // driver and `CHANGE_SET_MOVES`.
+        let op = "rearm_failed_items";
         let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "UPDATE change_sets SET status = $1 WHERE id = $2 AND {}",
+            change_set_move_guard(op, "$3")
+        );
+        let moved = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(change_set_id)
+            .bind(change_set_interrupted_cutoff(Utc::now()))
+            .execute(&mut *tx)
+            .await?;
+        if moved.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(0);
+        }
 
         let result = sqlx::query(
             "UPDATE change_set_items SET status = 'pending', error = NULL, applied_at = NULL \
@@ -5851,11 +6298,6 @@ impl ChangeSetRepository for PostgresRepository {
         .bind(change_set_id)
         .execute(&mut *tx)
         .await?;
-
-        sqlx::query("UPDATE change_sets SET status = 'planned' WHERE id = $1")
-            .bind(change_set_id)
-            .execute(&mut *tx)
-            .await?;
 
         tx.commit().await?;
         Ok(result.rows_affected() as i64)
@@ -5929,6 +6371,26 @@ fn ticket_where(filter: &TicketFilter, scope: &TicketScope) -> PgWhere {
     }
     if let Some(v) = &filter.requester_user_sourced_id {
         w.eq("requester_user_sourced_id", PgBind::Text(v.clone()));
+    }
+    if let Some(who) = &filter.requested_by {
+        // Either identity, matching `RequesterMatch::matches` row for row.
+        let n = w.next_idx();
+        match who.email_lowercase() {
+            Some(email) => w.raw(
+                format!(
+                    "(requester_user_sourced_id = ${n} OR LOWER(TRIM(requester_email)) = ${})",
+                    n + 1
+                ),
+                vec![
+                    PgBind::Text(who.user_sourced_id.clone()),
+                    PgBind::Text(email),
+                ],
+            ),
+            None => w.raw(
+                format!("requester_user_sourced_id = ${n}"),
+                vec![PgBind::Text(who.user_sourced_id.clone())],
+            ),
+        }
     }
     if let Some(v) = &filter.school_org_sourced_id {
         w.eq("school_org_sourced_id", PgBind::Text(v.clone()));
@@ -6176,27 +6638,62 @@ impl TicketRepository for PostgresRepository {
         .await?
         .get(0);
 
-        if !comment.is_internal {
-            // `IS DISTINCT FROM`, not `<>`: the requester is NULL on an
-            // email-sourced ticket, and `NULL <> 'tech-1'` is NULL, which would
-            // make the whole clause false and silently skip the stamp.
-            sqlx::query(
-                "UPDATE tickets SET first_response_at = $1, updated_at = $1 \
-                 WHERE id = $2 AND first_response_at IS NULL \
-                 AND requester_user_sourced_id IS DISTINCT FROM $3",
-            )
-            .bind(now)
+        // What the comment does to its ticket — first response, a requester's
+        // reply bringing it back — is `NewTicketComment::ticket_patch`, the
+        // rule SQLite applies too. (This driver used to decide the stamp with
+        // `requester IS DISTINCT FROM author`, and NULL is not distinct from
+        // NULL, so a console reply on a mailed-in ticket never stamped.)
+        // `FOR UPDATE OF t` holds the row until commit, so a concurrent status
+        // change cannot land between this read and the UPDATE below.
+        let row = sqlx::query(
+            "SELECT t.status, t.requester_user_sourced_id, t.first_response_at, \
+             COALESCE(t.requester_email, u.email) AS requester_address \
+             FROM tickets t LEFT JOIN users u ON u.sourced_id = t.requester_user_sourced_id \
+             WHERE t.id = $1 FOR UPDATE OF t",
+        )
+        .bind(&comment.ticket_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let patch = match &row {
+            Some(r) => {
+                let requester_id: Option<String> = r.get("requester_user_sourced_id");
+                let requester_address: Option<String> = r.get("requester_address");
+                let answered = r
+                    .get::<Option<DateTime<Utc>>, _>("first_response_at")
+                    .is_some();
+                comment.ticket_patch(
+                    &RequesterIdentity {
+                        user_sourced_id: requester_id.as_deref(),
+                        email: requester_address.as_deref(),
+                    },
+                    TicketStatus::parse(&r.get::<String, _>("status"))?,
+                    answered,
+                    now,
+                )
+            }
+            None => TicketPatch::default(),
+        };
+        let changes = crate::db::sqlite::ticket_patch_changes(&patch);
+        let mut sets: Vec<String> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, (col, _))| format!("{col} = ${}", i + 1))
+            .collect();
+        let updated_idx = changes.len() + 1;
+        sets.push(format!("updated_at = ${updated_idx}"));
+        let sql = format!(
+            "UPDATE tickets SET {} WHERE id = ${}",
+            sets.join(", "),
+            updated_idx + 1
+        );
+        let mut q = super::dyn_query(&sql);
+        for (col, value) in &changes {
+            q = bind_patch_value(q, col, value);
+        }
+        q.bind(now)
             .bind(&comment.ticket_id)
-            .bind(&comment.author_user_sourced_id)
             .execute(&mut *tx)
             .await?;
-        } else {
-            sqlx::query("UPDATE tickets SET updated_at = $1 WHERE id = $2")
-                .bind(now)
-                .bind(&comment.ticket_id)
-                .execute(&mut *tx)
-                .await?;
-        }
 
         tx.commit().await?;
         Ok(TicketComment {
@@ -6451,7 +6948,9 @@ fn item_from_pg_row(r: &sqlx::postgres::PgRow) -> Item {
         name: r.get("name"),
         item_type: ItemType::parse(r.get("item_type")).unwrap_or(ItemType::Accessory),
         notes: r.get("notes"),
-        quantity_total: r.get("quantity_total"),
+        // INTEGER (int4) in migration 045, and sqlx will not decode int4 into
+        // an i64: reading it as i64 panicked on every items page.
+        quantity_total: pg_int4_column(r, "quantity_total"),
         unit_cost_cents: r.get("unit_cost_cents"),
         low_stock_threshold: r.get("low_stock_threshold"),
         school_org_sourced_id: r.get("school_org_sourced_id"),
@@ -6465,11 +6964,18 @@ fn holding_from_pg_row(r: &sqlx::postgres::PgRow) -> ItemHolding {
         id: r.get("id"),
         item_id: r.get("item_id"),
         user_sourced_id: r.get("user_sourced_id"),
-        quantity: r.get("quantity"),
+        quantity: pg_int4_column(r, "quantity"),
         issued_at: r.get("issued_at"),
         returned_at: r.get("returned_at"),
         actor: r.get("actor"),
     }
+}
+
+/// Read an `INTEGER` (int4) column into the `i64` the models use. sqlx's
+/// Postgres decoder is strict — int4 is not an `i64` — so `row.get::<i64>`
+/// on these columns panics; SQLite has one integer type and never noticed.
+fn pg_int4_column(r: &sqlx::postgres::PgRow, column: &str) -> i64 {
+    i64::from(r.get::<i32, _>(column))
 }
 
 fn asset_report_from_pg_row(r: &sqlx::postgres::PgRow) -> AssetReport {
@@ -6704,29 +7210,45 @@ impl PermissionSetRepository for PostgresRepository {
     }
 
     async fn get_console_authz(&self, console_user_id: &str) -> Result<Option<ConsoleAuthz>> {
-        let user = sqlx::query(
-            "SELECT permission_set_id, include_unscoped FROM console_users WHERE id = $1",
-        )
-        .bind(console_user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(user) = user else {
-            return Ok(None);
-        };
-        let sites: Vec<String> = sqlx::query(
-            "SELECT school_org_sourced_id FROM console_user_sites \
-             WHERE console_user_id = $1 ORDER BY school_org_sourced_id",
+        Ok(self
+            .get_console_access(console_user_id)
+            .await?
+            .map(|a| a.authz))
+    }
+
+    async fn get_console_access(
+        &self,
+        console_user_id: &str,
+    ) -> Result<Option<crate::models::permission::ConsoleAccess>> {
+        // ONE statement (one snapshot under READ COMMITTED): the account row
+        // and its site grants from the same committed state. Two statements
+        // let a concurrent set_console_authz land in between and yield the
+        // old set with the new grants (ConsoleAuthorization NoWidening).
+        let rows = sqlx::query(
+            "SELECT u.role, u.status, u.permission_set_id, u.include_unscoped, \
+                    s.school_org_sourced_id AS site \
+             FROM console_users u \
+             LEFT JOIN console_user_sites s ON s.console_user_id = u.id \
+             WHERE u.id = $1 \
+             ORDER BY s.school_org_sourced_id",
         )
         .bind(console_user_id)
         .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|r| r.get("school_org_sourced_id"))
-        .collect();
-        Ok(Some(ConsoleAuthz {
-            permission_set_id: user.get("permission_set_id"),
-            include_unscoped: user.get("include_unscoped"),
-            sites,
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::models::permission::ConsoleAccess {
+            role: ConsoleRole::from_stored(&first.get::<String, _>("role")),
+            status: ConsoleUserStatus::from_stored(&first.get::<String, _>("status")),
+            authz: ConsoleAuthz {
+                permission_set_id: first.get("permission_set_id"),
+                include_unscoped: first.get("include_unscoped"),
+                sites: rows
+                    .iter()
+                    .filter_map(|r| r.get::<Option<String>, _>("site"))
+                    .collect(),
+            },
         }))
     }
 
@@ -6889,11 +7411,42 @@ impl ItemRepository for PostgresRepository {
     }
 
     async fn delete_item(&self, id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = pg_lock_item_stock(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        if stock.issued > 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let result = sqlx::query("DELETE FROM items WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn adjust_item_total(&self, id: &str, quantity_total: i64) -> Result<Option<StockLevel>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = pg_lock_item_stock(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        if quantity_total < stock.issued + stock.consumed {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query("UPDATE items SET quantity_total = $1, updated_at = $2 WHERE id = $3")
+            .bind(quantity_total)
+            .bind(Utc::now())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: quantity_total - stock.issued - stock.consumed,
+        }))
     }
 
     async fn issued_quantity(&self, item_id: &str) -> Result<i64> {
@@ -6922,35 +7475,31 @@ impl ItemRepository for PostgresRepository {
         item_id: &str,
         repair_id: &str,
         quantity: i64,
-    ) -> Result<Option<RepairPart>> {
+    ) -> Result<Option<(RepairPart, StockLevel)>> {
         if quantity <= 0 {
             return Ok(None);
         }
         let mut tx = self.pool.begin().await?;
-        let item = sqlx::query("SELECT * FROM items WHERE id = $1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(item) = item else {
+        // Without the row lock, READ COMMITTED lets two repairs read the same
+        // availability and both insert: the shelf overdraws (SQLite's single
+        // writer happened to hide this; Postgres does not).
+        let Some(stock) = pg_lock_item_stock(&mut tx, item_id).await? else {
             return Ok(None);
         };
-        let total: i64 = item.get("quantity_total");
-        let issued: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0) FROM item_holdings \
-             WHERE item_id = $1 AND returned_at IS NULL",
+        // A closed repair's parts list is a record: refuse rather than append
+        // to it. The no-op UPDATE also takes the repair row's lock, so a
+        // concurrent close waits for this consumption or wins outright.
+        let open = sqlx::query(
+            "UPDATE repair_records SET closed_at = closed_at WHERE id = $1 AND closed_at IS NULL",
         )
-        .bind(item_id)
-        .fetch_one(&mut *tx)
+        .bind(repair_id)
+        .execute(&mut *tx)
         .await?;
-        let consumed: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0) FROM repair_parts WHERE item_id = $1",
-        )
-        .bind(item_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if total - issued - consumed < quantity {
+        if open.rows_affected() == 0 || stock.available() < quantity {
+            tx.rollback().await?;
             return Ok(None);
         }
+        let item = &stock.row;
         let part = RepairPart {
             id: uuid::Uuid::new_v4().to_string(),
             repair_id: repair_id.to_string(),
@@ -6974,7 +7523,11 @@ impl ItemRepository for PostgresRepository {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Some(part))
+        let level = StockLevel {
+            before: stock.available(),
+            after: stock.available() - quantity,
+        };
+        Ok(Some((part, level)))
     }
 
     async fn list_repair_parts(&self, repair_id: &str) -> Result<Vec<RepairPart>> {
@@ -6997,7 +7550,18 @@ impl ItemRepository for PostgresRepository {
             .collect())
     }
 
-    async fn create_holding(&self, holding: &ItemHolding) -> Result<()> {
+    async fn create_holding(&self, holding: &ItemHolding) -> Result<Option<StockLevel>> {
+        if holding.quantity <= 0 {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = pg_lock_item_stock(&mut tx, &holding.item_id).await? else {
+            return Ok(None);
+        };
+        if stock.available() < holding.quantity {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         sqlx::query(
             "INSERT INTO item_holdings (id, item_id, user_sourced_id, quantity, issued_at, returned_at, actor) \
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -7009,17 +7573,22 @@ impl ItemRepository for PostgresRepository {
         .bind(holding.issued_at)
         .bind(holding.returned_at)
         .bind(&holding.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: stock.available() - holding.quantity,
+        }))
     }
 
-    async fn return_holding(&self, id: &str) -> Result<bool> {
+    async fn return_holding(&self, item_id: &str, id: &str) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE item_holdings SET returned_at = $2 \
-             WHERE id = $1 AND returned_at IS NULL",
+            "UPDATE item_holdings SET returned_at = $3 \
+             WHERE id = $1 AND item_id = $2 AND returned_at IS NULL",
         )
         .bind(id)
+        .bind(item_id)
         .bind(Utc::now())
         .execute(&self.pool)
         .await?;
@@ -7047,18 +7616,88 @@ impl ItemRepository for PostgresRepository {
     }
 }
 
+/// One item's stock, read inside a transaction that holds its row lock.
+struct PgLockedStock {
+    row: PgRow,
+    total: i64,
+    issued: i64,
+    consumed: i64,
+}
+
+impl PgLockedStock {
+    fn available(&self) -> i64 {
+        self.total - self.issued - self.consumed
+    }
+}
+
+/// Take the item's row lock, then read its stock. `None` when the item does
+/// not exist. Same shape as the SQLite driver's `lock_item_stock`: the no-op
+/// `UPDATE` comes first so the reads after it cannot interleave with another
+/// stock movement on the same item.
+async fn pg_lock_item_stock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    item_id: &str,
+) -> Result<Option<PgLockedStock>> {
+    let locked = sqlx::query("UPDATE items SET updated_at = updated_at WHERE id = $1")
+        .bind(item_id)
+        .execute(&mut **tx)
+        .await?;
+    if locked.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let row = sqlx::query("SELECT * FROM items WHERE id = $1")
+        .bind(item_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM item_holdings \
+         WHERE item_id = $1 AND returned_at IS NULL",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let consumed: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM repair_parts WHERE item_id = $1",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some(PgLockedStock {
+        total: pg_int4_column(&row, "quantity_total"),
+        row,
+        issued,
+        consumed,
+    }))
+}
+
 #[async_trait]
 impl AttestationRepository for PostgresRepository {
     async fn create_attestation(&self, a: &Attestation) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the loan row (a no-op write) and learn whether it is still
+        // open: an ask is only ever about an open loan, and under READ
+        // COMMITTED the duplicate check below is only race-free behind it.
+        let open = sqlx::query(
+            "UPDATE custody_records SET checked_in_at = checked_in_at \
+             WHERE id = $1 AND checked_in_at IS NULL",
+        )
+        .bind(&a.custody_id)
+        .execute(&mut *tx)
+        .await?;
+        if open.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         // Nag, never duplicate: an open ask for the same loan wins.
         let existing: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM custody_attestations \
              WHERE custody_id = $1 AND responded_at IS NULL",
         )
         .bind(&a.custody_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         if existing > 0 {
+            tx.rollback().await?;
             return Ok(false);
         }
         sqlx::query(
@@ -7075,8 +7714,9 @@ impl AttestationRepository for PostgresRepository {
         .bind(a.condition.map(|c| c.as_str()))
         .bind(&a.note)
         .bind(&a.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -7182,6 +7822,86 @@ impl CustodyRepository for PostgresRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn check_out_custody(
+        &self,
+        record: &CustodyRecord,
+        patch: &AssetPatch,
+        event: &NewAssetEvent,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // The asset write first: its row lock serializes this with any other
+        // desk's check-out or check-in of the same device, so the open-loan
+        // check below cannot go stale before the insert.
+        if !update_asset_on(&mut *tx, &record.asset_id, patch, &[]).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM custody_records WHERE asset_id = $1 AND checked_in_at IS NULL",
+        )
+        .bind(&record.asset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        super::dyn_query(&format!(
+            "INSERT INTO custody_records ({PG_CUSTODY_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+        ))
+        .bind(&record.id)
+        .bind(&record.asset_id)
+        .bind(&record.user_sourced_id)
+        .bind(record.checked_out_at)
+        .bind(record.due_at)
+        .bind(record.checked_in_at)
+        .bind(&record.condition_out)
+        .bind(&record.condition_in)
+        .bind(record.agreement_acknowledged)
+        .bind(&record.actor)
+        .bind(record.loaner)
+        .bind(&record.signature_png)
+        .bind(record.signed_at)
+        .execute(&mut *tx)
+        .await?;
+        append_event_on(&mut *tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn check_in_custody(
+        &self,
+        custody_id: &str,
+        asset_id: &str,
+        condition_in: Option<&str>,
+        patch: &AssetPatch,
+        event: &NewAssetEvent,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if !update_asset_on(&mut *tx, asset_id, patch, &[]).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let closed = sqlx::query(
+            "UPDATE custody_records SET checked_in_at = $1, condition_in = $2 \
+             WHERE id = $3 AND asset_id = $4 AND checked_in_at IS NULL",
+        )
+        .bind(Utc::now())
+        .bind(condition_in)
+        .bind(custody_id)
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await?;
+        if closed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        append_event_on(&mut *tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn custody_history_for_asset(&self, asset_id: &str) -> Result<Vec<CustodyRecord>> {
         let rows = super::dyn_query(&format!(
             "SELECT {PG_CUSTODY_COLUMNS} FROM custody_records \
@@ -7224,7 +7944,24 @@ const PG_REPAIR_COLUMNS: &str =
 
 #[async_trait]
 impl RepairRepository for PostgresRepository {
-    async fn create_repair(&self, record: &RepairRecord) -> Result<()> {
+    async fn create_repair(&self, record: &RepairRecord) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the asset row (a no-op write) before looking for an open
+        // repair, so two "Open repair" posts cannot both see none.
+        let asset = sqlx::query("UPDATE assets SET updated_at = updated_at WHERE id = $1")
+            .bind(&record.asset_id)
+            .execute(&mut *tx)
+            .await?;
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM repair_records WHERE asset_id = $1 AND closed_at IS NULL",
+        )
+        .bind(&record.asset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if asset.rows_affected() == 0 || open.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         super::dyn_query(&format!(
             "INSERT INTO repair_records ({PG_REPAIR_COLUMNS}) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
@@ -7238,9 +7975,10 @@ impl RepairRepository for PostgresRepository {
         .bind(record.closed_at)
         .bind(record.cost_cents)
         .bind(&record.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn open_repair_for_asset(&self, asset_id: &str) -> Result<Option<RepairRecord>> {
@@ -7309,19 +8047,26 @@ impl KbRepository for PostgresRepository {
         Ok(())
     }
 
-    async fn update_kb_article(&self, article: &KbArticle) -> Result<()> {
-        sqlx::query(
+    async fn update_kb_article(
+        &self,
+        article: &KbArticle,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        // Compare-and-set on the version the editor loaded (read back from
+        // this column, so it carries the column's own precision).
+        let res = sqlx::query(
             "UPDATE kb_articles SET title = $1, body = $2, published = $3, updated_at = $4 \
-             WHERE id = $5",
+             WHERE id = $5 AND updated_at = $6",
         )
         .bind(&article.title)
         .bind(&article.body)
         .bind(article.published)
         .bind(Utc::now())
         .bind(&article.id)
+        .bind(expected_updated_at)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn get_kb_article(&self, id: &str) -> Result<Option<KbArticle>> {
@@ -7400,6 +8145,18 @@ impl RoutingRuleRepository for PostgresRepository {
             .await?;
         Ok(())
     }
+
+    async fn routable_technicians(&self) -> Result<Option<Vec<String>>> {
+        // `ConsoleUser::is_active`, not a second copy of it in SQL.
+        let users = ConsoleUserRepository::list_console_users(self).await?;
+        Ok(Some(
+            users
+                .into_iter()
+                .filter(|u| u.is_active())
+                .map(|u| u.id)
+                .collect(),
+        ))
+    }
 }
 
 fn csat_from_pg_row(r: &PgRow) -> CsatResponse {
@@ -7454,13 +8211,29 @@ impl CsatRepository for PostgresRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn csat_stats(&self) -> Result<CsatStats> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS sent, COUNT(score) AS responded, AVG(score)::float8 AS average \
-             FROM csat_responses",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+    async fn withdraw_csat(&self, token: &str) -> Result<bool> {
+        let result =
+            sqlx::query("DELETE FROM csat_responses WHERE token = $1 AND responded_at IS NULL")
+                .bind(token)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn csat_stats(&self, scope: &TicketScope) -> Result<CsatStats> {
+        // The ticket listing's own boundary, applied through the survey's
+        // ticket, as on SQLite.
+        let w = ticket_where(&TicketFilter::default(), scope);
+        let sql = format!(
+            "SELECT COUNT(*) AS sent, COUNT(csat_responses.score) AS responded, \
+             AVG(csat_responses.score)::float8 AS average \
+             FROM csat_responses JOIN tickets ON tickets.id = csat_responses.ticket_id{}",
+            w.sql()
+        );
+        let row = w
+            .apply(super::dyn_query(&sql))
+            .fetch_one(&self.pool)
+            .await?;
         Ok(CsatStats {
             sent: row.get("sent"),
             responded: row.get("responded"),

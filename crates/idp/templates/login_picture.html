@@ -95,6 +95,11 @@
             </div>
             <div class="selected" id="selected"></div>
             <input type="hidden" name="image_sequence" id="image_sequence" value="">
+            {% match redirect %}
+                {% when Some with (target) %}
+                <input type="hidden" name="redirect" value="{{ target }}">
+                {% when None %}
+            {% endmatch %}
             <button type="submit">Sign In</button>
         </form>
         <a href="/idp/login">Back to Login</a>

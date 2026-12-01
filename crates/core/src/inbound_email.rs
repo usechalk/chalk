@@ -89,8 +89,10 @@ pub trait InboundEmailParser: Send + Sync {
 pub enum Ingested {
     /// A new ticket, with its id.
     Raised(String),
-    /// A reply threaded onto an existing ticket.
-    Replied(String),
+    /// A reply threaded onto an existing ticket: the ticket's id and the
+    /// comment it became, so whatever arrived with it (attachments) can be
+    /// filed against that comment rather than loose on the ticket.
+    Replied(String, i64),
     /// Seen before. The webhook is being retried; the ticket already exists.
     AlreadySeen(String),
     /// Deliberately not turned into anything, and why.
@@ -109,6 +111,8 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    pub const ALL: &'static [DropReason] = &[Self::Automatic, Self::Empty, Self::NoMessageId];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Automatic => "automatic message",
@@ -181,15 +185,33 @@ pub fn strip_quoted(body: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
+/// The token that opens a ticket number in a subject: `[#412]`.
+pub const SUBJECT_TAG_OPEN: &str = "[#";
+/// The token that closes it.
+pub const SUBJECT_TAG_CLOSE: &str = "]";
+
+/// The subject of an outbound message about ticket `number`: `[#N] rest`.
+///
+/// Every message Chalk sends about a ticket uses this, so a reply to any of
+/// them — the reply notification, the CSAT survey — threads back through
+/// [`ticket_number_in_subject`]. One formatter beside the one parser, rather
+/// than a `format!` per sender that could drift from it.
+pub fn subject_for_ticket(number: i64, rest: &str) -> String {
+    format!(
+        "{SUBJECT_TAG_OPEN}{number}{SUBJECT_TAG_CLOSE} {}",
+        rest.trim()
+    )
+}
+
 /// Extract a ticket number from a subject like `Re: [#412] Broken screen`.
 ///
 /// The bracketed token is what outbound notifications put there, so a reply
 /// threads even when a client drops `In-Reply-To` — which Outlook does when
 /// somebody forwards rather than replies.
 pub fn ticket_number_in_subject(subject: &str) -> Option<i64> {
-    let start = subject.find("[#")?;
-    let rest = &subject[start + 2..];
-    let end = rest.find(']')?;
+    let start = subject.find(SUBJECT_TAG_OPEN)?;
+    let rest = &subject[start + SUBJECT_TAG_OPEN.len()..];
+    let end = rest.find(SUBJECT_TAG_CLOSE)?;
     rest[..end].trim().parse().ok()
 }
 
@@ -265,10 +287,22 @@ impl EmailIngestor {
 
     /// The ticket this message is a reply to, if any.
     async fn find_thread(&self, message: &InboundMessage) -> Result<Option<Ticket>> {
-        // The mail client's own threading is the most reliable signal.
-        for parent in &message.in_reply_to {
+        // The mail client's own threading is the most reliable signal. A
+        // parent may be the mail that raised the ticket *or* an earlier mailed
+        // reply on it (a requester answering their own follow-up), so both
+        // tables are asked, nearest parent first.
+        for parent in message.in_reply_to.iter().filter(|p| !p.trim().is_empty()) {
             if let Some(t) = self.tickets.get_ticket_by_message_id(parent).await? {
                 return Ok(Some(t));
+            }
+            if let Some(id) = self
+                .tickets
+                .ticket_id_for_comment_message_id(parent)
+                .await?
+            {
+                if let Some(t) = self.tickets.get_ticket(&id).await? {
+                    return Ok(Some(t));
+                }
             }
         }
         // Then the number we put in the subject, for clients that lose the
@@ -305,8 +339,8 @@ impl EmailIngestor {
             source: TicketSource::Email,
             email_message_id: Some(message.message_id.clone()),
         };
-        self.tickets.append_comment(&comment).await?;
-        Ok(Ingested::Replied(ticket.id.clone()))
+        let saved = self.tickets.append_comment(&comment).await?;
+        Ok(Ingested::Replied(ticket.id.clone(), saved.id))
     }
 
     async fn raise(&self, message: &InboundMessage, body: &str, subject: &str) -> Result<Ingested> {

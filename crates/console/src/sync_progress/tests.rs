@@ -30,6 +30,12 @@ async fn fixture(enabled: bool) -> Fixture {
     };
     let mut config = ChalkConfig::generate_default();
     config.device_sync.enabled = enabled;
+    if enabled {
+        // Ready means everything the worker needs: a key and an
+        // administrator to impersonate, not just the flag.
+        config.device_sync.service_account_key_path = Some("/etc/chalk/sa.json".into());
+        config.device_sync.admin_email = Some("admin@district.example".into());
+    }
 
     let jobs: Arc<dyn JobRepository> = repo.clone();
     let runs: Arc<dyn GoogleDeviceSyncRepository> = repo.clone();
@@ -345,4 +351,84 @@ fn a_run_with_nothing_seen_yet_says_so() {
         RunView::new(&run, Utc::now()).headline(),
         "No devices seen yet."
     );
+}
+
+// ---------------------------------------------------------------------------
+// The TLA+ model (formal/tla/FirstRunConnect.tla)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_first_run_connect() {
+    let spec = chalk_formal::Spec::load("FirstRunConnect");
+    spec.assert_int("RunLivenessMinutes", LIVENESS.num_minutes());
+}
+
+fn stored(enabled: bool, key: bool, admin: bool) -> DeviceConfigRecord {
+    DeviceConfigRecord {
+        enabled,
+        service_account_key: key.then(|| b"{}".to_vec()),
+        admin_email: admin.then(|| "admin@district.example".to_string()),
+        ..Default::default()
+    }
+}
+
+/// The worker's reading of the configuration, case by case: a stored row
+/// decides `enabled` outright; the key and the administrator fall back to
+/// chalk.toml. The page used to treat "chalk.toml says enabled" as ready.
+#[test]
+fn readiness_is_the_workers_reading_of_the_configuration() {
+    let mut toml = ChalkConfig::generate_default();
+    toml.device_sync.enabled = true;
+    assert!(
+        !device_sync_ready(&toml, None),
+        "enabled with no key and no administrator cannot run"
+    );
+    toml.device_sync.service_account_key_path = Some("/k.json".into());
+    toml.device_sync.admin_email = Some("a@d.example".into());
+    assert!(device_sync_ready(&toml, None));
+    assert!(
+        !device_sync_ready(&toml, Some(&stored(false, true, true))),
+        "a console switch-off beats chalk.toml"
+    );
+    assert!(
+        device_sync_ready(&toml, Some(&stored(true, false, false))),
+        "key and administrator fall back to chalk.toml"
+    );
+
+    let bare = ChalkConfig::generate_default();
+    assert!(device_sync_ready(&bare, Some(&stored(true, true, true))));
+    assert!(!device_sync_ready(&bare, Some(&stored(true, false, true))));
+    assert!(!device_sync_ready(&bare, Some(&stored(true, true, false))));
+}
+
+/// The regression: with a configuration store wired, the trigger queued a
+/// sync whatever the stored row said — a district that had switched device
+/// sync off, or never uploaded a key, got a job that failed three times
+/// while the page had already said "Connect Google Workspace first".
+#[tokio::test]
+async fn a_disabled_stored_connection_queues_nothing() {
+    let f = fixture(true).await;
+    let tenant: Arc<dyn chalk_core::db::repository::TenantConfigRepo> = f.repo.clone();
+    tenant
+        .put_device_config(stored(false, true, true), "admin_console")
+        .await
+        .unwrap();
+    let state = Arc::new(
+        AppState::new(f.state.repo.clone(), f.state.config.clone())
+            .with_device_sync(f.repo.clone(), f.repo.clone())
+            .with_tenant_config(tenant),
+    );
+
+    let (_, body) = get(state.clone(), SYNC_PATH).await;
+    assert!(
+        body.contains("/devices/connect"),
+        "the button points at setup"
+    );
+    trigger(state.clone()).await;
+    let all = f
+        .repo
+        .list_jobs(&JobFilter::default(), PageRequest::new(10, 0))
+        .await
+        .unwrap();
+    assert_eq!(all.total, 0, "the trigger agrees with the button");
 }

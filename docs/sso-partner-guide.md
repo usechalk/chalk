@@ -32,8 +32,8 @@ To integrate your SP with Chalk, you need:
 | Setting | Value |
 |---|---|
 | **IDP Entity ID** | The Chalk instance's `public_url` (e.g., `https://chalk.springfield.k12.us`) |
-| **SSO URL (HTTP-Redirect)** | `{chalk_url}/idp/login` |
-| **SSO URL (HTTP-POST)** | `{chalk_url}/idp/login` |
+| **SSO URL (HTTP-Redirect)** | `{chalk_url}/idp/saml/sso` (`GET`, `SAMLRequest` deflated in the query string) |
+| **SSO URL (HTTP-POST)** | `{chalk_url}/idp/saml/sso` (`POST`, `SAMLRequest` as a form field) |
 | **NameID Format** | `urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress` |
 | **Signing Certificate** | Available in the metadata XML, or downloadable from the school admin |
 

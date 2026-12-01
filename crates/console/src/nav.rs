@@ -85,6 +85,28 @@ impl Nav {
 mod tests {
     use super::*;
 
+    /// ConsoleTablePaging `LinkIffServed`: each module the spec names is a
+    /// Nav flag drawn from the same config field the router merges on.
+    #[test]
+    fn conforms_to_tla_console_table_paging_modules() {
+        let spec = chalk_formal::Spec::load("ConsoleTablePaging");
+        let modules = spec.strings("Modules");
+        let flag = |nav: &Nav, m: &str| match m {
+            "devices" => nav.devices,
+            "helpdesk" => nav.helpdesk,
+            "roster_sso" => nav.roster_sso,
+            other => panic!("the spec names a module Nav does not draw: {other}"),
+        };
+        for module in &modules {
+            for on in [true, false] {
+                let mut config = ChalkConfig::generate_default();
+                crate::tests::set_module(&mut config, module, on);
+                assert_eq!(flag(&Nav::new(&config, "x"), module), on, "{module}");
+            }
+        }
+        assert_eq!(modules.len(), 3, "every gated module, and only those");
+    }
+
     #[test]
     fn the_nav_mirrors_the_config() {
         let mut config = ChalkConfig::generate_default();

@@ -14,6 +14,10 @@
   {% endif %}
 </div>
 
+{% if let Some(n) = notice %}
+<div class="alert alert--{{ n.kind }}" role="status">{{ n.message }}</div>
+{% endif %}
+
 <div class="stat-grid" role="status">
   {% for s in stats %}
   <div class="stat-card{% if s.alarm %} stat-card--alarm{% endif %}">
@@ -51,17 +55,27 @@
 </div>
 {% endif %}
 
-{% if console %}
+{% if console && (can_share || can_email) %}
 <article class="detail-card">
   <h2 class="detail-card__title">Share &amp; send</h2>
+  {#
+    Each form only for a principal its handler will act for: a share speaks
+    for the whole district, so minting one is for may_manage_shares alone;
+    the digest button needs reports.build. A button that silently does
+    nothing (or 403s) is worse than no button.
+  #}
+  {% if can_share %}
   <form method="post" action="/devices/dashboard/share" class="status-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit" class="btn-secondary">Create a share link</button>
   </form>
+  {% endif %}
+  {% if can_email %}
   <form method="post" action="/devices/dashboard/email" class="status-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit" class="btn-secondary">Email the digest now</button>
   </form>
+  {% endif %}
   {% for token in shares %}
   <div class="bar-row">
     <span class="col-mono bar-row__label--wide">{{ public_base }}/share/dashboard/{{ token }}</span>

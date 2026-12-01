@@ -40,6 +40,17 @@ use crate::error::Result;
 use crate::models::asset::{Asset, AssetSource};
 use crate::models::change_set::{ChangeSet, ChangeSetKind, ChangeSetOp, NewChangeSetItem};
 
+/// The match keys, in the order a row tries them ([`AssetCsvRow::match_key`]).
+pub const MATCH_KEY_ORDER: [&str; 2] = ["serial_number", "asset_tag"];
+
+/// Whether a row's items fit in a plan that already has `planned` items.
+/// The check is per row, before the row is added: one row can add an item
+/// per changed field, so checking only that the plan is not yet full lets a
+/// plan overshoot the cap by up to a row's worth.
+pub fn fits_in_plan(planned: usize, row_items: usize) -> bool {
+    (planned + row_items) as i64 <= MAX_PLAN_ITEMS
+}
+
 /// What an import would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvImportPlan {
@@ -93,13 +104,12 @@ pub async fn plan_csv_import(
     // the outcome depend on row order, and for a create it would try to make
     // the same device twice.
     let mut seen: HashSet<String> = HashSet::new();
+    // Devices an earlier row already matched. A row matched by serial and a
+    // later one matched by tag can name the same device through different
+    // keys; the key dedupe above cannot see that.
+    let mut claimed: HashSet<String> = HashSet::new();
 
     for row in rows {
-        if items.len() as i64 >= MAX_PLAN_ITEMS {
-            truncated = true;
-            break;
-        }
-
         let Some((key_field, key_value)) = row.match_key() else {
             // `parse` already rejects these; belt and braces for a caller that
             // builds rows some other way.
@@ -112,7 +122,14 @@ pub async fn plan_csv_import(
             continue;
         };
 
-        let dedupe = format!("{key_field}={}", key_value.to_ascii_lowercase());
+        // Exact, never case-folded: a key is "seen" exactly when it would look
+        // up the same device. The lookups below are exact (`=`), and so is the
+        // unique index on `serial_number`, so `SN-a` and `sn-A` can be two
+        // real devices. Folding here refused the second row as a duplicate of
+        // the first while the repository would have matched it to a different
+        // device. A second row reaching the *same* device through its other
+        // key (one by serial, one by tag) is still refused, by `claimed`.
+        let dedupe = format!("{key_field}={key_value}");
         if !seen.insert(dedupe) {
             rejected.push(CsvRowError {
                 line: row.line,
@@ -133,28 +150,49 @@ pub async fn plan_csv_import(
             _ => assets.find_assets_by_asset_tag(key_value).await?,
         };
 
-        match matches.len() {
-            0 => {
-                items.push(create_item(row));
-                created += 1;
-            }
+        let (row_items, counter) = match matches.len() {
+            0 => (vec![create_item(row)], &mut created),
             1 => {
-                let before = items.len();
-                items.extend(update_items(row, &matches[0]));
-                if items.len() == before {
-                    unchanged += 1;
-                } else {
-                    updated += 1;
+                let device = &matches[0];
+                if claimed.contains(&device.id) {
+                    rejected.push(CsvRowError {
+                        line: row.line,
+                        message: format!(
+                            "{key_value:?} matches a device an earlier row already describes \
+                             -- two rows cannot describe the same device"
+                        ),
+                    });
+                    continue;
                 }
+                let changes = update_items(row, device);
+                let counter = if changes.is_empty() {
+                    &mut unchanged
+                } else {
+                    &mut updated
+                };
+                (changes, counter)
             }
-            n => rejected.push(CsvRowError {
-                line: row.line,
-                message: format!(
-                    "asset tag {key_value:?} is on {n} devices, so this row is ambiguous — \
-                     give it a serial number instead"
-                ),
-            }),
+            n => {
+                rejected.push(CsvRowError {
+                    line: row.line,
+                    message: format!(
+                        "asset tag {key_value:?} is on {n} devices, so this row is ambiguous — \
+                         give it a serial number instead"
+                    ),
+                });
+                continue;
+            }
+        };
+
+        if !fits_in_plan(items.len(), row_items.len()) {
+            truncated = true;
+            break;
         }
+        if let [device] = matches.as_slice() {
+            claimed.insert(device.id.clone());
+        }
+        items.extend(row_items);
+        *counter += 1;
     }
 
     let id = uuid::Uuid::new_v4().to_string();

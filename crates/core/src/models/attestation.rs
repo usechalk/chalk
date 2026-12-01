@@ -18,7 +18,25 @@ pub enum AttestCondition {
     Broken,
 }
 
+/// The longest note a holder's answer keeps; longer text is cut, not refused
+/// (the form is public and one-shot — a refusal would lose the answer).
+pub const MAX_NOTE_CHARS: usize = 500;
+
+/// The note as stored: trimmed, empty as `None`, cut to [`MAX_NOTE_CHARS`]
+/// characters (characters, not bytes, so a multi-byte letter is never split).
+pub fn stored_note(raw: &str) -> Option<String> {
+    let n = raw.trim();
+    (!n.is_empty()).then(|| n.chars().take(MAX_NOTE_CHARS).collect())
+}
+
 impl AttestCondition {
+    pub const ALL: [AttestCondition; 4] = [
+        AttestCondition::Good,
+        AttestCondition::Fair,
+        AttestCondition::Poor,
+        AttestCondition::Broken,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             AttestCondition::Good => "good",
@@ -81,5 +99,17 @@ mod tests {
             assert_eq!(AttestCondition::parse(c.as_str()), Some(c));
         }
         assert_eq!(AttestCondition::parse("exploded"), None);
+    }
+
+    #[test]
+    fn a_long_note_is_cut_at_a_character_boundary() {
+        assert_eq!(stored_note("   "), None);
+        assert_eq!(
+            stored_note(" charger missing ").as_deref(),
+            Some("charger missing")
+        );
+        let long = "é".repeat(MAX_NOTE_CHARS + 10);
+        let kept = stored_note(&long).unwrap();
+        assert_eq!(kept.chars().count(), MAX_NOTE_CHARS);
     }
 }

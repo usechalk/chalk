@@ -34,7 +34,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use chalk_core::models::asset::{
-    Asset, AssetEvent, AssetEventFilter, AssetEventType, AssetSource, MatchState,
+    Asset, AssetEvent, AssetEventFilter, AssetEventType, AssetSource, AssetStatus, MatchState,
 };
 use chalk_core::models::page::PageRequest;
 use serde::Deserialize;
@@ -91,9 +91,15 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
                     // and a rule firing are the two things this log exists to
                     // tell apart.
                     Some("manual") => "Attached to a person by an administrator".to_string(),
-                    Some("annotated_user") => {
-                        "Matched by the Google user set on the device".to_string()
-                    }
+                    // The MDM engines reuse the rule string and name their
+                    // console in `source`; the sentence must name it too, not
+                    // tell an operator Google matched an iPad Jamf assigned.
+                    Some("annotated_user") => match console_label(p) {
+                        Some(console) => {
+                            format!("Matched by the user {console} reports for the device")
+                        }
+                        None => "Matched by the Google user set on the device".to_string(),
+                    },
                     Some("recent_user") => {
                         "Matched by the most recent sign-in on the device".to_string()
                     }
@@ -119,9 +125,9 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
             let source = string_field(p, "source").unwrap_or_else(|| "an import".to_string());
             let merged = string_field(p, "mergeRule");
             (
-                match source.as_str() {
-                    "google" => "Imported from Google Workspace".to_string(),
-                    other => format!("Imported from {other}"),
+                match AssetSource::parse(&source) {
+                    Ok(known) => format!("Imported from {}", crate::devices::source_label(known)),
+                    Err(_) => format!("Imported from {source}"),
                 },
                 // A merge is the interesting case: it means this Google device
                 // was joined onto a record that already existed, and *which*
@@ -176,6 +182,13 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
     }
 }
 
+/// The console an MDM event names in its `source`, in words. `None` for
+/// Google's own events, which carry no `source` on an assignment.
+fn console_label(payload: Option<&Value>) -> Option<&'static str> {
+    let source = AssetSource::parse(&string_field(payload, "source")?).ok()?;
+    (source != AssetSource::Google).then(|| crate::devices::source_label(source))
+}
+
 /// `old → new` for the events that carry them.
 fn change_detail(payload: Option<&Value>) -> String {
     let old = string_field(payload, "old");
@@ -205,12 +218,20 @@ fn string_field(payload: Option<&Value>, key: &str) -> Option<String> {
 /// `system:google-sync` is the actor on the overwhelming majority of rows, and
 /// rendering it verbatim makes the log look like a machine talking to itself.
 pub fn describe_actor(event: &AssetEvent) -> String {
-    match event.actor.as_str() {
-        "system:google-sync" => "Google sync".to_string(),
-        "console:admin" => "An administrator".to_string(),
-        other => other.to_string(),
-    }
+    KNOWN_ACTORS
+        .iter()
+        .find(|(actor, _)| *actor == event.actor)
+        .map_or_else(|| event.actor.clone(), |(_, label)| (*label).to_string())
 }
+
+/// The fixed actors that write device history, and how each reads. One
+/// table for both the log's wording and its actor filter, so an engine that
+/// starts writing events (the MDM sync did) is named in both or neither.
+pub const KNOWN_ACTORS: &[(&str, &str)] = &[
+    ("system:google-sync", "Google sync"),
+    ("system:mdm-sync", "MDM sync"),
+    ("console:admin", "An administrator"),
+];
 
 // ---------------------------------------------------------------------------
 // Views
@@ -342,6 +363,7 @@ impl HistoryQuery {
             page: self.page_number(),
             per_page: clamp_page_size(self.per_page),
             total,
+            noun: "events",
         }
     }
 }
@@ -401,14 +423,15 @@ pub struct HistoryRegionTemplate {
 pub async fn history_page(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HistoryQuery>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     headers: HeaderMap,
 ) -> Response {
     let (Some(assets), Some(events)) = (state.assets.clone(), state.asset_events.clone()) else {
         return not_configured();
     };
 
-    let filter = query.to_filter();
     let mut query = query;
+    let filter = scoped_history_filter(&principal, &mut query);
 
     let mut page = match events
         .list_events(&filter, query.to_nav(0).page_request())
@@ -489,14 +512,12 @@ pub async fn history_page(
             &query.event_type,
         ),
         actor_options: options(
-            &[
-                ("", "Anyone"),
-                ("system:google-sync", "Google sync"),
-                ("console:admin", "An administrator"),
-            ],
+            &std::iter::once(("", "Anyone"))
+                .chain(KNOWN_ACTORS.iter().copied())
+                .collect::<Vec<_>>(),
             &query.actor,
         ),
-        schools: load_schools(&state, &query.school).await,
+        schools: load_schools(&state, &principal, &query.school).await,
         events: events_view,
         nav,
         query,
@@ -669,7 +690,12 @@ pub struct DeviceNoticeQuery {
 impl DeviceNoticeQuery {
     /// A closed set of codes rather than reflected text, matching the ticket
     /// page's rule: a crafted link cannot put arbitrary words on the page.
-    fn message(&self) -> String {
+    ///
+    /// `status` is the device's status as the page renders it, so a message
+    /// can say what actually happened: closing a repair returns a device to
+    /// Active only if it was still in repair (the desk's compare-and-set
+    /// leaves a device retired or marked lost meanwhile exactly as it is).
+    fn message(&self, status: AssetStatus) -> String {
         match self.notice.as_str() {
             "checked_out" => "Checked out.".to_string(),
             "checked_in" => "Checked in.".to_string(),
@@ -683,10 +709,11 @@ impl DeviceNoticeQuery {
                 "That signature did not come through — try drawing it again.".to_string()
             }
             "repair_opened" => "Repair opened — the device is marked In repair.".to_string(),
-            "repair_closed" => "Repair closed — the device is Active again.".to_string(),
-            "repair_closed_fee" => {
-                "Repair closed, and the cost was assessed as a fee to the holder.".to_string()
-            }
+            "repair_closed" => format!("Repair closed — {}", after_repair(status)),
+            "repair_closed_fee" => format!(
+                "Repair closed, and the cost was assessed as a fee to the holder — {}",
+                after_repair(status)
+            ),
             "repair_open" => "A repair is already open — close it first.".to_string(),
             "repair_none" => "There is no open repair on this device.".to_string(),
             "part_added" => "Part recorded against the repair.".to_string(),
@@ -700,10 +727,30 @@ impl DeviceNoticeQuery {
                 "Nobody holds this device — name the person the fee is for.".to_string()
             }
             "fee_no_cost" => "The repair closed, but there was no cost to assess.".to_string(),
-            "fee_failed" => "The repair closed, but the fee could not be saved.".to_string(),
+            // Shared by closing a repair and marking a device lost: the
+            // change itself was saved either way.
+            "fee_failed" => "The change was saved, but the fee could not be.".to_string(),
+            "marked_lost" => "Marked lost.".to_string(),
+            "marked_lost_fee" => {
+                "Marked lost, and a replacement fee was assessed to the holder.".to_string()
+            }
+            "marked_found" => "Marked found — the device is Active again.".to_string(),
+            "wrong_status" => "That does not apply to a device in its current status.".to_string(),
             "failed" => "That could not be saved. Check the server log.".to_string(),
             _ => String::new(),
         }
+    }
+}
+
+/// What closing a repair left the device as, in words.
+fn after_repair(status: AssetStatus) -> String {
+    if status == AssetStatus::Active {
+        "the device is Active again.".to_string()
+    } else {
+        format!(
+            "the device stays {}, as it was marked while the repair was open.",
+            crate::devices::status_label(status)
+        )
     }
 }
 
@@ -825,7 +872,7 @@ pub async fn device_detail(
         tickets: device_tickets(&state, &id).await,
         custody: open_custody_view(&state, &id).await,
         custody_wired: state.custody.is_some(),
-        notice: notice.message(),
+        notice: notice.message(asset.status),
         csrf_token: csrf.0,
         repair: open_repair_view(&state, &id).await,
         repairs_wired: state.repairs.is_some(),
@@ -1055,15 +1102,46 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Schools for the filter dropdown. A failure here narrows the filter bar; it
-/// must not take the log down with it.
-async fn load_schools(state: &AppState, current: &str) -> Vec<SchoolOption> {
+/// The district-wide history's filter, narrowed to the principal's site
+/// boundary (GP-2, DeviceInventoryScope).
+///
+/// Events have no school of their own (it is resolved through the device),
+/// so the boundary rides the event filter's IN-list: every granted school at
+/// once, and the unassigned pool exactly when the grant includes it. This
+/// used to name one school at a time, so a technician granted three schools
+/// saw one of them under "Any school" and never saw the pool their grant
+/// covered.
+///
+/// A picked school outside the grant is dropped rather than obeyed — the
+/// dropdown never offers one, so it came from a hand-edited URL — and the
+/// log falls back to the whole boundary. An empty grant reads nothing: the
+/// boundary's impossible id keeps the IN-list present.
+pub fn scoped_history_filter(
+    principal: &crate::authz::Principal,
+    query: &mut HistoryQuery,
+) -> AssetEventFilter {
+    let picked = query.school.trim();
+    if !picked.is_empty() && !principal.permits_school(Some(picked)) {
+        query.school.clear();
+    }
+    principal.scope_event_filter(query.to_filter())
+}
+
+/// Schools for the filter dropdown — only those inside the principal's site
+/// boundary. A failure here narrows the filter bar; it must not take the log
+/// down with it.
+async fn load_schools(
+    state: &AppState,
+    principal: &crate::authz::Principal,
+    current: &str,
+) -> Vec<SchoolOption> {
     use chalk_core::models::common::OrgType;
     match state.repo.list_orgs().await {
         Ok(orgs) => {
             let mut schools: Vec<SchoolOption> = orgs
                 .into_iter()
                 .filter(|o| o.org_type == OrgType::School)
+                .filter(|o| principal.permits_school(Some(&o.sourced_id)))
                 .map(|o| SchoolOption {
                     selected: o.sourced_id == current,
                     sourced_id: o.sourced_id,

@@ -115,6 +115,17 @@ impl AssetRepository for SpyAssets {
     ) -> Result<bool> {
         self.inner.apply_patch_with_event(id, patch, event).await
     }
+    async fn apply_patch_guarded(
+        &self,
+        id: &str,
+        guard: &chalk_core::db::repository::AssetGuard<'_>,
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
+        self.inner
+            .apply_patch_guarded(id, guard, patch, events)
+            .await
+    }
 }
 
 struct Fixture {
@@ -1121,6 +1132,7 @@ fn announcements_stay_inside_the_length_budget() {
                 page: 1,
                 per_page: 100,
                 total,
+                noun: "devices",
             },
             selection: Selection::new(SelectionMode::Matching, &[], total, 0),
             query: DevicesQuery::default(),
@@ -1327,4 +1339,31 @@ async fn the_same_routes_are_served_when_the_module_is_on() {
             "{path} should be served when devices are enabled"
         );
     }
+}
+
+/// Regression (DeviceInventoryScope, ExportIsComplete): the export asked the
+/// repository for 50,000 rows in one listing, which is clamped to 500, so
+/// every export of a real fleet silently stopped at row 500.
+#[tokio::test]
+async fn the_csv_export_carries_more_than_one_listing() {
+    let f = fixture().await;
+    let total = chalk_core::models::page::MAX_PAGE_LIMIT as usize + 3;
+    for i in 0..total {
+        let mut a = Asset::new(format!("bulk-{i:04}"));
+        a.asset_tag = Some(format!("T-{i:04}"));
+        f.spy.create_asset(&a).await.unwrap();
+    }
+    let (status, csv) = get_raw(f.state.clone(), "/devices/export.csv").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(csv.lines().count(), total + 1, "every row plus the header");
+}
+
+/// The inventory's empty summary counts devices (each table names its own
+/// rows since the noun moved onto `TableNav`).
+#[test]
+fn an_empty_inventory_is_summarised_in_devices() {
+    assert_eq!(
+        DevicesQuery::default().to_nav(0).range_summary(),
+        "0 devices"
+    );
 }

@@ -323,6 +323,26 @@ async fn the_page_limit_is_clamped_at_both_ends() {
     assert_eq!(status, StatusCode::OK, "a zero limit degrades, never 500s");
 }
 
+/// Regression: `MAX_LIMIT` is documented as 1000, but `PageRequest` clamps
+/// one listing to 500, so `limit=1000` came back with 500 tickets — and a
+/// client that stops at its first short page never asked for the rest. The
+/// window is now served in full, as the device API's is.
+#[tokio::test]
+async fn a_limit_above_one_listing_is_served_in_full() {
+    let f = fixture().await;
+    let total = chalk_core::models::page::MAX_PAGE_LIMIT as usize + 7;
+    for i in 0..total {
+        ticket(&f, &format!("bulk-{i:04}"), Some("org-a")).await;
+    }
+    let (status, body) = call(f.state.clone(), "/tickets?limit=1000", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(subjects(&body).len(), total, "one full window, not 500");
+
+    // The window still honours its offset.
+    let (_, body) = call(f.state.clone(), "/tickets?limit=1000&offset=500", None).await;
+    assert_eq!(subjects(&body).len(), 7);
+}
+
 /// An unparseable filter value widens rather than 400s, matching the console.
 #[tokio::test]
 async fn an_unparseable_filter_is_ignored_rather_than_rejected() {

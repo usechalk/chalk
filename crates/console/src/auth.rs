@@ -24,6 +24,7 @@ use tracing::warn;
 use chalk_core::cookies::{clear_cookie, set_cookie, CookieAttrs, SameSite};
 use chalk_core::http::extract_client_ip;
 use chalk_core::models::audit::AdminSession;
+use chalk_core::models::console_user::TotpState;
 
 use crate::AppState;
 
@@ -70,7 +71,7 @@ const PUBLIC_PATHS: &[&str] = &[
 ];
 
 /// Check if a path should bypass session authentication.
-fn is_public_path(path: &str) -> bool {
+pub(crate) fn is_public_path(path: &str) -> bool {
     PUBLIC_PATHS.iter().any(|p| path.starts_with(p))
 }
 
@@ -78,11 +79,7 @@ fn is_public_path(path: &str) -> bool {
 /// time. Plaintext tokens are never compared directly — we only ever see the
 /// digest server-side.
 pub(crate) fn hash_token(plaintext: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(plaintext.as_bytes());
-    let bytes = hasher.finalize();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    chalk_core::models::api_token::token_digest(plaintext)
 }
 
 /// Extract a `Bearer <token>` header value. Returns the token portion only.
@@ -162,44 +159,80 @@ fn unauthorized_response(reason: &str) -> Response {
 
 /// Extract session token from cookie header.
 fn extract_session_token(req: &Request<Body>) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
-    for cookie in cookie_str.split(';') {
-        let cookie = cookie.trim();
-        if let Some(value) = cookie.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            return Some(value.to_string());
+    crate::csrf::csrf_named_cookie(req.headers(), SESSION_COOKIE_NAME)
+}
+
+/// What a session cookie amounts to on this request.
+enum SessionCheck {
+    /// A live session for an active account, resolved to what it may do.
+    Live(crate::authz::Principal),
+    /// No session: unknown, expired, or naming an account that is disabled
+    /// or gone. Expired and signed-out rows are deleted on the way.
+    Invalid,
+    /// The store could not be read; serve nothing.
+    Unavailable,
+}
+
+/// The single definition of "this token is a live console session", shared
+/// by [`auth_middleware`] and [`admin_principal`] so the two cannot drift.
+async fn check_session(state: &Arc<AppState>, token: &str) -> SessionCheck {
+    use crate::authz::Resolution;
+    let session = match state.repo.get_admin_session(token).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return SessionCheck::Invalid,
+        Err(e) => {
+            warn!("admin session lookup failed: {e}");
+            return SessionCheck::Unavailable;
         }
+    };
+    if session.expires_at <= Utc::now() {
+        let _ = state.repo.delete_admin_session(token).await;
+        return SessionCheck::Invalid;
     }
-    None
+    match state.resolve_principal(&session.actor()).await {
+        Resolution::Granted(principal) => SessionCheck::Live(principal),
+        // Disabled or removed since sign-in: this session is over now, not
+        // when its 24 hours run out.
+        Resolution::SignedOut => {
+            let _ = state.repo.delete_admin_session(token).await;
+            SessionCheck::Invalid
+        }
+        Resolution::Unavailable => SessionCheck::Unavailable,
+    }
 }
 
-/// Authentication middleware that checks for valid session cookie.
-/// Whether this request carries a valid administrator session.
+/// The resolved principal behind this request's administrator session, or
+/// `None` without a live one (unknown, expired, or naming an account that is
+/// disabled or gone). It agrees with [`auth_middleware`], including the
+/// local-development shortcut, where every request is the administrator.
 ///
-/// Lives beside [`auth_middleware`] because it must agree with it, including
-/// the local-development shortcut: in a console with no password and no
-/// magic-link, every request is already admin-authenticated, and a handler
-/// that decided otherwise would refuse the operator on their own machine.
-pub async fn has_admin_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    if state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled() {
-        return true;
+/// For handlers on public paths (`/attachments/`) that must decide for
+/// themselves: a `Some` says who is asking and what they may do; whether
+/// that covers the object is still the handler's question.
+pub async fn admin_principal(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<crate::authz::Principal> {
+    if open_console(state) {
+        return Some(crate::authz::Principal::unrestricted(
+            chalk_core::models::console_user::Actor::shared_admin(),
+        ));
     }
-    let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let Some(token) = raw
-        .split(';')
-        .map(str::trim)
-        .find_map(|c| c.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")))
-    else {
-        return false;
-    };
-    matches!(
-        state.repo.get_admin_session(token).await,
-        Ok(Some(s)) if s.expires_at > Utc::now()
-    )
+    let token = crate::csrf::csrf_named_cookie(headers, SESSION_COOKIE_NAME)?;
+    match check_session(state, &token).await {
+        SessionCheck::Live(principal) => Some(principal),
+        SessionCheck::Invalid | SessionCheck::Unavailable => None,
+    }
 }
 
+/// The OSS local-dev shortcut: no admin password and no magic link means
+/// every request is already the administrator.
+fn open_console(state: &AppState) -> bool {
+    state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled()
+}
+
+/// Authentication middleware that checks for a valid session cookie, then
+/// the route's declared permission, before any handler runs.
 pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -216,7 +249,7 @@ pub async fn auth_middleware(
     // magic-link login not enabled. When magic-link is on (hosted cloud), the
     // session is always enforced — this closes the "no chalk.toml password =>
     // open console" gap for hosted tenants.
-    if state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled() {
+    if open_console(&state) {
         // No session, so no per-person identity: the open console acts as the
         // anonymous administrator, which is what attribution falls back to.
         let actor = chalk_core::models::console_user::Actor::shared_admin();
@@ -227,87 +260,99 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // Check for valid session
-    if let Some(token) = extract_session_token(&req) {
-        if let Ok(Some(session)) = state.repo.get_admin_session(&token).await {
-            if session.expires_at > Utc::now() {
-                let actor = session.actor();
+    let principal = match extract_session_token(&req) {
+        Some(token) => match check_session(&state, &token).await {
+            SessionCheck::Live(principal) => principal,
+            SessionCheck::Invalid => return Redirect::to("/login").into_response(),
+            SessionCheck::Unavailable => return unavailable(),
+        },
+        None => return Redirect::to("/login").into_response(),
+    };
 
-                // Permission enforcement, before the handler runs (GP-2).
-                // Resolved live, not from the session, so a revocation bites
-                // on the next request rather than the next login. The shared
-                // password and magic-link have no console-user row and
-                // resolve to unrestricted, so self-host is unaffected.
-                let principal = state.resolve_principal(&actor).await;
-                let matched = req
-                    .extensions()
-                    .get::<axum::extract::MatchedPath>()
-                    .map(|m| m.as_str().to_owned());
-                use crate::authz::RouteAuthz;
-                match matched
-                    .as_deref()
-                    .and_then(|m| crate::authz::route_authz(req.method(), m))
-                {
-                    Some(RouteAuthz::Public) | Some(RouteAuthz::SelfService) => {}
-                    Some(RouteAuthz::Read(p)) | Some(RouteAuthz::Write(p)) => {
-                        if !principal.allows(p) {
-                            return forbidden("Your account does not have access to this.");
-                        }
-                    }
-                    // FAIL CLOSED: a mutating route nobody declared is a
-                    // route nobody decided about. The lint catches this at
-                    // build time; this catches whatever slips past it.
-                    None if is_mutating(req.method()) => {
-                        return forbidden("This action has no declared permission.");
-                    }
-                    // Undeclared reads stay open — the pre-GP-2 contract —
-                    // and row-level scoping still filters what they show.
-                    None => {}
-                }
+    // Permission enforcement, before the handler runs (GP-2). Resolved live,
+    // not from the session, so a revocation bites on the next request rather
+    // than the next login. The shared password and magic-link have no
+    // console-user row and resolve to unrestricted, so self-host is
+    // unaffected.
+    let matched = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_owned());
+    if let Err(message) = route_gate(req.method(), matched.as_deref(), &principal) {
+        return forbidden(message);
+    }
 
-                // Product analytics (hosted-only): the sink is absent on
-                // self-host, and the event type has no field that could
-                // carry PII — route template + method + role, nothing else.
-                if let Some(sink) = &state.analytics {
-                    if let Some(m) = matched.as_deref() {
-                        sink.capture(chalk_core::analytics::AnalyticsEvent {
-                            name: if is_mutating(req.method()) {
-                                "console_action"
-                            } else {
-                                "console_pageview"
-                            },
-                            route: m.to_string(),
-                            method: req.method().to_string(),
-                            role: actor.role.as_str().to_string(),
-                        });
-                    }
-                }
-
-                // Hand the handler the identity captured at login, so audit
-                // events and ticket comments name a real person, plus the
-                // resolved principal for row-level scope decisions.
-                let mut req = req;
-                req.extensions_mut().insert(principal);
-                req.extensions_mut().insert(actor);
-                return next.run(req).await;
-            }
-            // Expired session - clean it up
-            let _ = state.repo.delete_admin_session(&token).await;
+    // Product analytics (hosted-only): the sink is absent on self-host, and
+    // the event type has no field that could carry PII — route template +
+    // method + role, nothing else.
+    if let Some(sink) = &state.analytics {
+        if let Some(m) = matched.as_deref() {
+            sink.capture(chalk_core::analytics::AnalyticsEvent {
+                name: if is_mutating(req.method()) {
+                    "console_action"
+                } else {
+                    "console_pageview"
+                },
+                route: m.to_string(),
+                method: req.method().to_string(),
+                role: principal.actor.role.as_str().to_string(),
+            });
         }
     }
 
-    // Redirect to login
-    Redirect::to("/login").into_response()
+    // Hand the handler the identity (with its live role), so audit events
+    // and ticket comments name a real person, plus the resolved principal
+    // for row-level scope decisions.
+    let actor = principal.actor.clone();
+    let mut req = req;
+    req.extensions_mut().insert(principal);
+    req.extensions_mut().insert(actor);
+    next.run(req).await
 }
 
-/// A method that changes state. GET/HEAD/OPTIONS are reads; everything else a
-/// read-only account is refused.
-fn is_mutating(method: &axum::http::Method) -> bool {
-    !matches!(
-        *method,
-        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-    )
+/// The route gate: may this principal reach the handler for this matched
+/// route? `Err` carries the refusal message. Pure, so the decision table is
+/// unit-tested and checked against `ConsoleAuthorization`'s `Allowed`.
+fn route_gate(
+    method: &axum::http::Method,
+    matched: Option<&str>,
+    principal: &crate::authz::Principal,
+) -> Result<(), &'static str> {
+    use crate::authz::RouteAuthz;
+    match matched.and_then(|m| crate::authz::route_authz(method, m)) {
+        Some(RouteAuthz::Public) | Some(RouteAuthz::SelfService) => Ok(()),
+        Some(RouteAuthz::Read(p)) | Some(RouteAuthz::Write(p)) => {
+            if principal.allows(p) {
+                Ok(())
+            } else {
+                Err("Your account does not have access to this.")
+            }
+        }
+        // FAIL CLOSED: a mutating route nobody declared is a route nobody
+        // decided about. The lint catches this at build time; this catches
+        // whatever slips past it.
+        None if is_mutating(method) => Err("This action has no declared permission."),
+        // Undeclared reads stay open — the pre-GP-2 contract — and row-level
+        // scoping still filters what they show.
+        None => Ok(()),
+    }
 }
+
+/// `503` when the account behind a session cannot be read: we cannot tell an
+/// active account from a disabled one, so nothing is served.
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Html(
+            "<!doctype html><meta charset=utf-8><title>Try again</title>\
+             <p>The console could not check your account just now. Try again in a moment.</p>"
+                .to_string(),
+        ),
+    )
+        .into_response()
+}
+
+use crate::authz::is_mutating;
 
 /// `message` is always a fixed literal from this module, so it needs no
 /// escaping. Kept as a parameter only so the two call sites read clearly.
@@ -361,11 +406,7 @@ fn verify_password(password: &str, hash: &str) -> bool {
 
 /// Extract client IP from request headers.
 fn client_ip(req: &Request<Body>) -> Option<String> {
-    extract_client_ip(
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok()),
-    )
+    ip_from_headers(req.headers())
 }
 
 // -- Login rate limiter (per-IP token bucket) --
@@ -376,7 +417,7 @@ fn client_ip(req: &Request<Body>) -> Option<String> {
 // multi-replica deployments each replica enforces its own budget.
 
 /// Capacity and refill rate for the login bucket: 5 attempts per 60 seconds.
-const LOGIN_BUCKET_CAPACITY: u32 = 5;
+pub const LOGIN_BUCKET_CAPACITY: u32 = 5;
 const LOGIN_BUCKET_WINDOW_SECS: u64 = 60;
 
 /// Idle entries older than this are evicted on each `check_and_consume` so
@@ -494,6 +535,39 @@ impl LoginRateLimiter {
     }
 }
 
+/// The address a login attempt is charged to.
+///
+/// Never the LEFTMOST `X-Forwarded-For` entry: the client writes that one, so
+/// keying on it let a script put a fresh made-up address on every attempt
+/// and never run out of tokens. Instead:
+/// - a client that connected straight to us (a public peer address) is
+///   charged to that address, and its headers are ignored;
+/// - behind a reverse proxy (no peer known, or a loopback/private peer) the
+///   RIGHTMOST entry is charged, because that is the one our own proxy
+///   appended from the connection it accepted;
+/// - with neither, the peer itself, if known.
+fn rate_limit_key(forwarded_for: Option<&str>, peer: Option<IpAddr>) -> Option<IpAddr> {
+    fn behind_proxy(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            // ::1, and unique-local fc00::/7.
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+    }
+    match peer {
+        Some(direct) if !behind_proxy(&direct) => Some(direct),
+        _ => forwarded_for
+            .and_then(|header| {
+                header
+                    .rsplit(',')
+                    .map(str::trim)
+                    .find(|entry| !entry.is_empty())
+            })
+            .and_then(|entry| entry.parse().ok())
+            .or(peer),
+    }
+}
+
 /// Build the `429 Too Many Requests` response sent when an IP exceeds its
 /// login budget. Includes `Retry-After` (seconds) per RFC 6585.
 fn too_many_login_attempts(retry_after_secs: u64) -> Response {
@@ -582,11 +656,19 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
     let ip = client_ip(&req);
 
     // Per-IP rate limit. Only applies to POST (the limiter is only invoked
-    // here, never on GET /login). If the IP header parses to an `IpAddr`,
-    // consume a token from its bucket; on miss return 429 with Retry-After.
-    // If the header is missing or unparseable we fail open — this is best-
-    // effort defense in depth, not the primary control.
-    if let Some(parsed) = ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
+    // here, never on GET /login). Consume a token from the bucket of the
+    // address `rate_limit_key` charges; on miss return 429 with Retry-After.
+    // With no usable address we fail open — this is best-effort defense in
+    // depth, not the primary control.
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let forwarded = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok());
+    if let Some(parsed) = rate_limit_key(forwarded, peer) {
         if let Err(retry_after) = state.login_limiter.check(parsed) {
             warn!("login rate-limit hit for {parsed} (retry_after={retry_after}s)");
             let _ = state
@@ -640,68 +722,74 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
     // The shared path has no per-person identity, so its actor is None, which
     // resolves to the anonymous "Administrator" — self-host unchanged.
     let email = form.email.trim().to_ascii_lowercase();
-    let (password_hash, actor): (String, Option<chalk_core::models::console_user::Actor>) =
-        if !email.is_empty() {
-            let user = match &state.console_users {
-                Some(repo) => repo.get_console_user_by_email(&email).await.ok().flatten(),
-                None => None,
-            };
-            match user {
-                Some(u) if u.is_active() && u.password_hash.is_some() => {
-                    let actor = chalk_core::models::console_user::Actor::from_console_user(&u);
-                    (u.password_hash.clone().unwrap(), Some(actor))
+    // `second_factor`: the account id when that account has confirmed 2FA,
+    // read from the same row the password hash came from.
+    let (password_hash, actor, second_factor): (
+        String,
+        Option<chalk_core::models::console_user::Actor>,
+        Option<String>,
+    ) = if !email.is_empty() {
+        let user = match &state.console_users {
+            Some(repo) => repo.get_console_user_by_email(&email).await.ok().flatten(),
+            None => None,
+        };
+        match user {
+            Some(u) if u.is_active() && u.password_hash.is_some() => {
+                let actor = chalk_core::models::console_user::Actor::from_console_user(&u);
+                let second_factor = TotpState::of(&u).gates_login().then(|| u.id.clone());
+                (u.password_hash.clone().unwrap(), Some(actor), second_factor)
+            }
+            _ => {
+                // Unknown email, disabled account, or no password set. Same
+                // generic message as a wrong password, so the form never
+                // reveals which console emails exist.
+                warn!("console-account login failed for an unmatched email");
+                let _ = state
+                    .repo
+                    .log_admin_action("login_failed", None, ip.as_deref())
+                    .await;
+                return LoginTemplate {
+                    sso: false,
+                    error: Some("Invalid email or password".to_string()),
                 }
-                _ => {
-                    // Unknown email, disabled account, or no password set. Same
-                    // generic message as a wrong password, so the form never
-                    // reveals which console emails exist.
-                    warn!("console-account login failed for an unmatched email");
-                    let _ = state
-                        .repo
-                        .log_admin_action("login_failed", None, ip.as_deref())
-                        .await;
-                    return LoginTemplate {
-                        sso: false,
-                        error: Some("Invalid email or password".to_string()),
+                .into_response();
+            }
+        }
+    } else {
+        let hash = match &state.config.chalk.admin_password_hash {
+            Some(h) => h.clone(),
+            None => {
+                let admins = state
+                    .repo
+                    .list_users(&chalk_core::models::sync::UserFilter {
+                        role: Some(chalk_core::models::common::RoleType::Administrator),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                let mut found: Option<String> = None;
+                for u in &admins {
+                    if let Ok(Some(h)) = state.repo.get_password_hash(&u.sourced_id).await {
+                        if !h.is_empty() {
+                            found = Some(h);
+                            break;
+                        }
                     }
-                    .into_response();
+                }
+                match found {
+                    Some(h) => h,
+                    None => {
+                        return LoginTemplate {
+                            sso: false,
+                            error: Some("No admin password configured".to_string()),
+                        }
+                        .into_response();
+                    }
                 }
             }
-        } else {
-            let hash = match &state.config.chalk.admin_password_hash {
-                Some(h) => h.clone(),
-                None => {
-                    let admins = state
-                        .repo
-                        .list_users(&chalk_core::models::sync::UserFilter {
-                            role: Some(chalk_core::models::common::RoleType::Administrator),
-                            ..Default::default()
-                        })
-                        .await
-                        .unwrap_or_default();
-                    let mut found: Option<String> = None;
-                    for u in &admins {
-                        if let Ok(Some(h)) = state.repo.get_password_hash(&u.sourced_id).await {
-                            if !h.is_empty() {
-                                found = Some(h);
-                                break;
-                            }
-                        }
-                    }
-                    match found {
-                        Some(h) => h,
-                        None => {
-                            return LoginTemplate {
-                                sso: false,
-                                error: Some("No admin password configured".to_string()),
-                            }
-                            .into_response();
-                        }
-                    }
-                }
-            };
-            (hash, None)
         };
+        (hash, None, None)
+    };
 
     // Argon2 verify is CPU-bound (~100ms); offload to a blocking thread so
     // we don't starve the tokio runtime under concurrent login pressure.
@@ -740,82 +828,50 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
     // session yet — it gets a short-lived challenge and the code form. The
     // challenge token is the only thing tying step two to the verified
     // password, and it redeems exactly once.
-    if let (Some(actor_ref), Some(users)) = (actor.as_ref(), state.console_users.as_ref()) {
-        if let Ok(Some(u)) = users
-            .get_console_user(actor_ref.console_user_id().unwrap_or_default())
+    if let Some(user_id) = second_factor {
+        return totp_challenge_page(&state, &user_id)
             .await
-        {
-            if u.totp_confirmed {
-                let challenge = generate_session_token();
-                if let Err(e) = users
-                    .create_totp_challenge(&challenge, &u.id, Utc::now() + Duration::minutes(5))
-                    .await
-                {
-                    warn!("could not create a totp challenge: {e}");
-                    return LoginTemplate {
-                        sso: false,
-                        error: Some("Internal error".to_string()),
-                    }
-                    .into_response();
+            .unwrap_or_else(|| {
+                LoginTemplate {
+                    sso: false,
+                    error: Some("Internal error".to_string()),
                 }
-                return LoginTotpTemplate {
-                    challenge,
-                    error: None,
-                }
-                .into_response();
-            }
-        }
+                .into_response()
+            });
     }
 
-    // Create session, stamping the identity captured above so attribution
-    // needs no join. A shared-password login leaves these None.
-    let token = generate_session_token();
-    let session = AdminSession {
-        token: token.clone(),
-        created_at: Utc::now(),
-        expires_at: Utc::now() + Duration::hours(SESSION_DURATION_HOURS),
-        ip_address: ip.clone(),
-        actor_id: actor.as_ref().map(|a| a.id.clone()),
-        actor_label: actor.as_ref().map(|a| a.label.clone()),
-        actor_role: actor.as_ref().map(|a| a.role.as_str().to_string()),
-    };
-
-    if let Err(e) = state.repo.create_admin_session(&session).await {
-        warn!("Failed to create session: {}", e);
-        return LoginTemplate {
-            sso: false,
-            error: Some("Internal error".to_string()),
-        }
-        .into_response();
-    }
-
-    let _ = state
-        .repo
-        .log_admin_action("login", Some("Admin logged in"), ip.as_deref())
-        .await;
-
-    // Set session cookie and redirect to dashboard
-    let cookie = set_cookie(
-        SESSION_COOKIE_NAME,
-        &token,
-        &CookieAttrs {
-            same_site: SameSite::Strict,
-            http_only: true,
-            secure: state.config.chalk.cookies_secure(),
-            path: "/",
-            max_age_secs: Some(SESSION_DURATION_HOURS * 3600),
-        },
-    );
-
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::SET_COOKIE, cookie),
-            (header::LOCATION, "/".to_string()),
-        ],
-    )
-        .into_response()
+    finish_login(&state, actor, ip).await
 }
+
+/// Step one passed for an account with confirmed 2FA: mint the single-use
+/// challenge and render the code form. `None` if the challenge could not be
+/// stored. Shared by the password and SSO paths so 2FA interposes the same
+/// way after both.
+async fn totp_challenge_page(state: &Arc<AppState>, user_id: &str) -> Option<Response> {
+    let users = state.console_users.as_ref()?;
+    let challenge = generate_session_token();
+    if let Err(e) = users
+        .create_totp_challenge(
+            &challenge,
+            user_id,
+            Utc::now() + Duration::minutes(TOTP_CHALLENGE_TTL_MINUTES),
+        )
+        .await
+    {
+        warn!("could not create a totp challenge: {e}");
+        return None;
+    }
+    Some(
+        LoginTotpTemplate {
+            challenge,
+            error: None,
+        }
+        .into_response(),
+    )
+}
+
+/// How long the step-two challenge lives after a verified password.
+pub(crate) const TOTP_CHALLENGE_TTL_MINUTES: i64 = 5;
 
 // -- Magic-link (passwordless) login --
 
@@ -967,9 +1023,17 @@ pub async fn login_verify(State(state): State<Arc<AppState>>, req: Request<Body>
         }
     };
 
-    // Defense in depth: only Administrators may start a console session.
-    match state.repo.get_user(&user_id).await {
-        Ok(Some(u)) if u.role == chalk_core::models::common::RoleType::Administrator => {}
+    // Defense in depth: only active Administrators may start a console
+    // session. The roster id is stamped on the session, so every request
+    // re-checks this (`resolve_principal`): an administrator removed or
+    // demoted in the SIS loses access at once, not when the session ends.
+    let actor = match state.repo.get_user(&user_id).await {
+        Ok(Some(u)) if crate::authz::roster_admin_may_sign_in(&u) => {
+            chalk_core::models::console_user::Actor::from_roster_admin(
+                &u.sourced_id,
+                &format!("{} {}", u.given_name, u.family_name),
+            )
+        }
         _ => {
             return MagicLoginTemplate {
                 sso: false,
@@ -978,56 +1042,18 @@ pub async fn login_verify(State(state): State<Arc<AppState>>, req: Request<Body>
             }
             .into_response()
         }
-    }
-
-    let ip = client_ip(&req);
-    let token = generate_session_token();
-    let session = AdminSession {
-        token: token.clone(),
-        created_at: Utc::now(),
-        expires_at: Utc::now() + Duration::hours(SESSION_DURATION_HOURS),
-        ip_address: ip.clone(),
-        actor_id: None,
-        actor_label: None,
-        actor_role: None,
     };
-    if let Err(e) = state.repo.create_admin_session(&session).await {
-        warn!("create_admin_session failed: {e}");
-        return MagicLoginTemplate {
-            sso: false,
-            error: Some("Internal error".to_string()),
-            notice: None,
-        }
-        .into_response();
-    }
-    let _ = state
-        .repo
-        .log_admin_action(
-            "magic_login",
-            Some("Admin logged in via magic link"),
-            ip.as_deref(),
-        )
-        .await;
 
-    let cookie = set_cookie(
-        SESSION_COOKIE_NAME,
-        &token,
-        &CookieAttrs {
-            same_site: SameSite::Lax,
-            http_only: true,
-            secure: state.config.chalk.cookies_secure(),
-            path: "/",
-            max_age_secs: Some(SESSION_DURATION_HOURS * 3600),
-        },
-    );
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::SET_COOKIE, cookie),
-            (header::LOCATION, "/".to_string()),
-        ],
-    )
-        .into_response()
+    issue_session(&state, Some(actor), client_ip(&req), SessionKind::MagicLink)
+        .await
+        .unwrap_or_else(|| {
+            MagicLoginTemplate {
+                sso: false,
+                error: Some("Internal error".to_string()),
+                notice: None,
+            }
+            .into_response()
+        })
 }
 
 // -- Password reset (set-password) flow --
@@ -1064,8 +1090,11 @@ pub async fn set_password_page(Query(q): Query<SetPasswordQuery>) -> Response {
     .into_response()
 }
 
-/// POST /set-password - Atomically consume the reset token, hash the new
-/// password (off-thread), persist it, and redirect to /login.
+/// The shortest password the reset form accepts.
+const MIN_RESET_PASSWORD_LEN: usize = 12;
+
+/// POST /set-password - Hash the new password (off-thread), then atomically
+/// consume the reset token, persist the hash, and redirect to /login.
 pub async fn set_password_submit(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -1083,10 +1112,10 @@ pub async fn set_password_submit(
         }
     };
 
-    if form.password.len() < 12 {
+    if form.password.len() < MIN_RESET_PASSWORD_LEN {
         return Html(render_set_password_error(
             &form.reset_token,
-            "Password must be at least 12 characters",
+            &format!("Password must be at least {MIN_RESET_PASSWORD_LEN} characters"),
         ))
         .into_response();
     }
@@ -1097,6 +1126,30 @@ pub async fn set_password_submit(
         ))
         .into_response();
     }
+
+    reset_password(&state, &form, hash_password).await
+}
+
+/// Set the password a validated reset form asks for, hashing with `hasher`.
+///
+/// Hashes BEFORE the token is consumed. It used to be consumed first, so a
+/// hashing failure spent the single-use link and left the person with no
+/// password and no way to set one.
+async fn reset_password<E: std::fmt::Display + Send + 'static>(
+    state: &AppState,
+    form: &SetPasswordForm,
+    hasher: fn(&str) -> Result<String, E>,
+) -> Response {
+    let hash = match hash_off_thread(form.password.clone(), hasher).await {
+        Some(h) => h,
+        None => {
+            return Html(render_set_password_error(
+                &form.reset_token,
+                "Internal error",
+            ))
+            .into_response();
+        }
+    };
 
     let user_id = match state.repo.consume_reset_token(&form.reset_token).await {
         Ok(Some(uid)) => uid,
@@ -1117,21 +1170,6 @@ pub async fn set_password_submit(
         }
     };
 
-    // Argon2 hash is CPU-bound — offload so the runtime keeps serving.
-    let pwd = form.password.clone();
-    let hash_result = tokio::task::spawn_blocking(move || hash_password(&pwd)).await;
-    let hash = match hash_result {
-        Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
-            warn!("hash_password failed: {e}");
-            return Html(render_set_password_error("", "Internal error")).into_response();
-        }
-        Err(e) => {
-            warn!("hash task panicked: {e}");
-            return Html(render_set_password_error("", "Internal error")).into_response();
-        }
-    };
-
     if let Err(e) = state.repo.set_password_hash(&user_id, &hash).await {
         warn!("set_password_hash failed: {e}");
         return Html(render_set_password_error("", "Internal error")).into_response();
@@ -1147,6 +1185,25 @@ pub async fn set_password_submit(
         .await;
 
     Redirect::to("/login").into_response()
+}
+
+/// Hash `password` on the blocking pool (Argon2 is CPU-bound, so the
+/// runtime keeps serving); `None` (logged) on failure.
+async fn hash_off_thread<E: std::fmt::Display + Send + 'static>(
+    password: String,
+    hasher: fn(&str) -> Result<String, E>,
+) -> Option<String> {
+    match tokio::task::spawn_blocking(move || hasher(&password)).await {
+        Ok(Ok(h)) => Some(h),
+        Ok(Err(e)) => {
+            warn!("hash_password failed: {e}");
+            None
+        }
+        Err(e) => {
+            warn!("hash task panicked: {e}");
+            None
+        }
+    }
 }
 
 fn render_set_password_error(reset_token: &str, msg: &str) -> String {
@@ -1217,82 +1274,113 @@ pub struct TotpLoginForm {
 /// stationary target.
 pub async fn login_totp_submit(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     axum::Form(form): axum::Form<TotpLoginForm>,
 ) -> Response {
-    let Some(users) = state.console_users.clone() else {
-        return LoginTemplate {
+    let refuse = |message: &str| {
+        LoginTemplate {
             sso: false,
-            error: Some("Invalid email or password".to_string()),
+            error: Some(message.to_string()),
         }
-        .into_response();
+        .into_response()
+    };
+    let Some(users) = state.console_users.clone() else {
+        return refuse("Invalid email or password");
     };
     let user_id = match users.take_totp_challenge(form.challenge.trim()).await {
         Ok(Some(id)) => id,
-        _ => {
-            return LoginTemplate {
-                sso: false,
-                error: Some("That sign-in attempt expired — start again.".to_string()),
-            }
-            .into_response();
-        }
+        _ => return refuse("That sign-in attempt expired — start again."),
     };
-    let Ok(Some(user)) = users.get_console_user(&user_id).await else {
-        return LoginTemplate {
-            sso: false,
-            error: Some("Invalid email or password".to_string()),
-        }
-        .into_response();
-    };
-    let Some(secret) = user.totp_secret.clone() else {
-        return LoginTemplate {
-            sso: false,
-            error: Some("Invalid email or password".to_string()),
-        }
-        .into_response();
+    // Re-read the account: it may have been disabled, or had 2FA torn down,
+    // in the minutes since the password step.
+    let user = match users.get_console_user(&user_id).await {
+        Ok(Some(u)) if u.is_active() && TotpState::of(&u).gates_login() => u,
+        _ => return refuse("Invalid email or password"),
     };
 
     let code = form.code.trim();
-    let now = Utc::now().timestamp() as u64;
-    let mut ok = chalk_core::totp::verify_code(&secret, code, now);
-    if !ok {
-        // Not a valid TOTP — maybe a recovery code. Burn it on use.
-        if let Some(recovery_json) = user.totp_recovery.clone() {
-            let normalized = code.replace('-', "").to_ascii_uppercase();
-            let digest = hash_token(&normalized);
-            if let Ok(mut hashes) = serde_json::from_str::<Vec<String>>(&recovery_json) {
-                if let Some(pos) = hashes.iter().position(|h| h == &digest) {
-                    hashes.remove(pos);
-                    let remaining = serde_json::to_string(&hashes).unwrap_or_default();
-                    let _ = users.set_totp_recovery(&user.id, &remaining).await;
-                    ok = true;
-                }
-            }
-        }
-    }
+    let ok = crate::account::accept_totp_code(users.as_ref(), &user, code).await
+        || spend_recovery_code(users.as_ref(), &user, code).await;
     if !ok {
         warn!("totp verification failed for a console account");
         let _ = state
             .repo
             .log_admin_action("login_failed", Some("totp"), None)
             .await;
-        return LoginTemplate {
-            sso: false,
-            error: Some("That code did not verify — sign in again.".to_string()),
-        }
-        .into_response();
+        return refuse("That code did not verify — sign in again.");
     }
 
     let actor = chalk_core::models::console_user::Actor::from_console_user(&user);
-    finish_login(&state, Some(actor), None).await
+    finish_login(&state, Some(actor), ip_from_headers(&headers)).await
 }
 
-/// Session creation + cookie + redirect, shared by the one-step and two-step
-/// login paths so the two can never drift.
-async fn finish_login(
+/// Spend one recovery code, if `code` is one of the account's unused ones.
+///
+/// True only when this call removed the code from the stored list. The
+/// write is a compare-and-swap against the list we read: two sign-ins
+/// racing with the same code both match it, and only the first swap lands
+/// (ConsoleSession `RecoveryCodeSpentOnce`). A failed write is a failed
+/// sign-in, never a login with a code that stays usable.
+pub(crate) async fn spend_recovery_code(
+    users: &dyn chalk_core::db::repository::ConsoleUserRepository,
+    user: &chalk_core::models::console_user::ConsoleUser,
+    code: &str,
+) -> bool {
+    let Some(stored) = user.totp_recovery.as_deref() else {
+        return false;
+    };
+    let Some(remaining) = crate::account::without_recovery_code(stored, code) else {
+        return false;
+    };
+    match users.swap_totp_recovery(&user.id, stored, &remaining).await {
+        Ok(spent) => spent,
+        Err(e) => {
+            warn!("could not burn a recovery code: {e}");
+            false
+        }
+    }
+}
+
+/// Client IP from forwarded headers, for handlers that take a `HeaderMap`.
+fn ip_from_headers(headers: &HeaderMap) -> Option<String> {
+    extract_client_ip(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
+}
+
+/// How a session was earned, which decides its cookie and its audit line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    /// Password (and 2FA) or SSO, on a page the console served: Strict.
+    Console,
+    /// An e-mailed link, arriving as a cross-site navigation: Lax, or the
+    /// cookie would not accompany the redirect that follows.
+    MagicLink,
+}
+
+impl SessionKind {
+    fn same_site(self) -> SameSite {
+        match self {
+            SessionKind::Console => SameSite::Strict,
+            SessionKind::MagicLink => SameSite::Lax,
+        }
+    }
+
+    fn audit(self) -> (&'static str, &'static str) {
+        match self {
+            SessionKind::Console => ("login", "Admin logged in"),
+            SessionKind::MagicLink => ("magic_login", "Admin logged in via magic link"),
+        }
+    }
+}
+
+/// The one place a console session is created: the row (identity stamped so
+/// attribution needs no join), the audit line, the cookie and the redirect.
+/// `None` when the row could not be stored; the caller renders its own error.
+async fn issue_session(
     state: &Arc<AppState>,
     actor: Option<chalk_core::models::console_user::Actor>,
     ip: Option<String>,
-) -> Response {
+    kind: SessionKind,
+) -> Option<Response> {
     let token = generate_session_token();
     let session = AdminSession {
         token: token.clone(),
@@ -1305,35 +1393,52 @@ async fn finish_login(
     };
     if let Err(e) = state.repo.create_admin_session(&session).await {
         warn!("Failed to create session: {}", e);
-        return LoginTemplate {
-            sso: false,
-            error: Some("Internal error".to_string()),
-        }
-        .into_response();
+        return None;
     }
+    let (action, details) = kind.audit();
     let _ = state
         .repo
-        .log_admin_action("login", Some("Admin logged in"), ip.as_deref())
+        .log_admin_action(action, Some(details), ip.as_deref())
         .await;
     let cookie = set_cookie(
         SESSION_COOKIE_NAME,
         &token,
         &CookieAttrs {
-            same_site: SameSite::Strict,
+            same_site: kind.same_site(),
             http_only: true,
             secure: state.config.chalk.cookies_secure(),
             path: "/",
             max_age_secs: Some(SESSION_DURATION_HOURS * 3600),
         },
     );
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::SET_COOKIE, cookie),
-            (header::LOCATION, "/".to_string()),
-        ],
+    Some(
+        (
+            StatusCode::SEE_OTHER,
+            [
+                (header::SET_COOKIE, cookie),
+                (header::LOCATION, "/".to_string()),
+            ],
+        )
+            .into_response(),
     )
-        .into_response()
+}
+
+/// Session creation for the password, two-step and SSO paths, so they can
+/// never drift.
+async fn finish_login(
+    state: &Arc<AppState>,
+    actor: Option<chalk_core::models::console_user::Actor>,
+    ip: Option<String>,
+) -> Response {
+    issue_session(state, actor, ip, SessionKind::Console)
+        .await
+        .unwrap_or_else(|| {
+            LoginTemplate {
+                sso: false,
+                error: Some("Internal error".to_string()),
+            }
+            .into_response()
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,20 +1463,7 @@ pub async fn login_sso_start(State(state): State<Arc<AppState>>) -> Response {
         urlencoding::encode(&sso.redirect_uri),
         nonce,
     );
-    let cookie = set_cookie(
-        SSO_STATE_COOKIE,
-        &nonce,
-        &CookieAttrs {
-            // Lax, not Strict: the callback arrives as a cross-page redirect
-            // from the authorize endpoint, and a Strict cookie would not
-            // accompany it.
-            same_site: SameSite::Lax,
-            http_only: true,
-            secure: state.config.chalk.cookies_secure(),
-            path: "/login",
-            max_age_secs: Some(600),
-        },
-    );
+    let cookie = set_cookie(SSO_STATE_COOKIE, &nonce, &sso_state_cookie_attrs(&state));
     (
         StatusCode::SEE_OTHER,
         [(header::SET_COOKIE, cookie), (header::LOCATION, authorize)],
@@ -1404,6 +1496,39 @@ pub async fn login_sso_callback(
     headers: axum::http::HeaderMap,
     Query(q): Query<SsoCallbackQuery>,
 ) -> Response {
+    let had_state_cookie = crate::csrf::csrf_named_cookie(&headers, SSO_STATE_COOKIE).is_some();
+    let mut response = sso_callback(&state, &headers, q).await;
+    // The nonce is single-use: whatever the callback concluded, it is spent.
+    // It used to stay in the browser for its full ten minutes, so the same
+    // state value would have been accepted again.
+    if had_state_cookie {
+        let clear = clear_cookie(SSO_STATE_COOKIE, &sso_state_cookie_attrs(&state));
+        if let Ok(value) = axum::http::HeaderValue::from_str(&clear) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+/// The attributes the SSO state cookie is set with, and cleared with.
+fn sso_state_cookie_attrs(state: &AppState) -> CookieAttrs {
+    CookieAttrs {
+        // Lax, not Strict: the callback arrives as a cross-page redirect
+        // from the authorize endpoint, and a Strict cookie would not
+        // accompany it.
+        same_site: SameSite::Lax,
+        http_only: true,
+        secure: state.config.chalk.cookies_secure(),
+        path: "/login",
+        max_age_secs: Some(600),
+    }
+}
+
+async fn sso_callback(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    q: SsoCallbackQuery,
+) -> Response {
     let Some(sso) = state.console_sso.clone() else {
         return Redirect::to("/login").into_response();
     };
@@ -1412,7 +1537,7 @@ pub async fn login_sso_callback(
     }
     // The state nonce must match the cookie set at /login/sso — a code
     // arriving without it was not requested by this browser.
-    let cookie_state = crate::csrf::csrf_named_cookie(&headers, SSO_STATE_COOKIE);
+    let cookie_state = crate::csrf::csrf_named_cookie(headers, SSO_STATE_COOKIE);
     if q.state.is_empty() || cookie_state.as_deref() != Some(q.state.as_str()) {
         warn!("sso callback with a mismatched state nonce");
         return sso_fail("That sign-in attempt expired — start again.");
@@ -1501,24 +1626,14 @@ pub async fn login_sso_callback(
     };
 
     // 2FA interposes exactly as it would after a password.
-    if user.totp_confirmed {
-        let challenge = generate_session_token();
-        if users
-            .create_totp_challenge(&challenge, &user.id, Utc::now() + Duration::minutes(5))
+    if TotpState::of(&user).gates_login() {
+        return totp_challenge_page(state, &user.id)
             .await
-            .is_err()
-        {
-            return sso_fail("Sign-in failed — try again.");
-        }
-        return LoginTotpTemplate {
-            challenge,
-            error: None,
-        }
-        .into_response();
+            .unwrap_or_else(|| sso_fail("Sign-in failed — try again."));
     }
 
     let actor = chalk_core::models::console_user::Actor::from_console_user(&user);
-    finish_login(&state, Some(actor), None).await
+    finish_login(state, Some(actor), ip_from_headers(headers)).await
 }
 
 #[cfg(test)]
@@ -1827,6 +1942,66 @@ mod tests {
         assert_eq!(limiter.tracked_ips(), 1, "stale entry should be evicted");
     }
 
+    /// Regression: the limiter keyed on the LEFTMOST X-Forwarded-For entry,
+    /// which the client writes, so rotating it dodged the budget. The entry
+    /// our proxy appended (rightmost) is charged, and a direct public peer
+    /// is charged whatever its headers claim.
+    #[test]
+    fn the_rate_limit_key_cannot_be_chosen_by_the_client() {
+        let proxy: IpAddr = "10.0.0.5".parse().unwrap();
+        let client: IpAddr = "203.0.113.9".parse().unwrap();
+        for spoof in ["1.1.1.1", "8.8.8.8", "not-an-ip"] {
+            let header = format!("{spoof}, 203.0.113.9");
+            assert_eq!(rate_limit_key(Some(&header), Some(proxy)), Some(client));
+            assert_eq!(rate_limit_key(Some(&header), None), Some(client));
+            // Connected directly: the header is the client's own fiction.
+            assert_eq!(rate_limit_key(Some(&header), Some(client)), Some(client));
+        }
+        assert_eq!(rate_limit_key(None, Some(proxy)), Some(proxy));
+        assert_eq!(rate_limit_key(Some(" , "), None), None);
+        let v6_proxy: IpAddr = "fd00::1".parse().unwrap();
+        assert_eq!(
+            rate_limit_key(Some("2001:db8::7"), Some(v6_proxy)),
+            Some("2001:db8::7".parse().unwrap())
+        );
+    }
+
+    /// End to end: rotating the leftmost entry no longer buys more attempts.
+    #[tokio::test]
+    async fn rotating_a_spoofed_forwarded_for_still_hits_the_login_limit() {
+        use crate::{router, AppState};
+        use chalk_core::config::ChalkConfig;
+        use chalk_core::db::repository::ChalkRepository;
+        use chalk_core::db::DatabasePool;
+        use tower::ServiceExt;
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let DatabasePool::Sqlite(p) = pool else {
+            unreachable!()
+        };
+        let repo: Arc<dyn ChalkRepository> =
+            Arc::new(chalk_core::db::sqlite::SqliteRepository::new(p));
+        let mut config = ChalkConfig::generate_default();
+        config.chalk.admin_password_hash = Some(hash_password("right").unwrap());
+        let state = Arc::new(AppState::new(repo, config));
+        let mut last = StatusCode::OK;
+        for n in 0..=LOGIN_BUCKET_CAPACITY {
+            last = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/login")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .header("x-forwarded-for", format!("198.51.100.{n}, 203.0.113.9"))
+                        .body(Body::from("password=wrong"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+
     #[test]
     fn too_many_login_attempts_sets_retry_after_and_429() {
         let resp = too_many_login_attempts(42);
@@ -1836,6 +2011,116 @@ mod tests {
             .get(header::RETRY_AFTER)
             .expect("Retry-After header set");
         assert_eq!(retry.to_str().unwrap(), "42");
+    }
+
+    /// ConsoleSession's literal facts are the code's.
+    #[test]
+    fn conforms_to_tla_console_session() {
+        let spec = chalk_formal::Spec::load("ConsoleSession");
+        spec.assert_strings("TotpStates", TotpState::ALL.iter().map(|s| s.as_str()));
+        spec.assert_relation(
+            "Transitions",
+            TotpState::ALL.iter().copied(),
+            |s| s.as_str(),
+            |from, to| from.can_become(*to),
+        );
+        spec.assert_predicate(
+            "GatingStates",
+            TotpState::ALL.iter().copied(),
+            |s| s.as_str(),
+            |s| s.gates_login(),
+        );
+        spec.assert_int("SessionHours", SESSION_DURATION_HOURS);
+        spec.assert_int("ChallengeTtlMinutes", TOTP_CHALLENGE_TTL_MINUTES);
+        spec.assert_int("MagicLinkTtlMinutes", MAGIC_LINK_TTL_MINUTES);
+        spec.assert_int("RecoveryCodeCount", crate::account::RECOVERY_CODES as i64);
+        spec.assert_int(
+            "TotpStepSeconds",
+            chalk_core::totp::TOTP_STEP_SECONDS as i64,
+        );
+        spec.assert_int("TotpDigits", chalk_core::totp::TOTP_DIGITS);
+        spec.assert_int("TotpSkewSteps", chalk_core::totp::TOTP_SKEW_STEPS as i64);
+
+        // Magic-link sessions carry the roster id, and resolve_principal
+        // re-checks it (behaviour: a_magic_link_session_ends_when_the_sis_
+        // stops_listing_an_admin).
+        let actor = chalk_core::models::console_user::Actor::from_roster_admin("adm-1", "Pat");
+        let verify = fn_source(include_str!("auth.rs"), "pub async fn login_verify(");
+        let resolve = fn_source(include_str!("authz.rs"), "pub async fn resolve_principal(");
+        spec.assert_value(
+            "MagicSessionsRecheckRoster",
+            actor.roster_user_id() == Some("adm-1")
+                && verify.contains("Actor::from_roster_admin(")
+                && verify.contains("issue_session(&state, Some(actor)")
+                && resolve.contains("actor.roster_user_id()"),
+        );
+    }
+
+    /// The text of the function starting at `signature`, to its closing brace.
+    fn fn_source<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let len = src[start..].find("\n}\n").expect("function end");
+        &src[start..start + len]
+    }
+
+    /// PasswordResetLink's literal facts are the code's (behaviour:
+    /// roster::a_failed_hash_leaves_the_reset_link_usable).
+    #[test]
+    fn conforms_to_tla_password_reset_link() {
+        let spec = chalk_formal::Spec::load("PasswordResetLink");
+        spec.assert_int("MinPasswordLength", MIN_RESET_PASSWORD_LEN as i64);
+        let reset = fn_source(include_str!("auth.rs"), "async fn reset_password(");
+        let at = |marker: &str| {
+            reset
+                .find(marker)
+                .unwrap_or_else(|| panic!("{marker} not in reset_password"))
+        };
+        spec.assert_value(
+            "ResetHashesBeforeConsuming",
+            at("hash_off_thread(") < at("consume_reset_token(")
+                && at("consume_reset_token(") < at("set_password_hash("),
+        );
+    }
+
+    /// The middleware's gate is ConsoleAuthorization's `Allowed`, row by row
+    /// of the spec's RouteTable, for a principal holding everything and one
+    /// holding nothing.
+    #[test]
+    fn the_route_gate_is_the_specs_allowed() {
+        use chalk_core::models::console_user::Actor;
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("ConsoleAuthorization");
+        let safe = spec.strings("SafeMethods");
+        let everything = crate::authz::Principal::unrestricted(Actor::shared_admin());
+        let nothing = crate::authz::Principal::denied(Actor::shared_admin());
+        let Value::Set(rows) = spec.value("RouteTable") else {
+            panic!("RouteTable is a set")
+        };
+        for row in rows {
+            let Value::Tuple(cols) = row else { panic!() };
+            let [Value::Str(method), Value::Str(path), Value::Str(kind), Value::Str(perm)] =
+                cols.as_slice()
+            else {
+                panic!()
+            };
+            let m = axum::http::Method::from_bytes(method.as_bytes()).unwrap();
+            for principal in [&everything, &nothing] {
+                let holds = principal.permissions.iter().any(|p| p.as_str() == perm);
+                let allowed = match kind.as_str() {
+                    "public" | "self" => true,
+                    "read" | "write" => holds,
+                    _ => safe.contains(method),
+                };
+                assert_eq!(
+                    route_gate(&m, Some(path), principal).is_ok(),
+                    allowed,
+                    "{method} {path} with {} permissions",
+                    principal.permissions.len()
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2074,6 +2359,42 @@ mod tests {
             assert!(session_cookie(&res).is_none());
         }
 
+        /// Regression: the state nonce stayed in the browser for its full ten
+        /// minutes after the callback used it. Whatever the callback
+        /// concluded, the nonce is spent and the cookie cleared.
+        #[tokio::test]
+        async fn the_callback_spends_the_state_cookie() {
+            let idp = MockServer::start().await;
+            mount_happy_idp(&idp, "maya.chen@district.test").await;
+            let (state, _) = fixture(&idp).await;
+            for qs in [
+                "code=c-1&state=n-1",
+                "code=c-1&state=evil",
+                "error=access_denied",
+            ] {
+                let res = callback(state.clone(), qs, "chalk_sso_state=n-1").await;
+                let cleared = res
+                    .headers()
+                    .get_all(axum::http::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|c| {
+                        c.starts_with("chalk_sso_state=;")
+                            && c.contains("Max-Age=0")
+                            && c.contains("Path=/login")
+                    });
+                assert!(cleared, "{qs}: the state cookie must be cleared");
+            }
+            // No state cookie, nothing to clear.
+            let res = callback(state, "code=c-1&state=n-1", "other=1").await;
+            assert!(res
+                .headers()
+                .get_all(axum::http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .all(|c| !c.starts_with("chalk_sso_state=")));
+        }
+
         /// 2FA interposes after SSO exactly as it would after a password.
         #[tokio::test]
         async fn totp_still_interposes_after_sso() {
@@ -2091,6 +2412,230 @@ mod tests {
                 .unwrap();
             let html = String::from_utf8_lossy(&bytes);
             assert!(html.contains("/login/totp"), "the code form renders");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Magic-link sessions and password resets against the roster
+    // -----------------------------------------------------------------------
+
+    mod roster {
+        use super::super::*;
+        use crate::{router, AppState};
+        use axum::body::Body;
+        use axum::http::Request;
+        use chalk_core::config::ChalkConfig;
+        use chalk_core::db::repository::{
+            AdminSessionRepository, ChalkRepository, MagicLoginRepository,
+            PasswordResetTokenRepository, UserRepository,
+        };
+        use chalk_core::db::sqlite::SqliteRepository;
+        use chalk_core::db::DatabasePool;
+        use chalk_core::models::common::{RoleType, Status};
+        use chalk_core::models::user::User;
+        use tower::ServiceExt;
+
+        fn admin() -> User {
+            User {
+                sourced_id: "adm-1".into(),
+                status: Status::Active,
+                date_last_modified: Utc::now(),
+                metadata: None,
+                username: "pat.admin".into(),
+                user_ids: vec![],
+                enabled_user: true,
+                given_name: "Pat".into(),
+                family_name: "Admin".into(),
+                middle_name: None,
+                role: RoleType::Administrator,
+                identifier: None,
+                email: Some("pat@district.test".into()),
+                sms: None,
+                phone: None,
+                agents: vec![],
+                orgs: vec![],
+                grades: vec![],
+            }
+        }
+
+        async fn state() -> (Arc<AppState>, Arc<SqliteRepository>) {
+            let DatabasePool::Sqlite(p) = DatabasePool::new_sqlite_memory().await.unwrap() else {
+                unreachable!()
+            };
+            let repo = Arc::new(SqliteRepository::new(p));
+            repo.upsert_user(&admin()).await.unwrap();
+            let chalk_repo: Arc<dyn ChalkRepository> = repo.clone();
+            let mut config = ChalkConfig::generate_default();
+            config.chalk.admin_password_hash = Some(hash_password("unused").unwrap());
+            let state = AppState::new(chalk_repo, config)
+                .with_magic_login(Arc::new(chalk_core::mail::LoggingMailer));
+            (Arc::new(state), repo)
+        }
+
+        /// Redeem a fresh magic link; the session token it set.
+        async fn sign_in(state: &Arc<AppState>, repo: &SqliteRepository, raw: &str) -> String {
+            repo.create_magic_login_token(
+                "adm-1",
+                &hash_token(raw),
+                Utc::now() + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+            let res = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/login/verify?token={raw}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            let cookie = res
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|c| c.strip_prefix("chalk_session="))
+                .expect("a session cookie");
+            cookie[..cookie.find(';').unwrap()].to_string()
+        }
+
+        async fn users_page(state: &Arc<AppState>, token: &str) -> StatusCode {
+            router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/users")
+                        .header("cookie", format!("chalk_session={token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+
+        /// Regression (ConsoleSession, DemotedAdminServedNothing): a
+        /// magic-link session stored no roster id, so an administrator
+        /// removed, demoted or disabled in the SIS kept the console until the
+        /// 24-hour session ran out. The id is stamped on the session and
+        /// re-checked on every request.
+        #[tokio::test]
+        async fn a_magic_link_session_ends_when_the_sis_stops_listing_an_admin() {
+            let (state, repo) = state().await;
+            type RosterChange = (&'static str, fn(&mut User));
+            let changes: [RosterChange; 4] = [
+                ("demoted", |u| u.role = RoleType::Teacher),
+                ("marked for deletion", |u| u.status = Status::ToBeDeleted),
+                ("disabled", |u| u.enabled_user = false),
+                ("removed", |_| {}),
+            ];
+            for (n, (what, change)) in changes.into_iter().enumerate() {
+                repo.upsert_user(&admin()).await.unwrap();
+                let token = sign_in(&state, &repo, &format!("magic-{n}")).await;
+                let session = repo.get_admin_session(&token).await.unwrap().unwrap();
+                assert_eq!(session.actor_id.as_deref(), Some("roster:adm-1"));
+                assert_eq!(users_page(&state, &token).await, StatusCode::OK, "{what}");
+
+                if what == "removed" {
+                    repo.delete_user("adm-1").await.unwrap();
+                } else {
+                    let mut user = admin();
+                    change(&mut user);
+                    repo.upsert_user(&user).await.unwrap();
+                }
+                assert_eq!(
+                    users_page(&state, &token).await,
+                    StatusCode::SEE_OTHER,
+                    "{what}: signed out on the next request"
+                );
+                assert!(
+                    repo.get_admin_session(&token).await.unwrap().is_none(),
+                    "{what}: the session row is gone"
+                );
+            }
+        }
+
+        /// A disabled administrator cannot redeem a link at all.
+        #[tokio::test]
+        async fn a_disabled_admin_cannot_redeem_a_magic_link() {
+            let (state, repo) = state().await;
+            let mut user = admin();
+            user.enabled_user = false;
+            repo.upsert_user(&user).await.unwrap();
+            repo.create_magic_login_token(
+                "adm-1",
+                &hash_token("m"),
+                Utc::now() + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+            let res = router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/login/verify?token=m")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "the refusal page");
+            assert!(
+                res.headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .all(|c| !c.starts_with("chalk_session=")),
+                "no session"
+            );
+        }
+
+        /// Regression: the reset token was consumed before the password was
+        /// hashed, so a hashing failure spent the single-use link and left
+        /// the person no way to set a password. It is now consumed only after
+        /// a hash exists.
+        #[tokio::test]
+        async fn a_failed_hash_leaves_the_reset_link_usable() {
+            let (state, repo) = state().await;
+            repo.create_reset_token(
+                "adm-1",
+                &hash_token("reset-1"),
+                Utc::now() + Duration::hours(1),
+            )
+            .await
+            .unwrap();
+            let form = SetPasswordForm {
+                reset_token: "reset-1".into(),
+                password: "correct horse battery".into(),
+                confirm: "correct horse battery".into(),
+            };
+            let failing: fn(&str) -> Result<String, String> = |_| Err("hasher down".into());
+            let res = reset_password(&state, &form, failing).await;
+            assert_eq!(res.status(), StatusCode::OK, "the form, with the error");
+            assert_eq!(
+                repo.consume_reset_token("reset-1")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("adm-1"),
+                "the link was not spent"
+            );
+
+            // And the success path still spends it exactly once.
+            repo.create_reset_token(
+                "adm-1",
+                &hash_token("reset-2"),
+                Utc::now() + Duration::hours(1),
+            )
+            .await
+            .unwrap();
+            let form = SetPasswordForm {
+                reset_token: "reset-2".into(),
+                ..form
+            };
+            let res = reset_password(&state, &form, hash_password).await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            assert!(repo.consume_reset_token("reset-2").await.unwrap().is_none());
         }
     }
 }

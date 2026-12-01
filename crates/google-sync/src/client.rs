@@ -11,11 +11,68 @@ use std::sync::Arc;
 use chalk_core::error::{ChalkError, Result};
 use serde::de::DeserializeOwned;
 
-use crate::backoff::{GoogleErrorClass, OperationKind, RateLimiter, RetryExecutor, RetryPolicy};
+use crate::backoff::{
+    GoogleApiError, GoogleErrorClass, OperationKind, RateLimiter, RetryExecutor, RetryPolicy,
+};
 use crate::models::{GoogleOrgUnit, GoogleOrgUnitList, GoogleUser, GoogleUserList};
-use crate::token::{StaticTokenProvider, TokenProvider};
+use crate::token::{GoogleTokenSource, StaticTokenProvider, TokenProvider, USER_SYNC_SCOPES};
 
 const GOOGLE_ADMIN_API_BASE: &str = "https://admin.googleapis.com";
+
+/// Every Directory API operation [`GoogleAdminClient`] issues, and the retry
+/// budget each runs under. One table, so no call site picks its kind ad hoc
+/// and `formal/tla/GoogleApiBackoff.tla` (`AdminOpKinds`) can check it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminOp {
+    CreateUser,
+    UpdateUser,
+    GetUser,
+    ListUsers,
+    SuspendUser,
+    ListOrgUnits,
+    CreateOrgUnit,
+}
+
+impl AdminOp {
+    pub const ALL: [AdminOp; 7] = [
+        Self::CreateUser,
+        Self::UpdateUser,
+        Self::GetUser,
+        Self::ListUsers,
+        Self::SuspendUser,
+        Self::ListOrgUnits,
+        Self::CreateOrgUnit,
+    ];
+
+    /// The operation name carried into errors and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CreateUser => "create user",
+            Self::UpdateUser => "update user",
+            Self::GetUser => "get user",
+            Self::ListUsers => "list users",
+            Self::SuspendUser => "suspend user",
+            Self::ListOrgUnits => "list OUs",
+            Self::CreateOrgUnit => "create OU",
+        }
+    }
+
+    /// Whether the operation mutates Google, which selects its retry budget.
+    pub fn kind(self) -> OperationKind {
+        match self {
+            Self::GetUser | Self::ListUsers | Self::ListOrgUnits => OperationKind::Read,
+            Self::CreateUser | Self::UpdateUser | Self::SuspendUser | Self::CreateOrgUnit => {
+                OperationKind::Write
+            }
+        }
+    }
+}
+
+/// The body that suspends a user: `suspended: true` and nothing else, so a
+/// suspension can never clobber the name or OU.
+pub fn suspend_payload() -> serde_json::Value {
+    serde_json::json!({ "suspended": true })
+}
 
 /// HTTP client for Google Admin Directory API operations.
 #[derive(Debug, Clone)]
@@ -46,6 +103,25 @@ impl GoogleAdminClient {
             retry: RetryExecutor::new(auth),
             customer_id: customer_id.to_string(),
         }
+    }
+
+    /// A client for user provisioning over a service-account key: the token
+    /// is exchanged now (so bad credentials fail before any work starts) and
+    /// refreshed whenever it nears expiry or Google rejects it.
+    ///
+    /// `chalk google-sync` used to fetch one token and wrap it in a
+    /// [`StaticTokenProvider`]; any run outlasting that token's hour (a
+    /// district-sized first provisioning, paced at 500 requests a minute)
+    /// died with 401s partway through.
+    pub async fn from_service_account_file(
+        key_path: &str,
+        admin_email: &str,
+        customer_id: &str,
+    ) -> Result<Self> {
+        let source =
+            GoogleTokenSource::from_service_account_file(key_path, admin_email, USER_SYNC_SCOPES)?;
+        source.token().await?;
+        Ok(Self::with_token_provider(source.into_shared(), customer_id))
     }
 
     /// Override the base URL (for testing with wiremock).
@@ -92,6 +168,18 @@ impl GoogleAdminClient {
         )
     }
 
+    /// Run one operation through the retry executor under its own budget.
+    async fn send<F>(
+        &self,
+        op: AdminOp,
+        build: F,
+    ) -> std::result::Result<reqwest::Response, GoogleApiError>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        self.retry.execute(op.kind(), op.name(), build).await
+    }
+
     /// Deserialize a successful response body, naming the operation on failure.
     async fn parse_json<T: DeserializeOwned>(
         resp: reqwest::Response,
@@ -105,37 +193,27 @@ impl GoogleAdminClient {
     /// Create a new Google Workspace user.
     pub async fn create_user(&self, user: &GoogleUser) -> Result<GoogleUser> {
         let url = self.users_url();
-        let resp = self
-            .retry
-            .execute(OperationKind::Write, "create user", || {
-                self.http.post(&url).json(user)
-            })
-            .await?;
-        Self::parse_json(resp, "create user").await
+        let op = AdminOp::CreateUser;
+        let resp = self.send(op, || self.http.post(&url).json(user)).await?;
+        Self::parse_json(resp, op.name()).await
     }
 
     /// Update an existing Google Workspace user by email.
     pub async fn update_user(&self, email: &str, user: &GoogleUser) -> Result<GoogleUser> {
         let url = self.user_url(email);
-        let resp = self
-            .retry
-            .execute(OperationKind::Write, "update user", || {
-                self.http.put(&url).json(user)
-            })
-            .await?;
-        Self::parse_json(resp, "update user").await
+        let op = AdminOp::UpdateUser;
+        let resp = self.send(op, || self.http.put(&url).json(user)).await?;
+        Self::parse_json(resp, op.name()).await
     }
 
     /// Get a Google Workspace user by email. Returns None if 404.
     pub async fn get_user(&self, email: &str) -> Result<Option<GoogleUser>> {
         let url = self.user_url(email);
-        let resp = self
-            .retry
-            .execute(OperationKind::Read, "get user", || self.http.get(&url))
-            .await;
+        let op = AdminOp::GetUser;
+        let resp = self.send(op, || self.http.get(&url)).await;
 
         match resp {
-            Ok(resp) => Ok(Some(Self::parse_json(resp, "get user").await?)),
+            Ok(resp) => Ok(Some(Self::parse_json(resp, op.name()).await?)),
             Err(e) if e.class == GoogleErrorClass::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -144,9 +222,9 @@ impl GoogleAdminClient {
     /// List Google Workspace users with optional pagination.
     pub async fn list_users(&self, page_token: Option<&str>) -> Result<GoogleUserList> {
         let url = self.users_url();
+        let op = AdminOp::ListUsers;
         let resp = self
-            .retry
-            .execute(OperationKind::Read, "list users", || {
+            .send(op, || {
                 let mut req = self
                     .http
                     .get(&url)
@@ -157,17 +235,14 @@ impl GoogleAdminClient {
                 req
             })
             .await?;
-        Self::parse_json(resp, "list users").await
+        Self::parse_json(resp, op.name()).await
     }
 
     /// Suspend a Google Workspace user by email.
     pub async fn suspend_user(&self, email: &str) -> Result<()> {
         let url = self.user_url(email);
-        let body = serde_json::json!({ "suspended": true });
-        self.retry
-            .execute(OperationKind::Write, "suspend user", || {
-                self.http.put(&url).json(&body)
-            })
+        let body = suspend_payload();
+        self.send(AdminOp::SuspendUser, || self.http.put(&url).json(&body))
             .await?;
         Ok(())
     }
@@ -175,26 +250,20 @@ impl GoogleAdminClient {
     /// List all Organizational Units for this customer.
     pub async fn list_org_units(&self) -> Result<Vec<GoogleOrgUnit>> {
         let url = self.orgunits_url();
+        let op = AdminOp::ListOrgUnits;
         let resp = self
-            .retry
-            .execute(OperationKind::Read, "list OUs", || {
-                self.http.get(&url).query(&[("type", "all")])
-            })
+            .send(op, || self.http.get(&url).query(&[("type", "all")]))
             .await?;
-        let list: GoogleOrgUnitList = Self::parse_json(resp, "list OUs").await?;
+        let list: GoogleOrgUnitList = Self::parse_json(resp, op.name()).await?;
         Ok(list.organization_units.unwrap_or_default())
     }
 
     /// Create a new Organizational Unit.
     pub async fn create_org_unit(&self, ou: &GoogleOrgUnit) -> Result<GoogleOrgUnit> {
         let url = self.orgunits_url();
-        let resp = self
-            .retry
-            .execute(OperationKind::Write, "create OU", || {
-                self.http.post(&url).json(ou)
-            })
-            .await?;
-        Self::parse_json(resp, "create OU").await
+        let op = AdminOp::CreateOrgUnit;
+        let resp = self.send(op, || self.http.post(&url).json(ou)).await?;
+        Self::parse_json(resp, op.name()).await
     }
 }
 
@@ -607,5 +676,74 @@ mod tests {
 
         let result = client.list_org_units().await.unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn conforms_to_tla_google_api_backoff_operation_kinds() {
+        let spec = chalk_formal::Spec::load("GoogleApiBackoff");
+        let actual: std::collections::BTreeSet<(String, String)> = AdminOp::ALL
+            .iter()
+            .map(|op| (op.name().to_string(), op.kind().name().to_string()))
+            .collect();
+        assert_eq!(spec.pairs("AdminOpKinds"), actual);
+        spec.assert_strings(
+            "OpKinds",
+            [OperationKind::Read, OperationKind::Write].map(OperationKind::name),
+        );
+    }
+
+    #[test]
+    fn the_suspend_body_carries_only_the_suspended_flag() {
+        assert_eq!(suspend_payload(), serde_json::json!({"suspended": true}));
+    }
+
+    /// Regression: the CLI's client held one token for the whole run. The
+    /// client built from a key file must refresh after a rejection.
+    #[tokio::test]
+    async fn a_client_from_a_key_file_refreshes_its_token() {
+        use crate::token::tests::{write_key_file, TEST_RSA_PRIVATE_KEY};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "first", "expires_in": 3600, "token_type": "Bearer"
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "second", "expires_in": 3600, "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+        let (_dir, key_path) = write_key_file(
+            &serde_json::json!({
+                "client_email": "svc@p.iam.gserviceaccount.com",
+                "private_key": TEST_RSA_PRIVATE_KEY,
+                "token_uri": format!("{}/token", server.uri()),
+            })
+            .to_string(),
+        );
+
+        let client =
+            GoogleAdminClient::from_service_account_file(&key_path, "admin@school.edu", "C1")
+                .await
+                .unwrap();
+        // The exchange happened up front.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(client.auth().token().await.unwrap(), "first");
+        client.auth().invalidate_rejected("first").await;
+        assert_eq!(client.auth().token().await.unwrap(), "second");
+    }
+
+    #[tokio::test]
+    async fn a_client_from_a_bad_key_file_fails_before_any_work() {
+        let err = GoogleAdminClient::from_service_account_file("/nonexistent.json", "a@b.c", "C1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to read service account key"), "{err}");
     }
 }

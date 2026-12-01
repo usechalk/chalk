@@ -261,8 +261,9 @@ enum JobsAction {
 #[derive(clap::Subcommand)]
 enum WebhookAction {
     /// Drain the webhook retry queue. Runs `process_pending_retries` until
-    /// `--iterations` ticks have elapsed (default: 1), sleeping
-    /// `--interval-secs` between ticks. Intended for ops + E2E tests.
+    /// `--iterations` ticks have elapsed (default: until stopped), sleeping
+    /// `--interval-secs` between ticks. `chalk serve` already runs this
+    /// queue; this is for ops and the E2E tests.
     RetryPending {
         /// Number of retry ticks to run; omit for an indefinite loop.
         #[arg(long)]
@@ -307,6 +308,29 @@ enum ConsoleUsersAction {
     List,
 }
 
+/// Whether `command` needs a chalk.toml, resolved before it runs.
+///
+/// Init writes the config file itself and Update doesn't load one, so
+/// neither needs a resolved path. Every other command resolves up front so a
+/// missing config produces one clear error instead of a downstream "file not
+/// found" further in.
+///
+/// `passwords admin-hash` joins them: it only hashes what it is given, and
+/// one reason to run it is to produce a line for a config that does not
+/// exist yet. Demanding the file first would block the fix on the problem.
+fn needs_config(command: &Commands) -> bool {
+    !matches!(
+        command,
+        Commands::Init { .. }
+            | Commands::Update { .. }
+            | Commands::Passwords {
+                action: PasswordsAction::AdminHash
+            }
+    )
+}
+
+/// `main` returns `anyhow::Result`: any error is printed and the process
+/// exits with status 1; success exits 0.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -317,23 +341,15 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    // Init writes the config file itself and Update doesn't load one,
-    // so neither command needs a resolved path. Every other command
-    // resolves up front so a missing config produces one clear error
-    // instead of a downstream "file not found" further in.
-    //
-    // `passwords admin-hash` joins them: it only hashes what it is given, and
-    // one reason to run it is to produce a line for a config that does not
-    // exist yet. Demanding the file first would block the fix on the problem.
-    let needs_config = !matches!(
-        cli.command,
-        Commands::Init { .. }
-            | Commands::Update { .. }
-            | Commands::Passwords {
-                action: PasswordsAction::AdminHash
-            }
-    );
-    let config_path = if needs_config {
+    // `serve` takes over SIGINT/SIGTERM before it does anything else. As
+    // PID 1 in the container image a signal that arrives before its handler
+    // exists is ignored, and the server would then run until SIGKILL.
+    let shutdown = match cli.command {
+        Commands::Serve { .. } => Some(commands::serve::ShutdownSignals::install()?),
+        _ => None,
+    };
+
+    let config_path = if needs_config(&cli.command) {
         resolve_config_path(cli.config.as_deref())?
     } else {
         String::new()
@@ -354,7 +370,8 @@ async fn main() -> anyhow::Result<()> {
             commands::update::run(check).await?;
         }
         Commands::Serve { port } => {
-            commands::serve::run(&config_path, port).await?;
+            let shutdown = shutdown.map_or_else(commands::serve::ShutdownSignals::install, Ok)?;
+            commands::serve::run(&config_path, port, shutdown).await?;
         }
         Commands::GoogleSync { dry_run } => {
             commands::google_sync::run(&config_path, dry_run).await?;
@@ -1007,5 +1024,51 @@ mod tests {
             }
             _ => panic!("expected Migrate command"),
         }
+    }
+
+    /// Every leaf subcommand, as the words that select it and an argv that
+    /// parses (required arguments filled in). Derived from the clap tree, so
+    /// a new subcommand is covered without anyone listing it.
+    fn leaf_commands() -> Vec<(String, Vec<String>)> {
+        use clap::CommandFactory;
+        fn walk(cmd: &clap::Command, path: Vec<String>, out: &mut Vec<(String, Vec<String>)>) {
+            for sub in cmd.get_subcommands().filter(|s| s.get_name() != "help") {
+                let mut words = path.clone();
+                words.push(sub.get_name().to_string());
+                if sub.has_subcommands() {
+                    walk(sub, words, out);
+                    continue;
+                }
+                let mut argv = vec!["chalk".to_string()];
+                argv.extend(words.iter().cloned());
+                for arg in sub.get_arguments().filter(|a| a.is_required_set()) {
+                    if let Some(long) = arg.get_long() {
+                        argv.push(format!("--{long}"));
+                    }
+                    argv.push("x".to_string());
+                }
+                out.push((words.join(" "), argv));
+            }
+        }
+        let mut out = Vec::new();
+        walk(&Cli::command(), Vec::new(), &mut out);
+        out
+    }
+
+    #[test]
+    fn conforms_to_tla_serve_lifecycle_dispatch() {
+        let spec = chalk_formal::Spec::load("ServeLifecycle");
+        let leaves = leaf_commands();
+        assert!(leaves.iter().any(|(name, _)| name == "serve"));
+        spec.assert_predicate(
+            "ConfigFreeCommands",
+            leaves,
+            |(name, _)| name.clone(),
+            |(name, argv)| {
+                let cli = Cli::try_parse_from(argv)
+                    .unwrap_or_else(|e| panic!("`{name}` did not parse from {argv:?}: {e}"));
+                !needs_config(&cli.command)
+            },
+        );
     }
 }

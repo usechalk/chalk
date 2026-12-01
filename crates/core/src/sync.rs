@@ -1,12 +1,61 @@
+//! The SIS sync engine: fetch a full payload from a connector and persist it
+//! as one `sync_runs` row's worth of work.
+//!
+//! A run is opened `running`, persisted in [`PERSIST_ORDER`] (every row after
+//! the rows it references), and settled exactly once: `completed` after the
+//! counts are written, or `failed` with the error. A completed run is never
+//! re-marked failed — a failure to *read it back* is returned as an error
+//! instead — and a failure to record a failure returns the original error
+//! rather than a row still saying `running`. `formal/tla/SisSyncRun.tla`
+//! models the run, two concurrent triggers and failures anywhere.
+
 use tracing::{error, info, warn};
 
 use crate::connectors::{SisConnector, SyncPayload};
 use crate::db::repository::ChalkRepository;
-use crate::error::Result;
+use crate::error::{ChalkError, Result};
 use crate::models::sync::{SyncRun, SyncStatus};
-use crate::passwords::PasswordGenerator;
+use crate::passwords::{needs_default_password, ExistingPassword, PasswordGenerator};
 use crate::webhooks::changeset::ChangesetBuilder;
 use crate::webhooks::models::{ChangeAction, EntityType, SyncChangeset};
+
+/// The order entities are persisted in: every entity after everything it
+/// references (see [`depends_on`]). One list, walked by the one persist loop.
+pub const PERSIST_ORDER: [EntityType; 7] = [
+    EntityType::Org,
+    EntityType::AcademicSession,
+    EntityType::User,
+    EntityType::Course,
+    EntityType::Class,
+    EntityType::Enrollment,
+    EntityType::Demographics,
+];
+
+/// True when a row of `entity` references a row of `on` — so `on` has to be
+/// persisted first. The foreign keys of the OneRoster tables.
+pub fn depends_on(entity: &EntityType, on: &EntityType) -> bool {
+    use EntityType as E;
+    matches!(
+        (entity, on),
+        (E::User, E::Org)
+            | (E::Course, E::Org)
+            | (E::Class, E::Org)
+            | (E::Class, E::Course)
+            | (E::Class, E::AcademicSession)
+            | (E::Enrollment, E::User)
+            | (E::Enrollment, E::Class)
+            | (E::Demographics, E::User)
+    )
+}
+
+/// True when rows of `entity` reference other rows of the same type: a
+/// user's agents are users (a student's guardians, a guardian's students),
+/// and OneRoster allows cycles, so no order of rows satisfies the
+/// `user_agents` foreign key in one pass. Such an entity is persisted in two
+/// passes: every row first, then the references held back.
+pub fn self_referencing(entity: &EntityType) -> bool {
+    matches!(entity, EntityType::User)
+}
 
 /// A function that hashes a plaintext password into a storable hash string.
 pub type HashFn = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
@@ -37,6 +86,9 @@ impl<R: ChalkRepository> SyncEngine<R> {
     }
 
     /// Run a full sync with optional automatic password generation.
+    ///
+    /// A failed sync is `Ok` with a `failed` run; `Err` means the outcome
+    /// could not even be recorded or read back.
     pub async fn run_with_passwords(
         &self,
         connector: &dyn SisConnector,
@@ -44,23 +96,14 @@ impl<R: ChalkRepository> SyncEngine<R> {
     ) -> Result<SyncRun> {
         let provider = connector.provider_name().to_string();
         info!(provider = %provider, "Starting sync run");
-
         let sync_run = self.repo.create_sync_run(&provider).await?;
-        let sync_id = sync_run.id;
-
-        match self.execute_sync(connector, sync_id, password_config).await {
-            Ok(sync_run) => Ok(sync_run),
-            Err(e) => {
-                error!(sync_id, error = %e, "Sync run failed");
-                let _ = self
-                    .repo
-                    .update_sync_status(sync_id, SyncStatus::Failed, Some(&e.to_string()))
-                    .await;
-                // Return the failed sync run
-                let failed_run = self.repo.get_sync_run(sync_id).await?;
-                Ok(failed_run.unwrap_or(sync_run))
-            }
+        let work = async {
+            let payload = connector.full_sync().await?;
+            self.persist(&payload, sync_run.id, password_config, None)
+                .await
         }
+        .await;
+        self.settle(sync_run, work).await
     }
 
     /// Persist a pre-built `SyncPayload` into the database, recording it as a sync run.
@@ -80,133 +123,18 @@ impl<R: ChalkRepository> SyncEngine<R> {
         password_config: Option<&PasswordGenConfig>,
     ) -> Result<SyncRun> {
         info!(provider = %provider, "Starting payload persist");
-
         let sync_run = self.repo.create_sync_run(provider).await?;
-        let sync_id = sync_run.id;
-
-        match self
-            .persist_entities(payload, sync_id, password_config)
-            .await
-        {
-            Ok(sync_run) => Ok(sync_run),
-            Err(e) => {
-                error!(sync_id, error = %e, "Payload persist failed");
-                let _ = self
-                    .repo
-                    .update_sync_status(sync_id, SyncStatus::Failed, Some(&e.to_string()))
-                    .await;
-                let failed_run = self.repo.get_sync_run(sync_id).await?;
-                Ok(failed_run.unwrap_or(sync_run))
-            }
-        }
-    }
-
-    async fn persist_entities(
-        &self,
-        payload: &SyncPayload,
-        sync_id: i64,
-        password_config: Option<&PasswordGenConfig>,
-    ) -> Result<SyncRun> {
-        self.persist_payload_inner(payload, sync_id, password_config)
-            .await
-    }
-
-    async fn execute_sync(
-        &self,
-        connector: &dyn SisConnector,
-        sync_id: i64,
-        password_config: Option<&PasswordGenConfig>,
-    ) -> Result<SyncRun> {
-        let payload = connector.full_sync().await?;
-        self.persist_payload_inner(&payload, sync_id, password_config)
-            .await
-    }
-
-    async fn persist_payload_inner(
-        &self,
-        payload: &SyncPayload,
-        sync_id: i64,
-        password_config: Option<&PasswordGenConfig>,
-    ) -> Result<SyncRun> {
-        // Persist in dependency order:
-        // 1. Orgs (no dependencies)
-        info!(count = payload.orgs.len(), "Persisting orgs");
-        for org in &payload.orgs {
-            self.repo.upsert_org(org).await?;
-        }
-
-        // 2. Academic sessions (no dependencies)
-        info!(
-            count = payload.academic_sessions.len(),
-            "Persisting academic sessions"
-        );
-        for session in &payload.academic_sessions {
-            self.repo.upsert_academic_session(session).await?;
-        }
-
-        // 3. Users (depend on orgs)
-        info!(count = payload.users.len(), "Persisting users");
-        for user in &payload.users {
-            self.repo.upsert_user(user).await?;
-        }
-
-        // 4. Courses (depend on orgs)
-        info!(count = payload.courses.len(), "Persisting courses");
-        for course in &payload.courses {
-            self.repo.upsert_course(course).await?;
-        }
-
-        // 5. Classes (depend on courses, orgs, academic_sessions)
-        info!(count = payload.classes.len(), "Persisting classes");
-        for class in &payload.classes {
-            self.repo.upsert_class(class).await?;
-        }
-
-        // 6. Enrollments (depend on users, classes, orgs)
-        info!(count = payload.enrollments.len(), "Persisting enrollments");
-        for enrollment in &payload.enrollments {
-            self.repo.upsert_enrollment(enrollment).await?;
-        }
-
-        // 7. Demographics (depend on users)
-        info!(
-            count = payload.demographics.len(),
-            "Persisting demographics"
-        );
-        for demo in &payload.demographics {
-            self.repo.upsert_demographics(demo).await?;
-        }
-
-        // 8. Generate default passwords (after users + demographics are persisted)
-        if let Some(pw_config) = password_config {
-            self.generate_default_passwords(payload, pw_config).await?;
-        }
-
-        // Update counts
-        self.repo
-            .update_sync_counts(
-                sync_id,
-                payload.users.len() as i64,
-                payload.orgs.len() as i64,
-                payload.courses.len() as i64,
-                payload.classes.len() as i64,
-                payload.enrollments.len() as i64,
-            )
-            .await?;
-
-        // Mark completed
-        self.repo
-            .update_sync_status(sync_id, SyncStatus::Completed, None)
-            .await?;
-
-        let final_run = self.repo.get_sync_run(sync_id).await?;
-        Ok(final_run.expect("Sync run should exist after completion"))
+        let work = self
+            .persist(payload, sync_run.id, password_config, None)
+            .await;
+        self.settle(sync_run, work).await
     }
 
     /// Run a full sync and also produce a changeset for webhook delivery.
     ///
     /// Returns the sync run along with a changeset describing which entities
-    /// were created or updated during this sync.
+    /// were created or updated during this sync. A failed run's changeset is
+    /// empty: nothing is announced for a sync that did not complete.
     pub async fn run_with_webhooks(
         &self,
         connector: &dyn SisConnector,
@@ -214,165 +142,97 @@ impl<R: ChalkRepository> SyncEngine<R> {
     ) -> Result<(SyncRun, SyncChangeset)> {
         let provider = connector.provider_name().to_string();
         info!(provider = %provider, "Starting sync run with webhook changeset");
-
         let sync_run = self.repo.create_sync_run(&provider).await?;
         let sync_id = sync_run.id;
+        let mut builder = ChangesetBuilder::new(sync_id);
+        let work = async {
+            let payload = connector.full_sync().await?;
+            self.persist(&payload, sync_id, password_config, Some(&mut builder))
+                .await
+        }
+        .await;
+        let completed = work.is_ok();
+        let run = self.settle(sync_run, work).await?;
+        let changeset = if completed {
+            builder.build()
+        } else {
+            SyncChangeset {
+                changes: vec![],
+                sync_run_id: sync_id,
+            }
+        };
+        info!(
+            sync_id,
+            changes = changeset.changes.len(),
+            "Sync finished with changeset"
+        );
+        Ok((run, changeset))
+    }
 
-        match self
-            .execute_sync_with_changeset(connector, sync_id, password_config)
-            .await
-        {
-            Ok((run, changeset)) => Ok((run, changeset)),
+    /// Settle a run's row exactly once, from `running`.
+    async fn set_status(&self, sync_id: i64, to: SyncStatus, error: Option<&str>) -> Result<()> {
+        if !SyncStatus::Running.can_transition_to(&to) {
+            return Err(ChalkError::Sync(format!(
+                "a running sync cannot be settled as {}",
+                to.as_str()
+            )));
+        }
+        self.repo.update_sync_status(sync_id, to, error).await
+    }
+
+    /// Turn the work's outcome into the run the caller sees.
+    ///
+    /// `Ok(())` means the run was already marked completed, and only the read
+    /// back remains: a failure there is returned as an error, never written
+    /// over the completed row. `Err` is recorded as `failed`; if even that
+    /// write fails, the original error is returned rather than a row that
+    /// still says `running`.
+    async fn settle(&self, opened: SyncRun, work: Result<()>) -> Result<SyncRun> {
+        let sync_id = opened.id;
+        match work {
+            Ok(()) => self.repo.get_sync_run(sync_id).await?.ok_or_else(|| {
+                ChalkError::Sync(format!("sync run {sync_id} vanished after completing"))
+            }),
             Err(e) => {
                 error!(sync_id, error = %e, "Sync run failed");
-                let _ = self
-                    .repo
-                    .update_sync_status(sync_id, SyncStatus::Failed, Some(&e.to_string()))
-                    .await;
-                let failed_run = self.repo.get_sync_run(sync_id).await?;
-                Ok((
-                    failed_run.unwrap_or(sync_run),
-                    SyncChangeset {
-                        changes: vec![],
-                        sync_run_id: sync_id,
-                    },
-                ))
+                let message = e.to_string();
+                if let Err(record) = self
+                    .set_status(sync_id, SyncStatus::Failed, Some(&message))
+                    .await
+                {
+                    error!(sync_id, error = %record, "Could not record the sync failure");
+                    return Err(e);
+                }
+                Ok(self.repo.get_sync_run(sync_id).await?.unwrap_or(SyncRun {
+                    status: SyncStatus::Failed,
+                    error_message: Some(message),
+                    ..opened
+                }))
             }
         }
     }
 
-    async fn execute_sync_with_changeset(
-        &self,
-        connector: &dyn SisConnector,
-        sync_id: i64,
-        password_config: Option<&PasswordGenConfig>,
-    ) -> Result<(SyncRun, SyncChangeset)> {
-        let payload = connector.full_sync().await?;
-        self.persist_payload_inner_with_changeset(&payload, sync_id, password_config)
-            .await
-    }
-
-    async fn persist_payload_inner_with_changeset(
+    /// Persist the payload in [`PERSIST_ORDER`], generate passwords, write the
+    /// counts and mark the run completed. With a builder, every entity is
+    /// also recorded as created or updated for the webhook changeset.
+    async fn persist(
         &self,
         payload: &SyncPayload,
         sync_id: i64,
         password_config: Option<&PasswordGenConfig>,
-    ) -> Result<(SyncRun, SyncChangeset)> {
-        let mut builder = ChangesetBuilder::new(sync_id);
-
-        // 1. Orgs
-        info!(count = payload.orgs.len(), "Persisting orgs");
-        for org in &payload.orgs {
-            let existing = self.repo.get_org(&org.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_org(org).await?;
-            builder.add_change(EntityType::Org, action, &org.sourced_id, org)?;
+        mut changes: Option<&mut ChangesetBuilder>,
+    ) -> Result<()> {
+        for entity in PERSIST_ORDER {
+            self.persist_entity(payload, &entity, changes.as_deref_mut())
+                .await?;
         }
 
-        // 2. Academic sessions
-        info!(
-            count = payload.academic_sessions.len(),
-            "Persisting academic sessions"
-        );
-        for session in &payload.academic_sessions {
-            let existing = self.repo.get_academic_session(&session.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_academic_session(session).await?;
-            builder.add_change(
-                EntityType::AcademicSession,
-                action,
-                &session.sourced_id,
-                session,
-            )?;
-        }
-
-        // 3. Users
-        info!(count = payload.users.len(), "Persisting users");
-        for user in &payload.users {
-            let existing = self.repo.get_user(&user.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_user(user).await?;
-            builder.add_change(EntityType::User, action, &user.sourced_id, user)?;
-        }
-
-        // 4. Courses
-        info!(count = payload.courses.len(), "Persisting courses");
-        for course in &payload.courses {
-            let existing = self.repo.get_course(&course.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_course(course).await?;
-            builder.add_change(EntityType::Course, action, &course.sourced_id, course)?;
-        }
-
-        // 5. Classes
-        info!(count = payload.classes.len(), "Persisting classes");
-        for class in &payload.classes {
-            let existing = self.repo.get_class(&class.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_class(class).await?;
-            builder.add_change(EntityType::Class, action, &class.sourced_id, class)?;
-        }
-
-        // 6. Enrollments
-        info!(count = payload.enrollments.len(), "Persisting enrollments");
-        for enrollment in &payload.enrollments {
-            let existing = self.repo.get_enrollment(&enrollment.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_enrollment(enrollment).await?;
-            builder.add_change(
-                EntityType::Enrollment,
-                action,
-                &enrollment.sourced_id,
-                enrollment,
-            )?;
-        }
-
-        // 7. Demographics
-        info!(
-            count = payload.demographics.len(),
-            "Persisting demographics"
-        );
-        for demo in &payload.demographics {
-            let existing = self.repo.get_demographics(&demo.sourced_id).await?;
-            let action = if existing.is_some() {
-                ChangeAction::Updated
-            } else {
-                ChangeAction::Created
-            };
-            self.repo.upsert_demographics(demo).await?;
-            builder.add_change(EntityType::Demographics, action, &demo.sourced_id, demo)?;
-        }
-
-        // 8. Passwords
+        // Generate default passwords (after users + demographics are persisted)
         if let Some(pw_config) = password_config {
             self.generate_default_passwords(payload, pw_config).await?;
         }
 
-        // Update counts
+        // Counts first, so a completed run always carries them.
         self.repo
             .update_sync_counts(
                 sync_id,
@@ -383,24 +243,96 @@ impl<R: ChalkRepository> SyncEngine<R> {
                 payload.enrollments.len() as i64,
             )
             .await?;
+        self.set_status(sync_id, SyncStatus::Completed, None).await
+    }
 
-        self.repo
-            .update_sync_status(sync_id, SyncStatus::Completed, None)
-            .await?;
+    /// Upsert every row of one entity type, classifying each as created or
+    /// updated when a changeset is being built.
+    async fn persist_entity(
+        &self,
+        payload: &SyncPayload,
+        entity: &EntityType,
+        mut changes: Option<&mut ChangesetBuilder>,
+    ) -> Result<()> {
+        macro_rules! each {
+            ($rows:expr, $get:ident, $upsert:ident) => {{
+                info!(entity = entity.as_str(), count = $rows.len(), "Persisting");
+                for row in &$rows {
+                    let action = match changes.as_deref_mut() {
+                        Some(_) if self.repo.$get(&row.sourced_id).await?.is_some() => {
+                            Some(ChangeAction::Updated)
+                        }
+                        Some(_) => Some(ChangeAction::Created),
+                        None => None,
+                    };
+                    self.repo.$upsert(row).await?;
+                    if let (Some(builder), Some(action)) = (changes.as_deref_mut(), action) {
+                        builder.add_change(entity.clone(), action, &row.sourced_id, row)?;
+                    }
+                }
+            }};
+        }
+        match entity {
+            EntityType::Org => each!(payload.orgs, get_org, upsert_org),
+            EntityType::AcademicSession => each!(
+                payload.academic_sessions,
+                get_academic_session,
+                upsert_academic_session
+            ),
+            EntityType::User => self.persist_users(payload, changes).await?,
+            EntityType::Course => each!(payload.courses, get_course, upsert_course),
+            EntityType::Class => each!(payload.classes, get_class, upsert_class),
+            EntityType::Enrollment => {
+                each!(payload.enrollments, get_enrollment, upsert_enrollment)
+            }
+            EntityType::Demographics => {
+                each!(payload.demographics, get_demographics, upsert_demographics)
+            }
+        }
+        Ok(())
+    }
 
-        let final_run = self.repo.get_sync_run(sync_id).await?;
-        let changeset = builder.build();
-
-        info!(
-            sync_id,
-            changes = changeset.changes.len(),
-            "Sync completed with changeset"
-        );
-
-        Ok((
-            final_run.expect("Sync run should exist after completion"),
-            changeset,
-        ))
+    /// Users in two passes ([`self_referencing`]). Pass one writes every user
+    /// with only the agents already written in this run; pass two rewrites
+    /// the users whose agents were held back, now that every user exists. A
+    /// student listed before their guardian used to fail the whole run on the
+    /// `user_agents` foreign key — every run, since the payload order is the
+    /// SIS's.
+    async fn persist_users(
+        &self,
+        payload: &SyncPayload,
+        mut changes: Option<&mut ChangesetBuilder>,
+    ) -> Result<()> {
+        info!(entity = "user", count = payload.users.len(), "Persisting");
+        let mut written: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut deferred = Vec::new();
+        for user in &payload.users {
+            let action = match changes.as_deref_mut() {
+                Some(_) if self.repo.get_user(&user.sourced_id).await?.is_some() => {
+                    Some(ChangeAction::Updated)
+                }
+                Some(_) => Some(ChangeAction::Created),
+                None => None,
+            };
+            let ready =
+                |agent: &String| agent == &user.sourced_id || written.contains(agent.as_str());
+            if user.agents.iter().all(ready) {
+                self.repo.upsert_user(user).await?;
+            } else {
+                let mut first_pass = user.clone();
+                first_pass.agents.retain(ready);
+                self.repo.upsert_user(&first_pass).await?;
+                deferred.push(user);
+            }
+            written.insert(user.sourced_id.as_str());
+            if let (Some(builder), Some(action)) = (changes.as_deref_mut(), action) {
+                builder.add_change(EntityType::User, action, &user.sourced_id, user)?;
+            }
+        }
+        for user in deferred {
+            self.repo.upsert_user(user).await?;
+        }
+        Ok(())
     }
 
     /// Generate default passwords for users in the payload that match configured roles
@@ -429,19 +361,27 @@ impl<R: ChalkRepository> SyncEngine<R> {
             }
 
             // Skip users who already have a password
-            if let Some(existing) = self.repo.get_password_hash(&user.sourced_id).await? {
-                if !existing.is_empty() {
-                    skipped_count += 1;
-                    continue;
-                }
+            let existing = self.repo.get_password_hash(&user.sourced_id).await?;
+            if !needs_default_password(ExistingPassword::of(existing.as_deref()), false) {
+                skipped_count += 1;
+                continue;
             }
 
             let demographics = demo_map.get(user.sourced_id.as_str()).copied();
             match generator.generate_for_user(user, demographics) {
                 Ok(password) => {
                     let hash = (config.hash_fn)(&password)?;
-                    self.repo.set_password_hash(&user.sourced_id, &hash).await?;
-                    generated_count += 1;
+                    // Conditional: a password the user chose since the read
+                    // above (hashing is slow on purpose) wins over this one.
+                    if self
+                        .repo
+                        .set_password_hash_if_absent(&user.sourced_id, &hash)
+                        .await?
+                    {
+                        generated_count += 1;
+                    } else {
+                        skipped_count += 1;
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -1008,6 +948,207 @@ mod tests {
 
         assert_eq!(sync_run.status, SyncStatus::Failed);
         assert!(changeset.changes.is_empty());
+    }
+
+    #[test]
+    fn conforms_to_tla_sis_sync_run() {
+        let spec = chalk_formal::Spec::load("SisSyncRun");
+        spec.assert_strings("SyncStatuses", SyncStatus::ALL.iter().map(|s| s.as_str()));
+        spec.assert_predicate(
+            "TerminalStatuses",
+            SyncStatus::ALL,
+            |s| s.as_str(),
+            |s| s.is_terminal(),
+        );
+        spec.assert_relation(
+            "SyncTransitions",
+            SyncStatus::ALL,
+            |s| s.as_str(),
+            |from, to| from.can_transition_to(to),
+        );
+        spec.assert_value(
+            "PersistOrder",
+            chalk_formal::Value::Tuple(
+                PERSIST_ORDER
+                    .iter()
+                    .map(|e| chalk_formal::Value::from(e.as_str()))
+                    .collect(),
+            ),
+        );
+        spec.assert_relation("DependsOn", EntityType::ALL, |e| e.as_str(), depends_on);
+        spec.assert_predicate(
+            "SelfReferencing",
+            EntityType::ALL,
+            |e| e.as_str(),
+            self_referencing,
+        );
+    }
+
+    /// Every entity is persisted after everything it references, and every
+    /// entity type is persisted exactly once.
+    #[test]
+    fn the_persist_order_respects_every_dependency() {
+        for (i, entity) in PERSIST_ORDER.iter().enumerate() {
+            for (j, other) in PERSIST_ORDER.iter().enumerate() {
+                if depends_on(entity, other) {
+                    assert!(j < i, "{entity:?} is persisted before {other:?}");
+                }
+            }
+        }
+        for e in EntityType::ALL {
+            assert_eq!(PERSIST_ORDER.iter().filter(|x| **x == e).count(), 1);
+        }
+    }
+
+    /// The webhook changeset lists entities in persist order, tagged with
+    /// its own run.
+    #[tokio::test]
+    async fn the_changeset_follows_the_persist_order() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let connector = MockConnector {
+            payload: full_payload(),
+            should_fail: false,
+        };
+        let (run, changeset) = engine.run_with_webhooks(&connector, None).await.unwrap();
+        assert_eq!(changeset.sync_run_id, run.id);
+        let rank = |e: &EntityType| PERSIST_ORDER.iter().position(|x| x == e).unwrap();
+        let ranks: Vec<usize> = changeset
+            .changes
+            .iter()
+            .map(|c| rank(&c.entity_type))
+            .collect();
+        let mut sorted = ranks.clone();
+        sorted.sort();
+        assert_eq!(ranks, sorted);
+    }
+
+    /// The regression: reading the completed run back used `expect`, so a row
+    /// that could not be read panicked the sync — and any read error was
+    /// handled by marking the COMPLETED run failed. Settling a completed run
+    /// now only reads; a missing row is an error, not a panic or a rewrite.
+    #[tokio::test]
+    async fn settling_a_completed_run_never_rewrites_it() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let run = engine.repo.create_sync_run("mock_sis").await.unwrap();
+        engine
+            .repo
+            .update_sync_status(run.id, SyncStatus::Completed, None)
+            .await
+            .unwrap();
+        let settled = engine.settle(run.clone(), Ok(())).await.unwrap();
+        assert_eq!(settled.status, SyncStatus::Completed);
+
+        let vanished = SyncRun {
+            id: run.id + 100,
+            ..run
+        };
+        assert!(engine.settle(vanished, Ok(())).await.is_err());
+    }
+
+    /// A run can only be settled from `running`, and only into a terminal
+    /// status.
+    #[tokio::test]
+    async fn the_engine_refuses_to_settle_into_a_non_terminal_status() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let run = engine.repo.create_sync_run("mock_sis").await.unwrap();
+        assert!(engine
+            .set_status(run.id, SyncStatus::Pending, None)
+            .await
+            .is_err());
+        assert!(engine
+            .set_status(run.id, SyncStatus::Running, None)
+            .await
+            .is_err());
+    }
+
+    /// The regression: a student listed before their guardian failed the
+    /// run on the `user_agents` foreign key — and agents form cycles (the
+    /// guardian lists the student back), so no reordering could fix it.
+    #[tokio::test]
+    async fn an_agent_cycle_with_the_student_first_persists_completely() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let mut student = sample_user();
+        student.agents = vec!["guardian-001".to_string()];
+        let mut guardian = sample_user();
+        guardian.sourced_id = "guardian-001".to_string();
+        guardian.username = "pdoe".to_string();
+        guardian.role = RoleType::Guardian;
+        guardian.agents = vec!["user-001".to_string()];
+        let payload = SyncPayload {
+            orgs: vec![sample_org()],
+            users: vec![student, guardian],
+            ..Default::default()
+        };
+
+        let run = engine
+            .persist_payload("csv-import", &payload)
+            .await
+            .unwrap();
+        assert_eq!(run.status, SyncStatus::Completed, "{:?}", run.error_message);
+        let student = engine.repo.get_user("user-001").await.unwrap().unwrap();
+        assert_eq!(student.agents, vec!["guardian-001".to_string()]);
+        let guardian = engine.repo.get_user("guardian-001").await.unwrap().unwrap();
+        assert_eq!(guardian.agents, vec!["user-001".to_string()]);
+
+        // A re-sync of the same cycle keeps both links.
+        engine
+            .persist_payload("csv-import", &payload)
+            .await
+            .unwrap();
+        let student = engine.repo.get_user("user-001").await.unwrap().unwrap();
+        assert_eq!(student.agents, vec!["guardian-001".to_string()]);
+    }
+
+    /// The regression: generation read "no password", hashed (slow on
+    /// purpose), then wrote unconditionally — so a password the user chose in
+    /// that window was overwritten with the default. The hash function runs
+    /// exactly in that window, so the user "chooses" theirs from inside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_password_chosen_mid_run_is_not_overwritten() {
+        use crate::db::repository::PasswordRepository;
+
+        let repo = setup_repo().await;
+        let user_side = SqliteRepository::new(repo.pool().clone());
+        let engine = SyncEngine::new(repo);
+        engine
+            .run(&MockConnector {
+                payload: full_payload(),
+                should_fail: false,
+            })
+            .await
+            .unwrap();
+
+        let pw_config = PasswordGenConfig {
+            pattern: "{lastName}{birthYear}".to_string(),
+            roles: vec!["student".to_string()],
+            hash_fn: Box::new(move |password: &str| {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(user_side.set_password_hash("user-001", "chosen-by-user"))
+                })?;
+                Ok(format!("hashed:{password}"))
+            }),
+        };
+        engine
+            .run_with_passwords(
+                &MockConnector {
+                    payload: full_payload(),
+                    should_fail: false,
+                },
+                Some(&pw_config),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .repo
+                .get_password_hash("user-001")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("chosen-by-user")
+        );
     }
 
     #[tokio::test]

@@ -46,6 +46,20 @@ impl ChargeStatus {
     pub fn is_outstanding(&self) -> bool {
         matches!(self, ChargeStatus::Assessed)
     }
+
+    /// The ledger's only moves: an outstanding charge is waived or recorded
+    /// as settled, once. Both dispositions are final — a settled charge
+    /// waived later would rewrite the record that the money came in, and a
+    /// correction is a new charge, never an edited one.
+    pub fn can_transition_to(&self, to: ChargeStatus) -> bool {
+        matches!(
+            (self, to),
+            (
+                ChargeStatus::Assessed,
+                ChargeStatus::Waived | ChargeStatus::SettledExternally
+            )
+        )
+    }
 }
 
 /// One assessed fee or fine.
@@ -139,6 +153,19 @@ mod tests {
             charge(100, ChargeStatus::SettledExternally),
         ];
         assert_eq!(outstanding_balance_cents(&all_settled), 0);
+    }
+
+    #[test]
+    fn only_an_assessed_charge_changes_disposition_and_only_once() {
+        use ChargeStatus as S;
+        assert!(S::Assessed.can_transition_to(S::Waived));
+        assert!(S::Assessed.can_transition_to(S::SettledExternally));
+        for from in [S::Waived, S::SettledExternally] {
+            for to in ChargeStatus::ALL {
+                assert!(!from.can_transition_to(*to), "{from:?} -> {to:?}");
+            }
+        }
+        assert!(!S::Assessed.can_transition_to(S::Assessed));
     }
 
     #[test]

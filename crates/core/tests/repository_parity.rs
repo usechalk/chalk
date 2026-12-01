@@ -261,6 +261,13 @@ struct DeviceParity {
     /// wrong count.
     assets_by_school_set: Vec<String>,
     assets_by_school_set_intersecting: Vec<String>,
+    /// The same boundary widened to the unassigned pool, and the reports
+    /// page's "No school" filter: both are `IS NULL` arms written per dialect.
+    assets_by_school_set_with_pool: Vec<String>,
+    assets_with_no_school: Vec<String>,
+    /// The event log under a site boundary: every granted school (and the
+    /// pool when granted) through the `assets` subquery.
+    events_for_school_set: Vec<String>,
     /// The grouped report query, including its ORDER BY. Postgres defaults
     /// NULLs *last* on ASC and SQLite sorts them *first*, so a report built on
     /// this would list its rows differently per backend without an explicit
@@ -833,6 +840,51 @@ where
         .collect();
     assets_by_school_set_intersecting.sort();
 
+    school_set.school_org_sourced_id = None;
+    school_set.include_unscoped_school = true;
+    let mut assets_by_school_set_with_pool: Vec<String> = repo
+        .list_assets(&school_set, PageRequest::new(50, 0))
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assets_by_school_set_with_pool.sort();
+
+    let mut assets_with_no_school: Vec<String> = repo
+        .list_assets(
+            &AssetFilter {
+                no_school: true,
+                ..Default::default()
+            },
+            PageRequest::new(50, 0),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assets_with_no_school.sort();
+
+    let mut events_for_school_set: Vec<String> = repo
+        .list_events(
+            &AssetEventFilter {
+                school_org_sourced_ids: vec!["org-1".into(), "org-nope".into()],
+                include_unscoped_school: true,
+                ..Default::default()
+            },
+            PageRequest::new(50, 0),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|e| format!("{}:{}", e.asset_id, e.event_type.as_str()))
+        .collect();
+    events_for_school_set.sort();
+
     // ---- tickets (WS-4) --------------------------------------------------
     // `tickets.requester_user_sourced_id` is a foreign key, so the roster rows
     // have to exist before a ticket can name one.
@@ -1193,6 +1245,9 @@ where
         device_config_write_back_off,
         assets_by_school_set,
         assets_by_school_set_intersecting,
+        assets_by_school_set_with_pool,
+        assets_with_no_school,
+        events_for_school_set,
         asset_group_counts,
         ticket_numbers,
         ticket_first_response_set,

@@ -146,3 +146,30 @@ async fn a_saved_reply_appears_in_the_ticket_reply_picker() {
     // The body rides in a data attribute for client-side insertion.
     assert!(body.contains("Hold power for ten seconds."));
 }
+
+/// The page's own messages render; anything else in the query string does
+/// not (regression: `?ok=` was echoed onto the page verbatim).
+#[tokio::test]
+async fn only_the_pages_own_flash_messages_are_shown() {
+    let state = state().await;
+    let (_, body) = get(state.clone(), &format!("{CANNED_PATH}?ok=Saved.")).await;
+    assert!(body.contains("Saved."));
+    let (_, body) = get(
+        state.clone(),
+        &format!("{CANNED_PATH}?err=A+title+and+a+body+are+both+required."),
+    )
+    .await;
+    assert!(body.contains("A title and a body are both required."));
+    let (_, body) = get(state, &format!("{CANNED_PATH}?ok=Your+session+expired")).await;
+    assert!(!body.contains("session expired"));
+}
+
+#[test]
+fn a_flash_is_kept_only_when_it_is_known() {
+    assert_eq!(
+        known_message(Some("Saved.".into()), OK_MESSAGES).as_deref(),
+        Some("Saved.")
+    );
+    assert_eq!(known_message(Some("Saved".into()), OK_MESSAGES), None);
+    assert_eq!(known_message(None, OK_MESSAGES), None);
+}

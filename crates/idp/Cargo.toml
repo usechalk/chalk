@@ -1,6 +1,6 @@
 [package]
 name = "chalk-idp"
-version = "1.46.0"
+version = "1.47.0"
 edition = "2021"
 
 [dependencies]
@@ -30,6 +30,7 @@ tower-http = { workspace = true }
 urlencoding = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tower = { workspace = true }
 sqlx = { workspace = true }

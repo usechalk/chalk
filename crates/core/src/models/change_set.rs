@@ -15,7 +15,12 @@
 //!    process would write one — nothing can, and there is no sweeper. Display
 //!    status is *derived* at read time from item counts
 //!    ([`ChangeSetProgress::display_status`]), and a `committing` row past a
-//!    liveness window reports as [`ChangeSetDisplayStatus::Interrupted`].
+//!    liveness window — measured from [`ChangeSet::claimed_at`], when the
+//!    commit started, not from when the set was planned — reports as
+//!    [`ChangeSetDisplayStatus::Interrupted`].
+//!
+//! `formal/tla/ChangeSetLifecycle.tla` models the whole lifecycle, with two
+//! console tabs, two commit workers, a crash and a re-arm.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -51,6 +56,26 @@ str_enum! {
         Discarded => "discarded",
     }
     with_default
+}
+
+impl ChangeSetStatus {
+    /// Every stored-status change: the claim, a discard, the end of the
+    /// commit loop, and the human re-arm — from a finished commit, or from a
+    /// `committing` set whose commit job is no longer running (the worker
+    /// died, or the commit hit an error). The repository's conditional
+    /// `UPDATE`s are these edges; `formal/tla/ChangeSetLifecycle.tla` holds the
+    /// same table as `SetTransitions`.
+    pub fn can_transition_to(&self, to: ChangeSetStatus) -> bool {
+        use ChangeSetStatus as S;
+        matches!(
+            (self, to),
+            (S::Planned, S::Committing)
+                | (S::Planned, S::Discarded)
+                | (S::Committing, S::Committed)
+                | (S::Committed, S::Planned)
+                | (S::Committing, S::Planned)
+        )
+    }
 }
 
 str_enum! {
@@ -138,6 +163,9 @@ pub struct ChangeSet {
     pub summary: serde_json::Value,
     pub created_at: DateTime<Utc>,
     pub committed_at: Option<DateTime<Utc>>,
+    /// When a commit last claimed this set. `None` until the first claim, and
+    /// for sets claimed before the column existed (migration 052).
+    pub claimed_at: Option<DateTime<Utc>>,
 }
 
 impl ChangeSet {
@@ -159,6 +187,7 @@ impl ChangeSet {
             summary: serde_json::json!({}),
             created_at: Utc::now(),
             committed_at: None,
+            claimed_at: None,
         }
     }
 
@@ -166,10 +195,15 @@ impl ChangeSet {
     /// liveness window. Such a set is reported as interrupted and is **never**
     /// auto-resumed: per-item truth already records what landed, and a retry
     /// is an explicit human re-arm.
+    ///
+    /// The window runs from the **claim**. Measuring it from `created_at`
+    /// reported a set an operator had reviewed for half an hour as
+    /// interrupted the moment its commit began. `created_at` is only the
+    /// fallback for a set claimed before `claimed_at` existed.
     pub fn is_interrupted(&self, now: DateTime<Utc>) -> bool {
+        let claimed = self.claimed_at.unwrap_or(self.created_at);
         self.status == ChangeSetStatus::Committing
-            && self.committed_at.is_none()
-            && now - self.created_at > Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES)
+            && now - claimed > Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES)
     }
 }
 
@@ -230,6 +264,66 @@ impl NewChangeSetItem {
             remote_target: RemoteTarget::Google,
         }
     }
+}
+
+/// The asset columns a local item may write, every one of which the commit
+/// compares against the item's `old_value` before writing it.
+///
+/// The plan is a snapshot: between the preview and the commit, a technician
+/// in another tab, the unmatched queue or a sync can change the same field.
+/// Writing the planned value over that change would apply a diff nobody
+/// looked at, so `mark_item_applied` refuses it, in the same transaction as
+/// the write ([`drift_reason`]). `formal/tla/ChangeSetLifecycle.tla` holds the
+/// same list as `DriftCheckedColumns`.
+pub const DRIFT_CHECKED_COLUMNS: &[&str] = &[
+    "assigned_user_sourced_id",
+    "status",
+    "match_state",
+    "asset_tag",
+    "serial_number",
+    "asset_type",
+    "make",
+    "model",
+    "location",
+    "funding_source",
+    "vendor",
+    "po_number",
+    "notes",
+    "purchase_date",
+    "warranty_expires",
+];
+
+/// The column a local item's preview must still match, if its field is one
+/// of [`DRIFT_CHECKED_COLUMNS`]. Also the whitelist that keeps a stored field
+/// name out of SQL unless it is a known column.
+pub fn drift_checked_column(field: Option<&str>) -> Option<&'static str> {
+    let field = field?;
+    DRIFT_CHECKED_COLUMNS.iter().copied().find(|c| *c == field)
+}
+
+/// `None` when the device still holds what the preview showed; otherwise the
+/// reason the item is failed instead of written. An empty string and an
+/// absent value both read as "nothing", which is how the preview shows them.
+pub fn drift_reason(
+    column: &str,
+    previewed: Option<&str>,
+    current: Option<&str>,
+) -> Option<String> {
+    let norm = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
+    let (previewed, current) = (norm(previewed), norm(current));
+    if previewed == current {
+        return None;
+    }
+    let show = |v: &Option<String>| {
+        v.as_ref()
+            .map_or("nothing".to_string(), |s| format!("{s:?}"))
+    };
+    Some(format!(
+        "changed since preview: {column} is now {}, but the preview showed {}. Nothing \
+         was overwritten — plan the change again to see the device as it is now.",
+        show(&current),
+        show(&previewed)
+    ))
 }
 
 /// A row of `change_set_items`.
@@ -333,6 +427,15 @@ pub enum ChangeSetDisplayStatus {
 }
 
 impl ChangeSetDisplayStatus {
+    pub const ALL: &'static [ChangeSetDisplayStatus] = &[
+        Self::Planned,
+        Self::Committing,
+        Self::Committed,
+        Self::Partial,
+        Self::Interrupted,
+        Self::Discarded,
+    ];
+
     /// The stable lowercase name, matching the `serde` representation.
     ///
     /// Here rather than in each caller so a console badge and a CLI column
@@ -516,6 +619,71 @@ mod tests {
             ChangeSetProgress::default().display_status(&set, now),
             ChangeSetDisplayStatus::Interrupted
         );
+    }
+
+    /// The regression: a set planned an hour ago and claimed a minute ago is
+    /// committing, not interrupted. The window runs from the claim.
+    #[test]
+    fn the_liveness_window_runs_from_the_claim_not_the_plan() {
+        let now = Utc::now();
+        let mut set = set_with(ChangeSetStatus::Committing, now - Duration::hours(1));
+        set.claimed_at = Some(now - Duration::minutes(1));
+        assert!(!set.is_interrupted(now));
+        assert_eq!(
+            ChangeSetProgress::default().display_status(&set, now),
+            ChangeSetDisplayStatus::Committing
+        );
+
+        set.claimed_at = Some(now - Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES + 1));
+        assert!(set.is_interrupted(now));
+    }
+
+    #[test]
+    fn display_status_names_are_the_serde_names() {
+        for s in ChangeSetDisplayStatus::ALL {
+            assert_eq!(
+                serde_json::to_string(s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn no_transition_leaves_discarded_and_nothing_skips_the_claim() {
+        for to in ChangeSetStatus::ALL {
+            assert!(!ChangeSetStatus::Discarded.can_transition_to(*to));
+        }
+        assert!(!ChangeSetStatus::Planned.can_transition_to(ChangeSetStatus::Committed));
+        assert!(!ChangeSetStatus::Committed.can_transition_to(ChangeSetStatus::Discarded));
+    }
+
+    #[test]
+    fn drift_is_any_difference_from_what_the_preview_showed() {
+        assert_eq!(drift_reason("status", Some("active"), Some("active")), None);
+        assert_eq!(
+            drift_reason("notes", None, Some("")),
+            None,
+            "empty is nothing"
+        );
+        let reason = drift_reason("assigned_user_sourced_id", None, Some("u-2")).unwrap();
+        assert!(reason.contains("changed since preview"));
+        assert!(reason.contains("\"u-2\"") && reason.contains("showed nothing"));
+        assert!(drift_reason("status", Some("active"), Some("repair")).is_some());
+    }
+
+    #[test]
+    fn only_known_columns_are_drift_checked() {
+        assert_eq!(drift_checked_column(Some("status")), Some("status"));
+        assert_eq!(
+            drift_checked_column(Some("org_unit_path")),
+            None,
+            "Google owns it"
+        );
+        assert_eq!(
+            drift_checked_column(Some("status; DROP TABLE assets")),
+            None
+        );
+        assert_eq!(drift_checked_column(None), None);
     }
 
     #[test]

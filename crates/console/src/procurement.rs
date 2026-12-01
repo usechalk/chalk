@@ -156,7 +156,12 @@ pub async fn delete_po(State(state): State<Arc<AppState>>, Path(id): Path<String
     };
     match store.delete_purchase_order(&id).await {
         Ok(true) => back_po("deleted"),
-        Ok(false) => back_po("in_use"),
+        // The repository refuses both "still referenced" and "no such PO";
+        // only the first is "in use" — a stale page's double delete is not.
+        Ok(false) => match store.get_purchase_order(&id).await {
+            Ok(Some(_)) => back_po("in_use"),
+            _ => back_po("failed"),
+        },
         Err(e) => {
             tracing::error!("delete_purchase_order failed: {e}");
             back_po("failed")
@@ -246,7 +251,13 @@ pub async fn delete_source(State(state): State<Arc<AppState>>, Path(id): Path<St
     };
     match store.delete_funding_source(&id).await {
         Ok(true) => back_fs("deleted"),
-        Ok(false) => back_fs("in_use"),
+        Ok(false) => {
+            let exists = store
+                .list_funding_sources()
+                .await
+                .is_ok_and(|all| all.iter().any(|f| f.id == id));
+            back_fs(if exists { "in_use" } else { "failed" })
+        }
         Err(e) => {
             tracing::error!("delete_funding_source failed: {e}");
             back_fs("failed")

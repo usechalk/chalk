@@ -39,17 +39,10 @@ pub async fn run(config_path: &str) -> anyhow::Result<()> {
     println!("Database: {} ({})", driver_name, db_size);
     println!();
 
-    // Get provider name for querying sync runs. With the 1.4 breaking change
-    // `sis.provider` is optional; when unset and SIS is enabled we still need
-    // a non-empty label to query against, so fall back to "powerschool" for
-    // historical sync-run rows (which were written under that label).
-    let provider_name = match (config.sis.enabled, config.sis.provider.as_ref()) {
-        (true, Some(p)) => format!("{p:?}").to_lowercase(),
-        (true, None) => "powerschool".to_string(),
-        (false, _) => "powerschool".to_string(),
-    };
-
-    match repo.get_latest_sync_run(&provider_name).await? {
+    match repo
+        .get_latest_sync_run(sync_run_provider_label(&config))
+        .await?
+    {
         Some(run) => {
             println!("Last Sync");
             println!("---------");
@@ -85,6 +78,24 @@ pub async fn run(config_path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The provider label sync runs are recorded under, to look the latest one
+/// up by. It must be the connector's `provider_name`, which is the wire name
+/// (`infinite_campus`, `oneroster_csv`). This used to lowercase the `Debug`
+/// form (`infinitecampus`, `onerostercsv`), so `chalk status` reported "No
+/// sync runs recorded" on every Infinite Campus and CSV install. It also
+/// ignored the provider whenever `[sis] enabled` was off, hiding the runs a
+/// district made before switching sync off for the summer.
+///
+/// With the 1.4 breaking change `sis.provider` is optional; when unset fall
+/// back to "powerschool", the label historical rows from before the change
+/// were written under.
+pub(crate) fn sync_run_provider_label(config: &ChalkConfig) -> &'static str {
+    match config.sis.provider.as_ref() {
+        Some(p) => p.wire_name(),
+        None => "powerschool",
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -113,5 +124,26 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(1048576), "1.0 MB");
         assert_eq!(format_bytes(1073741824), "1.0 GB");
+    }
+
+    #[test]
+    fn status_looks_up_sync_runs_under_the_label_they_were_written_with() {
+        let mut config = ChalkConfig::generate_default();
+        for sis_on in [true, false] {
+            config.sis.enabled = sis_on;
+            for provider in chalk_core::config::SisProvider::ALL {
+                config.sis.provider = Some(provider.clone());
+                assert_eq!(sync_run_provider_label(&config), provider.wire_name());
+            }
+            config.sis.provider = None;
+            assert_eq!(sync_run_provider_label(&config), "powerschool");
+        }
+        config.sis.enabled = false;
+        config.sis.provider = Some(chalk_core::config::SisProvider::InfiniteCampus);
+        assert_eq!(
+            sync_run_provider_label(&config),
+            "infinite_campus",
+            "switching SIS off must not hide the runs it recorded"
+        );
     }
 }

@@ -835,3 +835,149 @@ async fn a_deployment_that_can_send_shows_the_form() {
     assert!(page.contains(r#"action="/help/signin""#));
     assert!(page.contains("Email me a link"));
 }
+
+// ---------------------------------------------------------------------------
+// HelpPortalAccess (formal/tla/HelpPortalAccess.tla)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_help_portal_access() {
+    use chalk_core::attachments::{
+        check, sniff, UploadError, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES,
+    };
+    let spec = chalk_formal::Spec::load("HelpPortalAccess");
+    spec.assert_int("LinkTtlMinutes", LINK_TTL_MINUTES);
+    spec.assert_int("SessionHours", SESSION_HOURS);
+    spec.assert_int(
+        "MaxAttachmentsPerMessage",
+        MAX_ATTACHMENTS_PER_MESSAGE as i64,
+    );
+    spec.assert_int("MaxAttachmentBytes", MAX_ATTACHMENT_BYTES as i64);
+
+    // What sniff identifies, split by whether a browser may render it.
+    let samples: [&[u8]; 7] = [
+        b"\x89PNG\r\n\x1a\n....",
+        b"\xff\xd8\xff\xe0",
+        b"GIF89a....",
+        b"RIFF\0\0\0\0WEBPVP8 ",
+        b"%PDF-1.7",
+        b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>",
+        b"<html><script>alert(1)</script>",
+    ];
+    let kinds: Vec<_> = samples.iter().map(|b| sniff(b)).collect();
+    spec.assert_strings(
+        "InlineTypes",
+        kinds.iter().filter(|k| k.inline).map(|k| k.content_type),
+    );
+    spec.assert_strings(
+        "DownloadOnlyTypes",
+        kinds.iter().filter(|k| !k.inline).map(|k| k.content_type),
+    );
+
+    // The refusal codes the upload redirect carries.
+    let codes: Vec<String> = [
+        UploadError::Empty,
+        UploadError::TooLarge,
+        UploadError::TooMany,
+    ]
+    .into_iter()
+    .map(|e| {
+        let res = crate::ticket_files::upload_refused("t", HELP_PATH, e);
+        let loc = res.headers()["location"].to_str().unwrap().to_string();
+        loc.split("notice=").nth(1).unwrap().to_string()
+    })
+    .collect();
+    spec.assert_strings("UploadRefusals", codes);
+
+    // The per-message limit is the one check() enforces.
+    assert!(check(b"x", MAX_ATTACHMENTS_PER_MESSAGE - 1).is_ok());
+    assert_eq!(
+        check(b"x", MAX_ATTACHMENTS_PER_MESSAGE),
+        Err(UploadError::TooMany)
+    );
+}
+
+/// Regression: "My requests" listed tickets by roster id only, so a ticket
+/// the requester mailed in (address only, no roster id) was hidden from the
+/// list while the detail page still opened it.
+#[tokio::test]
+async fn the_list_shows_a_ticket_the_requester_mailed_in() {
+    let f = fixture().await;
+    let mut mailed = Ticket::new("t-mailed", "Sent from my phone");
+    mailed.requester_email = Some("LISA@example.edu".into());
+    f.repo.create_ticket(&mailed).await.unwrap();
+    let mut someone_else = Ticket::new("t-other", "Not Lisa's");
+    someone_else.requester_email = Some("omar@example.edu".into());
+    f.repo.create_ticket(&someone_else).await.unwrap();
+
+    let s = session_for(&f, "u-lisa").await;
+    let (status, body, _) = get_as(&f, Some(&s), HELP_PATH).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("Sent from my phone"),
+        "the mailed-in ticket is listed"
+    );
+    assert!(!body.contains("Not Lisa"), "and nobody else's");
+    let (status, _, _) = get_as(&f, Some(&s), &format!("{HELP_PATH}/t-mailed")).await;
+    assert_eq!(status, StatusCode::OK, "list and detail agree");
+}
+
+/// Regression: a reply the requester sent by email was shown back to them
+/// in their own thread signed "IT".
+#[tokio::test]
+async fn the_requesters_emailed_reply_is_shown_as_theirs() {
+    let f = fixture().await;
+    let mut t = Ticket::new("t-1", "Projector");
+    t.requester_user_sourced_id = Some("u-lisa".into());
+    f.repo.create_ticket(&t).await.unwrap();
+    f.repo
+        .append_comment(&NewTicketComment {
+            ticket_id: "t-1".into(),
+            author_user_sourced_id: None,
+            author_email: Some("lisa@example.edu".into()),
+            body: "Mailed from my phone".into(),
+            is_internal: false,
+            source: chalk_core::models::ticket::TicketSource::Email,
+            email_message_id: Some("m-1@x".into()),
+        })
+        .await
+        .unwrap();
+    let s = session_for(&f, "u-lisa").await;
+    let (_, body, _) = get_as(&f, Some(&s), &format!("{HELP_PATH}/t-1")).await;
+    // The request itself always renders as theirs; the emailed reply must too.
+    assert_eq!(body.matches("message--mine").count(), 2, "{body}");
+    assert!(!body.contains("IT <span"), "not signed IT: {body}");
+}
+
+/// Regression: the page promised "reply and it will come back to IT", and
+/// the reply left the ticket resolved. It now reopens — and on a ticket the
+/// requester owns only by address it is still recognised as theirs, so it
+/// is not counted as IT's first response.
+#[tokio::test]
+async fn a_portal_reply_brings_a_finished_ticket_back_to_it() {
+    let f = fixture().await;
+    let mut t = Ticket::new("t-done", "Wifi");
+    t.requester_email = Some("lisa@example.edu".into());
+    t.status = TicketStatus::Resolved;
+    t.resolved_at = Some(Utc::now());
+    f.repo.create_ticket(&t).await.unwrap();
+
+    let s = session_for(&f, "u-lisa").await;
+    let (status, _, location) = post_multipart(
+        &f,
+        Some(&s),
+        &format!("{HELP_PATH}/t-done/reply"),
+        &[("body", "It is broken again")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(location.contains("notice=replied"), "{location}");
+    let after = f.repo.get_ticket("t-done").await.unwrap().unwrap();
+    assert_eq!(after.status, TicketStatus::Open);
+    assert!(after.resolved_at.is_none());
+    assert!(
+        after.first_response_at.is_none(),
+        "the requester's own reply is not IT answering"
+    );
+}

@@ -36,7 +36,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use chalk_core::models::page::{PageRequest, SortDirection};
+use chalk_core::db::repository::fetch_window;
+use chalk_core::models::page::SortDirection;
 use chalk_core::models::ticket::{
     TicketFilter, TicketPriority, TicketScope, TicketSort, TicketStatus,
 };
@@ -76,10 +77,18 @@ struct TicketQuery {
 }
 
 impl TicketQuery {
-    fn page(&self) -> PageRequest {
-        PageRequest::new(
-            self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
+    /// The `(offset, limit)` window this request is served, limit clamped to
+    /// `1..=MAX_LIMIT`.
+    ///
+    /// Served in full: the repository caps one listing at 500 rows, so the
+    /// window is read through `fetch_window`, as the device API's is.
+    /// Answering `limit=1000` with 500 rows ended the walk of every client
+    /// that stops at a short page, silently dropping the rest of the help
+    /// desk.
+    fn window(&self) -> (i64, i64) {
+        (
             self.offset.unwrap_or(0).max(0),
+            self.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
         )
     }
 
@@ -116,16 +125,13 @@ fn ticket_scope(scope: Option<&TokenScope>) -> TicketScope {
 }
 
 /// True when the scope permits a ticket in this school. Used for single-ticket
-/// fetches, where there is no list query to push the boundary into.
+/// fetches, where there is no list query to push the boundary into — so it is
+/// the list's own boundary ([`TicketScope::permits`]) asked of one row, and
+/// the two cannot drift. A ticket with no school is visible only to an
+/// unscoped token: a scoped token was granted *specific* schools, and
+/// "belongs to none of them" is not one of them.
 fn scope_allows_school(scope: Option<&TokenScope>, school: Option<&str>) -> bool {
-    let Some(scope) = scope else { return true };
-    if scope.orgs.is_empty() {
-        return true;
-    }
-    // A ticket with no school is visible only to an unscoped token: a scoped
-    // token was granted *specific* schools, and "belongs to none of them" is
-    // not one of them.
-    school.is_some_and(|s| scope.orgs.iter().any(|o| o == s))
+    ticket_scope(scope).permits(school)
 }
 
 fn resolve_scope(ext: Option<Extension<ScopeContext>>) -> Option<TokenScope> {
@@ -193,9 +199,11 @@ async fn list_tickets(
 
     let filter = query.to_filter();
     let ticket_scope = ticket_scope(scope.as_ref());
-    match tickets
-        .list_tickets(&filter, &ticket_scope, query.page())
-        .await
+    let (offset, limit) = query.window();
+    match fetch_window(offset, limit, |page| {
+        tickets.list_tickets(&filter, &ticket_scope, page)
+    })
+    .await
     {
         Ok(page) => (
             total_header(page.total),

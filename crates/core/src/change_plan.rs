@@ -43,7 +43,7 @@ use crate::models::change_set::{
     ChangeSet, ChangeSetKind, ChangeSetOp, NewChangeSetItem, RemoteTarget,
 };
 use crate::models::device_action::ChangeStatusAction;
-use crate::models::page::PageRequest;
+use crate::models::page::{PageRequest, MAX_PAGE_LIMIT};
 
 /// How many assets one plan may cover.
 ///
@@ -261,14 +261,9 @@ pub async fn plan_change(
     excluded: &[String],
     created_by: &str,
 ) -> Result<Plan> {
-    let page = assets
-        .list_assets(filter, PageRequest::new(MAX_PLAN_ITEMS + 1, 0))
-        .await?;
-    let truncated = page.items.len() as i64 > MAX_PLAN_ITEMS;
-    let considered: Vec<&Asset> = page
-        .items
+    let (selection, truncated) = select_for_plan(assets, filter).await?;
+    let considered: Vec<&Asset> = selection
         .iter()
-        .take(MAX_PLAN_ITEMS as usize)
         .filter(|a| !excluded.iter().any(|e| e == &a.id))
         .collect();
 
@@ -310,6 +305,36 @@ pub async fn plan_change(
         unchanged_count: unchanged,
         truncated,
     })
+}
+
+/// Every asset matching `filter`, up to [`MAX_PLAN_ITEMS`], and whether the
+/// selection was larger than that.
+///
+/// Paged, because [`PageRequest`] clamps one request to [`MAX_PAGE_LIMIT`]
+/// rows: asking for `MAX_PLAN_ITEMS + 1` in one page used to return 500, so
+/// a filter matching 1,200 devices was planned over 500 of them with
+/// `truncated = false` — the silent short preview this phase exists to
+/// prevent. `formal/tla/ChangePlanPaging.tla` checks the loop.
+async fn select_for_plan(
+    assets: &Arc<dyn AssetRepository>,
+    filter: &AssetFilter,
+) -> Result<(Vec<Asset>, bool)> {
+    let mut selection: Vec<Asset> = Vec::new();
+    loop {
+        let offset = selection.len() as i64;
+        let want = (MAX_PLAN_ITEMS + 1 - offset).min(MAX_PAGE_LIMIT);
+        let page = assets
+            .list_assets(filter, PageRequest::new(want, offset))
+            .await?;
+        let got = page.items.len() as i64;
+        selection.extend(page.items);
+        if got < want || selection.len() as i64 > MAX_PLAN_ITEMS {
+            break;
+        }
+    }
+    let truncated = selection.len() as i64 > MAX_PLAN_ITEMS;
+    selection.truncate(MAX_PLAN_ITEMS as usize);
+    Ok((selection, truncated))
 }
 
 /// A digest over exactly what was planned.

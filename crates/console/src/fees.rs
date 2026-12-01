@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use chalk_core::models::asset::{AssetPatch, AssetStatus, NewAssetEvent};
+use chalk_core::models::asset::{AssetStatus, DeskAction, NewAssetEvent};
 use chalk_core::models::charge::{ChargeKind, ChargeStatus, NewCharge};
 use chalk_core::models::console_user::Actor;
 use chalk_core::models::repair::RepairRecord;
@@ -34,28 +34,33 @@ fn back(asset_id: &str, notice: &str) -> Response {
 ///
 /// Deliberately strict: money typed at a desk should either parse exactly or
 /// be retyped, because "close enough" on a fee becomes a phone call from a
-/// parent.
+/// parent. Only ASCII digits are accepted on either side of the point — no
+/// sign (every amount here is a positive charge, and `i64::from_str` would
+/// otherwise read `"-0.50"` as fifty cents and `"1.-5"` as ninety-five) — and
+/// an amount too large for `i64` cents is refused rather than overflowing.
 pub fn parse_dollars_to_cents(input: &str) -> Option<i64> {
     let s = input.trim().trim_start_matches('$').replace(',', "");
-    if s.is_empty() {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let (dollars, cents) = match s.split_once('.') {
+        None => (s.as_str(), "00"),
+        Some((dollars, cents)) => (dollars, cents),
+    };
+    if !digits(dollars) || !digits(cents) || cents.len() != 2 {
         return None;
     }
-    match s.split_once('.') {
-        None => s.parse::<i64>().ok().map(|d| d * 100),
-        Some((dollars, cents)) => {
-            if cents.len() != 2 {
-                return None;
-            }
-            let d = dollars.parse::<i64>().ok()?;
-            let c = cents.parse::<i64>().ok()?;
-            Some(d * 100 + c)
-        }
-    }
+    dollars
+        .parse::<i64>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(cents.parse::<i64>().ok()?)
 }
 
-/// Cents → `"$129.99"`.
+/// Cents → `"$129.99"`; a negative amount renders as `"-$0.50"`, never as a
+/// positive one (integer division drops the sign below one dollar).
 pub fn format_cents(cents: i64) -> String {
-    format!("${}.{:02}", cents / 100, (cents % 100).abs())
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{sign}${}.{:02}", abs / 100, abs % 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -69,8 +74,6 @@ pub struct OpenRepairForm {
     pub vendor: String,
 }
 
-/// `POST /devices/{id}/repairs` — open a repair and put the device in the
-/// Repair status through the audited path.
 /// The by-id boundary check (GP-2): the target device must exist AND sit in
 /// the principal's site scope, or the action reads as a plain failure.
 async fn asset_in_scope(
@@ -78,12 +81,31 @@ async fn asset_in_scope(
     principal: &crate::authz::Principal,
     id: &str,
 ) -> bool {
-    matches!(
-        assets.get_asset(id).await,
-        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref())
-    )
+    scoped_asset(assets, principal, id).await.is_some()
 }
 
+/// The device behind a by-id desk action, if it exists and sits in the
+/// principal's site scope.
+async fn scoped_asset(
+    assets: &Arc<dyn chalk_core::db::repository::AssetRepository>,
+    principal: &crate::authz::Principal,
+    id: &str,
+) -> Option<chalk_core::models::asset::Asset> {
+    match assets.get_asset(id).await {
+        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref()) => Some(a),
+        _ => None,
+    }
+}
+
+/// The notice for a desk action refused because the device's status does not
+/// allow it (opening a repair on a retired device, marking a device found
+/// that was never lost).
+pub(crate) const WRONG_STATUS: &str = "wrong_status";
+
+/// `POST /devices/{id}/repairs` — open a repair and put the device in the
+/// Repair status through the audited path. Allowed from Active or Storage
+/// only ([`DeskAction::OpenRepair`]): opening a repair on a retired or lost
+/// device must not pull it back into service.
 pub async fn open_repair(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -94,9 +116,9 @@ pub async fn open_repair(
     let (Some(repairs), Some(assets)) = (state.repairs.clone(), state.assets.clone()) else {
         return back(&id, "failed");
     };
-    if !asset_in_scope(&assets, &principal, &id).await {
+    let Some(asset) = scoped_asset(&assets, &principal, &id).await else {
         return back(&id, "failed");
-    }
+    };
     let description = form.description.trim();
     if description.is_empty() {
         return back(&id, "repair_no_description");
@@ -104,9 +126,8 @@ pub async fn open_repair(
     if let Ok(Some(_)) = repairs.open_repair_for_asset(&id).await {
         return back(&id, "repair_open");
     }
-    match assets.get_asset(&id).await {
-        Ok(Some(_)) => {}
-        _ => return back(&id, "failed"),
+    if !DeskAction::OpenRepair.allowed_from(asset.status) {
+        return back(&id, WRONG_STATUS);
     }
 
     let record = RepairRecord {
@@ -123,19 +144,22 @@ pub async fn open_repair(
         cost_cents: None,
         actor: actor.audit_actor(),
     };
-    if let Err(e) = repairs.create_repair(&record).await {
-        tracing::error!("could not open repair for {id}: {e}");
-        return back(&id, "failed");
+    match repairs.create_repair(&record).await {
+        Ok(true) => {}
+        // Another request opened one between the check above and here — the
+        // repository refused atomically, so there is still exactly one.
+        Ok(false) => return back(&id, "repair_open"),
+        Err(e) => {
+            tracing::error!("could not open repair for {id}: {e}");
+            return back(&id, "failed");
+        }
     }
 
-    let patch = AssetPatch {
-        status: Some(AssetStatus::Repair),
-        ..Default::default()
-    };
+    let patch = DeskAction::OpenRepair.patch();
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: record.actor.clone(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
         payload: Some(serde_json::json!({
             "field": "status",
@@ -145,7 +169,28 @@ pub async fn open_repair(
     };
     match assets.apply_patch_with_event(&id, &patch, &event).await {
         Ok(true) => back(&id, "repair_opened"),
-        _ => back(&id, "failed"),
+        outcome => {
+            // The status moved (marked lost, retired) after the check above:
+            // the compare-and-set refused, so withdraw the record rather than
+            // leave a repair open on a device that is not in repair.
+            if let Err(e) = &outcome {
+                tracing::error!(
+                    "repair {} opened but the status write failed: {e}",
+                    record.id
+                );
+            }
+            if let Err(e) = repairs.close_repair(&record.id, None).await {
+                tracing::error!("could not withdraw repair {}: {e}", record.id);
+            }
+            back(
+                &id,
+                if outcome.is_ok() {
+                    WRONG_STATUS
+                } else {
+                    "failed"
+                },
+            )
+        }
     }
 }
 
@@ -175,6 +220,7 @@ pub struct AddPartForm {
 pub async fn add_repair_part(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::Extension(actor): axum::Extension<Actor>,
     axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     axum::Form(form): axum::Form<AddPartForm>,
 ) -> Response {
@@ -192,44 +238,37 @@ pub async fn add_repair_part(
         return back(&id, "repair_none");
     };
     let quantity: i64 = form.quantity.trim().parse().unwrap_or(1);
-    match items
-        .consume_for_repair(form.item.trim(), &open.id, quantity)
-        .await
-    {
-        Ok(Some(part)) => {
-            let _ = state
+    let item_id = form.item.trim();
+    match items.consume_for_repair(item_id, &open.id, quantity).await {
+        Ok(Some((part, level))) => {
+            if let Err(e) = state
                 .repo
                 .log_admin_action(
                     "repair_part_consumed",
-                    Some(&format!("{} x{} on {}", part.item_name, part.quantity, id)),
+                    Some(&format!(
+                        "{} x{} on {} by {}",
+                        part.item_name,
+                        part.quantity,
+                        id,
+                        actor.audit_actor()
+                    )),
                     None,
                 )
-                .await;
-            // Low-stock check at the crossing.
-            if let (Some(mailer), Ok(Some(item))) =
-                (state.mailer.clone(), items.get_item(&form.item).await)
+                .await
             {
-                if let Some(threshold) = item.low_stock_threshold {
-                    let issued = items.issued_quantity(&item.id).await.unwrap_or(0);
-                    let consumed = items.repair_consumed_quantity(&item.id).await.unwrap_or(0);
-                    let available = item.quantity_total - issued - consumed;
-                    let before = available + part.quantity;
-                    if available <= threshold && before > threshold {
-                        if let Some(to) = state.config.chalk.alerts_email.as_deref() {
-                            let _ = mailer
-                                .send_email(&chalk_core::mail::EmailMessage::new(
-                                    to,
-                                    format!("Low stock: {}", item.name),
-                                    format!(
-                                        "{} is down to {available} after a repair used \
-                                         {}. The alert threshold is {threshold}.",
-                                        item.name, part.quantity
-                                    ),
-                                ))
-                                .await;
-                        }
-                    }
-                }
+                tracing::warn!("could not audit a repair part: {e}");
+            }
+            // Low-stock check at the crossing, from the level the consuming
+            // transaction itself read — not a fresh read another movement
+            // could already have changed.
+            if let Ok(Some(item)) = items.get_item(item_id).await {
+                crate::items::alert_on_low_stock_crossing(
+                    &state,
+                    &item,
+                    level,
+                    &format!("a repair used {}", part.quantity),
+                )
+                .await;
             }
             back(&id, "part_added")
         }
@@ -327,21 +366,24 @@ pub async fn close_repair(
         }
     }
 
-    let patch = AssetPatch {
-        status: Some(AssetStatus::Active),
-        ..Default::default()
-    };
+    // Back to Active only from Repair: a device retired or marked lost while
+    // the repair was open keeps that status (the compare-and-set refuses),
+    // and closing the record does not put it back into service.
+    let patch = DeskAction::CloseRepair.patch();
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: actor.audit_actor(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::Repaired,
         payload: Some(serde_json::json!({
             "repair": open.id,
             "costCents": cost_cents,
         })),
     };
-    let _ = assets.apply_patch_with_event(&id, &patch, &event).await;
+    if let Err(e) = assets.apply_patch_with_event(&id, &patch, &event).await {
+        tracing::error!("repair {} closed but the status write failed: {e}", open.id);
+        notice = "failed";
+    }
 
     // The repair is done — tell whoever holds the device it is ready.
     if let Ok(Some(asset)) = assets.get_asset(&id).await {
@@ -503,35 +545,38 @@ async fn set_disposition(
     let Some(charges) = state.charges.clone() else {
         return Redirect::to("/").into_response();
     };
+    let Ok(Some(charge)) = charges.get_charge(&id).await else {
+        return Redirect::to("/").into_response();
+    };
     // Money-out on a charge follows the charge's device school; a charge
     // with no device (a user-only fee) is district property and needs the
     // unassigned-pool grant.
-    let in_scope = match charges.get_charge(&id).await {
-        Ok(Some(c)) => match (&c.asset_id, &state.assets) {
-            (Some(aid), Some(assets)) => asset_in_scope(assets, &principal, aid).await,
-            _ => principal.permits_school(None),
-        },
-        _ => false,
+    let in_scope = match (&charge.asset_id, &state.assets) {
+        (Some(aid), Some(assets)) => asset_in_scope(assets, &principal, aid).await,
+        _ => principal.permits_school(None),
     };
     if !in_scope {
         return Redirect::to("/").into_response();
     }
-    // Insurance flag is preserved: read the charge, write back its own value.
-    let insurance = charges
-        .get_charge(&id)
-        .await
-        .ok()
-        .flatten()
-        .map(|c| c.insurance_applied)
-        .unwrap_or(false);
-    if let Err(e) = charges.update_charge_status(&id, status, insurance).await {
-        tracing::error!("could not update charge {id}: {e}");
+    // Waived and settled are final. The check here explains nothing to the
+    // caller (the page only offers the buttons on outstanding charges); the
+    // repository's compare-and-set is what holds when two tabs race.
+    if charge.status.can_transition_to(status) {
+        // Insurance flag is preserved: write back the charge's own value.
+        match charges
+            .update_charge_status(&id, status, charge.insurance_applied)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::info!("charge {id} was disposed of by another request first"),
+            Err(e) => tracing::error!("could not update charge {id}: {e}"),
+        }
     }
     let user = user.trim();
     if user.is_empty() {
         Redirect::to("/").into_response()
     } else {
-        Redirect::to(&format!("/users/{user}")).into_response()
+        Redirect::to(&format!("/users/{}", urlencoding::encode(user))).into_response()
     }
 }
 
@@ -562,21 +607,62 @@ pub async fn mark_lost(
     let Some(assets) = state.assets.clone() else {
         return back(&id, "failed");
     };
-    let Ok(Some(asset)) = assets.get_asset(&id).await else {
+    let Some(asset) = scoped_asset(&assets, &principal, &id).await else {
         return back(&id, "failed");
     };
-    if !principal.permits_school(asset.school_org_sourced_id.as_deref()) {
-        return back(&id, "failed");
-    }
     let police = form.police_report.trim().to_string();
-
-    // The replacement fee first, while the holder is still on the record.
-    let mut notice = "marked_lost";
     let replacement = form.replacement.trim();
-    if !replacement.is_empty() {
-        let Some(cents) = parse_dollars_to_cents(replacement) else {
-            return back(&id, "bad_amount");
-        };
+    let replacement_cents = if replacement.is_empty() {
+        None
+    } else {
+        match parse_dollars_to_cents(replacement) {
+            Some(cents) => Some(cents),
+            None => return back(&id, "bad_amount"),
+        }
+    };
+    if !DeskAction::MarkLost.allowed_from(asset.status) {
+        return back(&id, WRONG_STATUS);
+    }
+
+    // Status + the report, audited, as a compare-and-set FIRST: only the
+    // request that actually moves the device to Lost goes on to assess the
+    // replacement fee, so a double-click (or two technicians) cannot charge
+    // the family twice. The report also lands in the notes so it survives on
+    // the device page, not only in the event log.
+    let mut patch = DeskAction::MarkLost.patch();
+    if !police.is_empty() {
+        let existing = asset.notes.clone().unwrap_or_default();
+        let line = format!("Lost/stolen — police report {police}");
+        patch.notes = chalk_core::models::asset::Patch::Set(if existing.trim().is_empty() {
+            line
+        } else {
+            format!("{existing}\n{line}")
+        });
+    }
+    let event = NewAssetEvent {
+        asset_id: id.clone(),
+        actor: actor.audit_actor(),
+        actor_kind: crate::authz::console_actor_kind(&actor),
+        event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
+        payload: Some(serde_json::json!({
+            "field": "status",
+            "new": "lost",
+            "policeReport": if police.is_empty() { None } else { Some(police.clone()) },
+        })),
+    };
+    match assets.apply_patch_with_event(&id, &patch, &event).await {
+        Ok(true) => {}
+        Ok(false) => return back(&id, WRONG_STATUS),
+        Err(e) => {
+            tracing::error!("could not mark {id} lost: {e}");
+            return back(&id, "failed");
+        }
+    }
+
+    // The replacement fee, to whoever held it. Marking lost does not clear
+    // the holder, so the row read above still names them.
+    let mut notice = "marked_lost";
+    if let Some(cents) = replacement_cents {
         match (&asset.assigned_user_sourced_id, state.charges.clone()) {
             (Some(user), Some(charges)) if cents > 0 => {
                 let charge = NewCharge {
@@ -619,37 +705,7 @@ pub async fn mark_lost(
             _ => {}
         }
     }
-
-    // Status + the report, audited. The report also lands in the notes so it
-    // survives on the device page, not only in the event log.
-    let mut patch = AssetPatch {
-        status: Some(AssetStatus::Lost),
-        ..Default::default()
-    };
-    if !police.is_empty() {
-        let existing = asset.notes.clone().unwrap_or_default();
-        let line = format!("Lost/stolen — police report {police}");
-        patch.notes = chalk_core::models::asset::Patch::Set(if existing.trim().is_empty() {
-            line
-        } else {
-            format!("{existing}\n{line}")
-        });
-    }
-    let event = NewAssetEvent {
-        asset_id: id.clone(),
-        actor: actor.audit_actor(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
-        event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
-        payload: Some(serde_json::json!({
-            "field": "status",
-            "new": "lost",
-            "policeReport": if police.is_empty() { None } else { Some(police.clone()) },
-        })),
-    };
-    match assets.apply_patch_with_event(&id, &patch, &event).await {
-        Ok(true) => back(&id, notice),
-        _ => back(&id, "failed"),
-    }
+    back(&id, notice)
 }
 
 /// `POST /devices/{id}/found` — a lost device turned up.
@@ -665,24 +721,28 @@ pub async fn mark_found(
     if !asset_in_scope(&assets, &principal, &id).await {
         return back(&id, "failed");
     }
-    let patch = AssetPatch {
-        status: Some(AssetStatus::Active),
-        ..Default::default()
-    };
+    // Lost → Active only. The button sits on every device page, and without
+    // the compare-and-set "Mark found" on a retired device put it back into
+    // service.
+    let patch = DeskAction::MarkFound.patch();
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: actor.audit_actor(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
         payload: Some(serde_json::json!({
             "field": "status",
-            "new": "active",
+            "new": AssetStatus::Active.as_str(),
             "reason": "found",
         })),
     };
     match assets.apply_patch_with_event(&id, &patch, &event).await {
         Ok(true) => back(&id, "marked_found"),
-        _ => back(&id, "failed"),
+        Ok(false) => back(&id, WRONG_STATUS),
+        Err(e) => {
+            tracing::error!("could not mark {id} found: {e}");
+            back(&id, "failed")
+        }
     }
 }
 

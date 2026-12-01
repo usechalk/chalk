@@ -13,7 +13,7 @@ const CONSOLE_LIB: &str = include_str!("../../console/src/lib.rs");
 /// Builders `chalk serve` deliberately does not call, each with the reason.
 /// An entry that stops existing in the console source fails the test too —
 /// a stale exception is a hand-list rotting.
-const EXCEPTIONS: [(&str, &str); 5] = [
+const EXCEPTIONS: [(&str, &str); 4] = [
     (
         "with_analytics_client_js",
         "the hosted runtime's client instrumentation script; self-host \
@@ -29,11 +29,6 @@ const EXCEPTIONS: [(&str, &str); 5] = [
         "with_magic_login",
         "selects how the console authenticates; wired only by the hosted \
          runtime, and serve's startup check documents why",
-    ),
-    (
-        "with_sso_invalidator",
-        "multi-tenant router-cache hook; only the hosted runtime has a \
-         router cache to invalidate",
     ),
     (
         "with_saml_signing_cert",

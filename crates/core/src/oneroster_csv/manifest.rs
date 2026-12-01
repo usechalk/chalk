@@ -10,13 +10,51 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ChalkError, Result};
 
+/// Every entity file a Chalk bundle can carry, in the order they are written.
+pub const BUNDLE_FILES: [&str; 7] = [
+    "orgs.csv",
+    "academicSessions.csv",
+    "users.csv",
+    "courses.csv",
+    "classes.csv",
+    "enrollments.csv",
+    "demographics.csv",
+];
+
 /// Processing mode for a file listed in the manifest.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProcessingMode {
     Bulk,
     Delta,
     Absent,
+}
+
+impl ProcessingMode {
+    pub const ALL: [ProcessingMode; 3] = [Self::Bulk, Self::Delta, Self::Absent];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bulk => "bulk",
+            Self::Delta => "delta",
+            Self::Absent => "absent",
+        }
+    }
+
+    /// Parse a manifest value. Whitespace and case are forgiven; anything
+    /// that is not a mode is not, because reading a typo as `absent` skips
+    /// the file silently and imports a roster with, say, no users.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str().eq_ignore_ascii_case(value))
+    }
+
+    /// Whether a file in this mode is read.
+    pub fn is_read(self) -> bool {
+        matches!(self, Self::Bulk | Self::Delta)
+    }
 }
 
 /// A parsed manifest.csv entry.
@@ -30,6 +68,11 @@ pub struct ManifestEntry {
 /// Parsed manifest with convenient file lookup.
 #[derive(Debug, Default)]
 pub struct Manifest {
+    /// Whether the directory had a manifest.csv at all. A manifest that is
+    /// present is authoritative even when it lists no files: falling back to
+    /// "read every CSV in the directory" would pick up stale files an export
+    /// deliberately did not write.
+    pub present: bool,
     /// Map of filename (e.g. "orgs.csv") to processing mode.
     pub files: HashMap<String, ProcessingMode>,
     /// OneRoster manifest version if present.
@@ -49,7 +92,10 @@ impl Manifest {
         let mut rdr = csv::Reader::from_path(&manifest_path)
             .map_err(|e| ChalkError::Io(std::io::Error::other(e)))?;
 
-        let mut manifest = Manifest::default();
+        let mut manifest = Manifest {
+            present: true,
+            ..Manifest::default()
+        };
 
         for result in rdr.deserialize() {
             let entry: ManifestEntry = result
@@ -66,11 +112,13 @@ impl Manifest {
                     // e.g. "file.orgs" -> "orgs.csv"
                     let file_key = name.strip_prefix("file.").unwrap_or(name);
                     let filename = format!("{file_key}.csv");
-                    let mode = match entry.value.to_lowercase().as_str() {
-                        "bulk" => ProcessingMode::Bulk,
-                        "delta" => ProcessingMode::Delta,
-                        _ => ProcessingMode::Absent,
-                    };
+                    let mode = ProcessingMode::parse(&entry.value).ok_or_else(|| {
+                        ChalkError::Serialization(format!(
+                            "manifest.csv: {name} has processing mode {:?}; \
+                             expected bulk, delta or absent",
+                            entry.value
+                        ))
+                    })?;
                     manifest.files.insert(filename, mode);
                 }
                 _ => {} // ignore unknown properties
@@ -82,13 +130,17 @@ impl Manifest {
 
     /// Check if a given CSV file is present and in bulk or delta mode.
     pub fn is_file_present(&self, filename: &str) -> bool {
-        matches!(
-            self.files.get(filename),
-            Some(ProcessingMode::Bulk) | Some(ProcessingMode::Delta)
-        )
+        self.mode(filename).is_some_and(ProcessingMode::is_read)
     }
 
-    /// Write a manifest.csv file to the given directory.
+    /// The mode the manifest gives a file, if it lists it.
+    pub fn mode(&self, filename: &str) -> Option<ProcessingMode> {
+        self.files.get(filename).copied()
+    }
+
+    /// Write a manifest.csv file to the given directory: `files` as `bulk`,
+    /// and every other [`BUNDLE_FILES`] entry as `absent`, so a reader never
+    /// mistakes a stale file left in the directory for part of this export.
     pub fn write_to_dir(dir: &Path, files: &[&str]) -> Result<()> {
         let manifest_path = dir.join("manifest.csv");
         let mut wtr = csv::Writer::from_path(&manifest_path)
@@ -106,11 +158,16 @@ impl Manifest {
         })
         .map_err(|e| ChalkError::Serialization(format!("manifest write error: {e}")))?;
 
-        for file in files {
+        let absent = BUNDLE_FILES.iter().filter(|f| !files.contains(f));
+        let entries = files
+            .iter()
+            .map(|f| (*f, ProcessingMode::Bulk))
+            .chain(absent.map(|f| (*f, ProcessingMode::Absent)));
+        for (file, mode) in entries {
             let name = file.strip_suffix(".csv").unwrap_or(file);
             wtr.serialize(ManifestEntry {
                 property_name: format!("file.{name}"),
-                value: "bulk".to_string(),
+                value: mode.as_str().to_string(),
             })
             .map_err(|e| ChalkError::Serialization(format!("manifest write error: {e}")))?;
         }
@@ -202,5 +259,35 @@ mod tests {
         assert!(manifest.is_file_present("users.csv"));
         assert!(!manifest.is_file_present("classes.csv"));
         assert!(!manifest.is_file_present("nonexistent.csv"));
+    }
+
+    #[test]
+    fn mode_values_forgive_case_and_whitespace_but_not_typos() {
+        assert_eq!(ProcessingMode::parse(" Bulk "), Some(ProcessingMode::Bulk));
+        assert_eq!(ProcessingMode::parse("DELTA"), Some(ProcessingMode::Delta));
+        assert_eq!(
+            ProcessingMode::parse("absent"),
+            Some(ProcessingMode::Absent)
+        );
+        assert_eq!(ProcessingMode::parse("blk"), None);
+        assert_eq!(ProcessingMode::parse(""), None);
+    }
+
+    #[test]
+    fn a_present_manifest_listing_nothing_is_still_present() {
+        let dir = create_temp_dir();
+        fs::write(
+            dir.path().join("manifest.csv"),
+            "propertyName,value\nmanifest.version,1.0\n",
+        )
+        .unwrap();
+        let manifest = Manifest::from_dir(dir.path()).unwrap();
+        assert!(manifest.present);
+        assert!(manifest.files.is_empty());
+        assert!(
+            !Manifest::from_dir(create_temp_dir().path())
+                .unwrap()
+                .present
+        );
     }
 }

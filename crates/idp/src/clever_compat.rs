@@ -2,27 +2,46 @@
 //!
 //! Exposes Clever's exact API paths and response shapes while reusing
 //! the same OIDC infrastructure (OidcAuthorizationCode table, portal sessions, etc.).
+//!
+//! The router is merged at the server root, as Clever's own paths are
+//! (`/oauth/authorize`, `/oauth/tokens`, `/v3.0/me`, ...).
+//!
+//! What a token may read is scoped to its user (formal/tla/CleverClassLinkCompat.tla):
+//! a token reads its own user's data, and a teacher and their students may
+//! look each other up by id, nothing more. Before, any valid token read any
+//! user, and `/myteachers` → `/mystudents` walked a student's token to the
+//! names and emails of every student their teachers taught.
 
 use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chalk_core::db::repository::ChalkRepository;
 use chalk_core::error::ChalkError;
-use chalk_core::models::common::{EnrollmentRole, RoleType};
-use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoProtocol};
+use chalk_core::models::common::{EnrollmentRole, RoleType, Status};
+use chalk_core::models::enrollment::Enrollment;
+use chalk_core::models::sso::{SsoPartner, SsoProtocol};
+use chalk_core::models::user::User;
 use chrono::{Duration, Utc};
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::compat_common::{extract_client_credentials, extract_cookie, generate_random_hex};
+use crate::compat_common::{
+    append_query, authorize_decision, client_secret_matches, extract_client_credentials,
+    find_client, issue_access_token, mint_authorization_code, redeem_authorization_code,
+    resolve_bearer, role_name, AuthorizeDecision, ACCESS_TOKEN_TTL_SECS,
+    GRANT_TYPE_AUTHORIZATION_CODE,
+};
+
+/// `external_ids` key the Clever id is stored under.
+pub const CLEVER_ID_KEY: &str = "clever_id";
+/// Clever ids are 12 bytes, hex encoded.
+pub const CLEVER_ID_HEX_LEN: usize = 24;
 
 /// Shared state for Clever-compat routes.
 pub struct CleverCompatState {
@@ -56,11 +75,7 @@ impl CleverCompatState {
 
     /// Find a CleverCompat partner by client_id.
     fn find_partner(&self, client_id: &str) -> Option<&SsoPartner> {
-        self.partners.iter().find(|p| {
-            p.protocol == SsoProtocol::CleverCompat
-                && p.enabled
-                && p.oidc_client_id.as_deref() == Some(client_id)
-        })
+        find_client(&self.partners, SsoProtocol::CleverCompat, client_id)
     }
 }
 
@@ -81,25 +96,33 @@ struct CleverDiscoveryDocument {
     token_endpoint_auth_methods_supported: Vec<String>,
 }
 
+/// The paths this router serves its OAuth endpoints at. The router is merged
+/// at the server root, so these are also the public paths. The discovery
+/// document used to advertise `/idp/clever/...`, where nothing is mounted.
+const AUTHORIZE_PATH: &str = "/oauth/authorize";
+const TOKEN_PATH: &str = "/oauth/tokens";
+const USERINFO_PATH: &str = "/userinfo";
+const JWKS_PATH: &str = "/jwks";
+
 async fn clever_discovery(
     State(state): State<Arc<CleverCompatState>>,
 ) -> Json<CleverDiscoveryDocument> {
     let base = &state.public_url;
     Json(CleverDiscoveryDocument {
         issuer: base.clone(),
-        authorization_endpoint: format!("{base}/idp/clever/oauth/authorize"),
-        token_endpoint: format!("{base}/idp/clever/oauth/tokens"),
-        userinfo_endpoint: format!("{base}/idp/clever/userinfo"),
-        jwks_uri: format!("{base}/idp/clever/jwks"),
+        authorization_endpoint: format!("{base}{AUTHORIZE_PATH}"),
+        token_endpoint: format!("{base}{TOKEN_PATH}"),
+        userinfo_endpoint: format!("{base}{USERINFO_PATH}"),
+        jwks_uri: format!("{base}{JWKS_PATH}"),
         response_types_supported: vec!["code".to_string()],
         subject_types_supported: vec!["public".to_string()],
-        id_token_signing_alg_values_supported: vec!["RS256".to_string()],
+        id_token_signing_alg_values_supported: vec![crate::certs::JWK_ALG.to_string()],
         scopes_supported: vec![
             "openid".to_string(),
             "profile".to_string(),
             "email".to_string(),
         ],
-        grant_types_supported: vec!["authorization_code".to_string()],
+        grant_types_supported: vec![GRANT_TYPE_AUTHORIZATION_CODE.to_string()],
         token_endpoint_auth_methods_supported: vec![
             "client_secret_post".to_string(),
             "client_secret_basic".to_string(),
@@ -109,46 +132,12 @@ async fn clever_discovery(
 
 // -- JWKS Endpoint --
 
-#[derive(Serialize)]
-struct JwkSet {
-    keys: Vec<Jwk>,
-}
-
-#[derive(Serialize)]
-struct Jwk {
-    kty: String,
-    #[serde(rename = "use")]
-    use_: String,
-    alg: String,
-    kid: String,
-    n: String,
-    e: String,
-}
-
 async fn clever_jwks(
     State(state): State<Arc<CleverCompatState>>,
-) -> Result<Json<JwkSet>, CleverError> {
-    use rsa::traits::PublicKeyParts;
-
-    let pem = std::str::from_utf8(&state.signing_key)
-        .map_err(|e| CleverError::internal(format!("invalid PEM encoding: {e}")))?;
-    let rsa_key = parse_rsa_private_key(pem)
-        .map_err(|e| CleverError::internal(format!("invalid RSA private key: {e}")))?;
-
-    let public_key = rsa_key.to_public_key();
-    let n_bytes = public_key.n().to_bytes_be();
-    let e_bytes = public_key.e().to_bytes_be();
-
-    let jwk = Jwk {
-        kty: "RSA".to_string(),
-        use_: "sig".to_string(),
-        alg: "RS256".to_string(),
-        kid: "chalk-clever-1".to_string(),
-        n: URL_SAFE_NO_PAD.encode(n_bytes),
-        e: URL_SAFE_NO_PAD.encode(e_bytes),
-    };
-
-    Ok(Json(JwkSet { keys: vec![jwk] }))
+) -> Result<Json<crate::certs::JwkSet>, CleverError> {
+    crate::certs::jwks_for_key(&state.signing_key)
+        .map(Json)
+        .map_err(|e| CleverError::internal(format!("invalid RSA private key: {e}")))
 }
 
 // -- Authorization Endpoint (GET) --
@@ -180,79 +169,60 @@ async fn clever_authorize(
         return Err(CleverError::bad_request("invalid redirect_uri"));
     }
 
-    // Check for portal session cookie
-    let session_id = extract_cookie(&headers, "chalk_portal");
-    let portal_session = if let Some(sid) = session_id {
-        state
-            .repo
-            .get_portal_session(&sid)
-            .await
-            .map_err(clever_db_err)?
-    } else {
-        None
-    };
+    let decision = authorize_decision(state.repo.as_ref(), &headers, partner, Utc::now())
+        .await
+        .map_err(clever_db_err)?;
 
-    // Filter out expired sessions
-    let portal_session = portal_session.filter(|s| s.expires_at > Utc::now());
-
-    match portal_session {
-        None => {
+    match decision {
+        AuthorizeDecision::Login => {
             // Redirect to login, preserving all params
             let return_path = build_authorize_return_url(&state.public_url, &params);
             let login_url = format!("/idp/login?redirect={}", urlencoding::encode(&return_path));
             Ok(Redirect::temporary(&login_url).into_response())
         }
-        Some(session) => {
+        AuthorizeDecision::Denied => Ok(Redirect::temporary(&append_query(
+            &params.redirect_uri,
+            &[
+                ("error", "access_denied"),
+                ("state", params.state.as_deref().unwrap_or("")),
+            ],
+        ))
+        .into_response()),
+        AuthorizeDecision::Granted(user) => {
             // No consent page for Clever — generate code immediately
-            let code = generate_clever_id();
-            let now = Utc::now();
-
-            let oidc_code = OidcAuthorizationCode {
-                code: code.clone(),
-                client_id: params.client_id,
-                user_sourced_id: session.user_sourced_id,
-                redirect_uri: params.redirect_uri.clone(),
-                scope: params.scope.unwrap_or_else(|| "openid".to_string()),
-                nonce: None,
-                created_at: now,
-                expires_at: now + Duration::minutes(10),
-            };
-
-            state
-                .repo
-                .create_oidc_code(&oidc_code)
-                .await
-                .map_err(clever_db_err)?;
-
-            let mut redirect_url = format!("{}?code={}", params.redirect_uri, code);
-            if let Some(ref s) = params.state {
-                if !s.is_empty() {
-                    redirect_url.push_str(&format!("&state={}", urlencoding::encode(s)));
-                }
-            }
-
-            Ok(Redirect::temporary(&redirect_url).into_response())
+            let url = mint_authorization_code(
+                state.repo.as_ref(),
+                generate_clever_id(),
+                &params.client_id,
+                &user.sourced_id,
+                &params.redirect_uri,
+                params.scope.as_deref().unwrap_or("openid"),
+                None,
+                params.state.as_deref(),
+                Utc::now(),
+            )
+            .await
+            .map_err(clever_db_err)?;
+            Ok(Redirect::temporary(&url).into_response())
         }
     }
 }
 
 fn build_authorize_return_url(public_url: &str, params: &AuthorizeParams) -> String {
-    let mut url = format!(
-        "{}/idp/clever/oauth/authorize?client_id={}&redirect_uri={}",
-        public_url,
-        urlencoding::encode(&params.client_id),
-        urlencoding::encode(&params.redirect_uri),
-    );
-    if let Some(ref rt) = params.response_type {
-        url.push_str(&format!("&response_type={}", urlencoding::encode(rt)));
-    }
-    if let Some(ref s) = params.state {
-        url.push_str(&format!("&state={}", urlencoding::encode(s)));
-    }
-    if let Some(ref sc) = params.scope {
-        url.push_str(&format!("&scope={}", urlencoding::encode(sc)));
-    }
-    url
+    let base = format!("{public_url}{AUTHORIZE_PATH}");
+    append_query(
+        &base,
+        &[
+            ("client_id", &params.client_id),
+            ("redirect_uri", &params.redirect_uri),
+            (
+                "response_type",
+                params.response_type.as_deref().unwrap_or(""),
+            ),
+            ("state", params.state.as_deref().unwrap_or("")),
+            ("scope", params.scope.as_deref().unwrap_or("")),
+        ],
+    )
 }
 
 // -- Token Endpoint --
@@ -297,71 +267,41 @@ async fn clever_token(
     headers: HeaderMap,
     axum::Form(form): axum::Form<TokenRequest>,
 ) -> Result<Json<CleverTokenResponse>, CleverError> {
-    if form.grant_type != "authorization_code" {
+    if form.grant_type != GRANT_TYPE_AUTHORIZATION_CODE {
         return Err(CleverError::token_error(
             "unsupported_grant_type",
             "only authorization_code is supported",
         ));
     }
 
-    // Extract client credentials
+    // Authenticate the client before the code is touched.
     let (client_id, client_secret) = extract_client_credentials(
         &headers,
         form.client_id.as_deref(),
         form.client_secret.as_deref(),
     )
     .ok_or_else(|| CleverError::token_error("invalid_client", "client credentials required"))?;
-
-    // Look up the authorization code
-    let oidc_code = state
-        .repo
-        .get_oidc_code(&form.code)
-        .await
-        .map_err(clever_db_err)?
-        .ok_or_else(|| CleverError::token_error("invalid_grant", "authorization code not found"))?;
-
-    // Validate code hasn't expired
-    if oidc_code.expires_at < Utc::now() {
-        return Err(CleverError::token_error(
-            "invalid_grant",
-            "authorization code expired",
-        ));
-    }
-
-    // Validate client_id matches
-    if oidc_code.client_id != client_id {
-        return Err(CleverError::token_error(
-            "invalid_grant",
-            "client_id mismatch",
-        ));
-    }
-
-    // Validate client_secret
     let partner = state
         .find_partner(&client_id)
         .ok_or_else(|| CleverError::token_error("invalid_client", "unknown client_id"))?;
-
-    if partner.oidc_client_secret.as_deref() != Some(&client_secret) {
+    if !client_secret_matches(partner, &client_secret) {
         return Err(CleverError::token_error(
             "invalid_client",
             "invalid client_secret",
         ));
     }
 
-    // Validate redirect_uri
-    if oidc_code.redirect_uri != form.redirect_uri {
-        return Err(CleverError::token_error(
-            "invalid_grant",
-            "redirect_uri mismatch",
-        ));
-    }
-
-    // Delete the code (single use) — after all validations pass
-    state
-        .repo
-        .delete_oidc_code(&form.code)
-        .await
-        .map_err(clever_db_err)?;
+    let now = Utc::now();
+    let oidc_code = redeem_authorization_code(
+        state.repo.as_ref(),
+        &form.code,
+        &client_id,
+        &form.redirect_uri,
+        now,
+    )
+    .await
+    .map_err(clever_db_err)?
+    .map_err(|r| CleverError::token_error("invalid_grant", r.description()))?;
 
     // Look up the user
     let user = state
@@ -371,13 +311,11 @@ async fn clever_token(
         .map_err(clever_db_err)?
         .ok_or_else(|| CleverError::token_error("server_error", "user not found"))?;
 
-    // Generate id_token JWT
-    let now = Utc::now();
     let claims = CleverIdTokenClaims {
         iss: state.public_url.clone(),
         sub: user.sourced_id.clone(),
         aud: client_id.clone(),
-        exp: (now + Duration::hours(1)).timestamp(),
+        exp: (now + Duration::seconds(ACCESS_TOKEN_TTL_SECS)).timestamp(),
         iat: now.timestamp(),
         district_id: state.district_id.clone(),
         user_type: role_to_clever_type(&user.role),
@@ -385,41 +323,177 @@ async fn clever_token(
         given_name: user.given_name.clone(),
         family_name: user.family_name.clone(),
     };
+    let id_token =
+        crate::certs::sign_id_token(&state.signing_key, &claims).map_err(CleverError::internal)?;
 
-    let encoding_key = EncodingKey::from_rsa_pem(&state.signing_key)
-        .map_err(|e| CleverError::internal(format!("signing key error: {e}")))?;
-
-    let mut jwt_header = Header::new(Algorithm::RS256);
-    jwt_header.kid = Some("chalk-clever-1".to_string());
-
-    let id_token = encode(&jwt_header, &claims, &encoding_key)
-        .map_err(|e| CleverError::internal(format!("JWT encoding error: {e}")))?;
-
-    // Generate access token and store it
-    let access_token = generate_random_hex(64);
-    let access_code = OidcAuthorizationCode {
-        code: access_token.clone(),
-        client_id,
-        user_sourced_id: user.sourced_id,
-        redirect_uri: String::new(),
-        scope: format!("access_token {}", oidc_code.scope),
-        nonce: None,
-        created_at: now,
-        expires_at: now + Duration::hours(1),
-    };
-
-    state
-        .repo
-        .create_oidc_code(&access_code)
-        .await
-        .map_err(clever_db_err)?;
+    let access = issue_access_token(
+        state.repo.as_ref(),
+        &client_id,
+        &user.sourced_id,
+        &oidc_code.scope,
+        now,
+    )
+    .await
+    .map_err(clever_db_err)?;
 
     Ok(Json(CleverTokenResponse {
-        access_token,
+        access_token: access.token,
         token_type: "Bearer".to_string(),
         id_token,
-        expires_in: 3600,
+        expires_in: ACCESS_TOKEN_TTL_SECS,
     }))
+}
+
+// -- What a token may read -----------------------------------------------------
+
+/// A per-user Clever resource (`/users/{id}` and its sub-resources).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleverResource {
+    User,
+    Sections,
+    Schools,
+    MyTeachers,
+    MyStudents,
+}
+
+#[cfg(test)]
+impl CleverResource {
+    pub(crate) const ALL: [CleverResource; 5] = [
+        CleverResource::User,
+        CleverResource::Sections,
+        CleverResource::Schools,
+        CleverResource::MyTeachers,
+        CleverResource::MyStudents,
+    ];
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            CleverResource::User => "user",
+            CleverResource::Sections => "sections",
+            CleverResource::Schools => "schools",
+            CleverResource::MyTeachers => "myteachers",
+            CleverResource::MyStudents => "mystudents",
+        }
+    }
+}
+
+impl CleverResource {
+    /// Whether a token may read this resource of a user it stands in
+    /// `relation` to. Only a user's own record is visible to the people
+    /// related to them; everything hanging off it is the user's alone.
+    pub(crate) fn readable_by(&self, relation: Relation) -> bool {
+        match (self, relation) {
+            (_, Relation::Unrelated) => false,
+            (_, Relation::SelfUser) => true,
+            (CleverResource::User, Relation::Related) => true,
+            (
+                CleverResource::Sections
+                | CleverResource::Schools
+                | CleverResource::MyTeachers
+                | CleverResource::MyStudents,
+                Relation::Related,
+            ) => false,
+        }
+    }
+}
+
+/// How the token's user (viewer) stands to the user a request names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relation {
+    SelfUser,
+    /// One teaches an active class the other is an active student in.
+    Related,
+    Unrelated,
+}
+
+#[cfg(test)]
+impl Relation {
+    pub(crate) const ALL: [Relation; 3] =
+        [Relation::SelfUser, Relation::Related, Relation::Unrelated];
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Relation::SelfUser => "self",
+            Relation::Related => "related",
+            Relation::Unrelated => "unrelated",
+        }
+    }
+}
+
+fn active_classes(enrollments: &[Enrollment], role: EnrollmentRole) -> Vec<&str> {
+    enrollments
+        .iter()
+        .filter(|e| e.status == Status::Active && e.role == role)
+        .map(|e| e.class.as_str())
+        .collect()
+}
+
+/// The relation between two users given each one's enrollments.
+pub(crate) fn relation_between(
+    viewer: &str,
+    viewer_enrollments: &[Enrollment],
+    target: &str,
+    target_enrollments: &[Enrollment],
+) -> Relation {
+    if viewer == target {
+        return Relation::SelfUser;
+    }
+    let teaches = |a: &[Enrollment], b: &[Enrollment]| {
+        let taught = active_classes(a, EnrollmentRole::Teacher);
+        active_classes(b, EnrollmentRole::Student)
+            .iter()
+            .any(|c| taught.contains(c))
+    };
+    if teaches(viewer_enrollments, target_enrollments)
+        || teaches(target_enrollments, viewer_enrollments)
+    {
+        Relation::Related
+    } else {
+        Relation::Unrelated
+    }
+}
+
+/// The user a request's Clever id names, if the token's user may read
+/// `resource` of theirs. Anything else is a 404, exactly as for an id that
+/// names nobody, so a token cannot even confirm who exists.
+async fn readable_target(
+    state: &CleverCompatState,
+    viewer: &User,
+    clever_id: &str,
+    resource: CleverResource,
+) -> Result<User, CleverError> {
+    let not_found = || CleverError::not_found("user not found");
+    let target = state
+        .repo
+        .find_user_by_external_id(CLEVER_ID_KEY, clever_id)
+        .await
+        .map_err(clever_db_err)?
+        .ok_or_else(not_found)?;
+    let relation = if target.sourced_id == viewer.sourced_id {
+        Relation::SelfUser
+    } else {
+        let viewer_enr = state
+            .repo
+            .list_enrollments_for_user(&viewer.sourced_id)
+            .await
+            .map_err(clever_db_err)?;
+        let target_enr = state
+            .repo
+            .list_enrollments_for_user(&target.sourced_id)
+            .await
+            .map_err(clever_db_err)?;
+        relation_between(
+            &viewer.sourced_id,
+            &viewer_enr,
+            &target.sourced_id,
+            &target_enr,
+        )
+    };
+    if resource.readable_by(relation) {
+        Ok(target)
+    } else {
+        Err(not_found())
+    }
 }
 
 // -- /v3.0/me and /v3.1/me --
@@ -463,7 +537,8 @@ async fn clever_me(
     State(state): State<Arc<CleverCompatState>>,
     headers: HeaderMap,
 ) -> Result<Json<CleverMeResponse>, CleverError> {
-    let (user, clever_id) = extract_bearer_user(&state, &headers).await?;
+    let user = extract_bearer_user(&state, &headers).await?;
+    let clever_id = get_or_create_clever_id(&state, &user.sourced_id).await?;
 
     let user_type = role_to_clever_type(&user.role);
     let roles = build_clever_roles(&user.role);
@@ -523,11 +598,8 @@ async fn clever_user_by_id(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Result<Json<CleverUserResponse>, CleverError> {
-    // Verify bearer token is valid
-    verify_bearer(&state, &headers).await?;
-
-    // Look up user by clever ID (stored in external_ids)
-    let user = find_user_by_clever_id(&state, &user_id).await?;
+    let viewer = extract_bearer_user(&state, &headers).await?;
+    let user = readable_target(&state, &viewer, &user_id, CleverResource::User).await?;
 
     let user_type = role_to_clever_type(&user.role);
     let roles = build_clever_roles(&user.role);
@@ -588,19 +660,17 @@ async fn clever_user_sections(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Result<Json<CleverSectionsResponse>, CleverError> {
-    verify_bearer(&state, &headers).await?;
+    let viewer = extract_bearer_user(&state, &headers).await?;
+    let user = readable_target(&state, &viewer, &user_id, CleverResource::Sections).await?;
 
-    let user = find_user_by_clever_id(&state, &user_id).await?;
-
-    let enrollments = state.repo.list_enrollments().await.map_err(clever_db_err)?;
-
-    let user_enrollments: Vec<_> = enrollments
-        .iter()
-        .filter(|e| e.user == user.sourced_id)
-        .collect();
+    let enrollments = state
+        .repo
+        .list_enrollments_for_user(&user.sourced_id)
+        .await
+        .map_err(clever_db_err)?;
 
     let mut sections = Vec::new();
-    for enrollment in &user_enrollments {
+    for enrollment in enrollments.iter().filter(|e| e.status == Status::Active) {
         if let Ok(Some(class)) = state.repo.get_class(&enrollment.class).await {
             sections.push(CleverSectionEntry {
                 data: CleverSectionData {
@@ -644,9 +714,8 @@ async fn clever_user_schools(
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Result<Json<CleverSchoolsResponse>, CleverError> {
-    verify_bearer(&state, &headers).await?;
-
-    let user = find_user_by_clever_id(&state, &user_id).await?;
+    let viewer = extract_bearer_user(&state, &headers).await?;
+    let user = readable_target(&state, &viewer, &user_id, CleverResource::Schools).await?;
 
     let mut schools = Vec::new();
     for org_id in &user.orgs {
@@ -665,7 +734,7 @@ async fn clever_user_schools(
     Ok(Json(CleverSchoolsResponse { data: schools }))
 }
 
-// -- /v3.0/users/{id}/myteachers --
+// -- /v3.0/users/{id}/myteachers and /mystudents --
 
 #[derive(Serialize)]
 struct CleverRelatedUsersResponse {
@@ -687,110 +756,93 @@ struct CleverRelatedUserData {
     type_: String,
 }
 
+/// The users in `user`'s active classes holding `their_role`, where `user`
+/// holds `own_role`: a student's teachers, or a teacher's students. Each is
+/// someone `user` may then look up by id ([`Relation::Related`]), so the
+/// links a listing hands out always resolve.
+async fn related_users(
+    state: &CleverCompatState,
+    user: &User,
+    own_role: EnrollmentRole,
+    their_role: EnrollmentRole,
+) -> Result<Vec<CleverRelatedUserEntry>, CleverError> {
+    let enrollments = state
+        .repo
+        .list_enrollments_for_user(&user.sourced_id)
+        .await
+        .map_err(clever_db_err)?;
+    let type_ = match their_role {
+        EnrollmentRole::Teacher => "teacher",
+        _ => "student",
+    };
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for class in active_classes(&enrollments, own_role) {
+        let members = state
+            .repo
+            .list_enrollments_for_class(class)
+            .await
+            .map_err(clever_db_err)?;
+        for member in members
+            .iter()
+            .filter(|e| e.status == Status::Active && e.role == their_role)
+        {
+            if member.user == user.sourced_id || !seen.insert(member.user.clone()) {
+                continue;
+            }
+            if let Ok(Some(other)) = state.repo.get_user(&member.user).await {
+                let id = get_or_create_clever_id(state, &other.sourced_id).await?;
+                out.push(CleverRelatedUserEntry {
+                    data: CleverRelatedUserData {
+                        id,
+                        name: CleverName {
+                            first: other.given_name.clone(),
+                            last: other.family_name.clone(),
+                            middle: other.middle_name.clone(),
+                        },
+                        email: other.email.clone(),
+                        type_: type_.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn clever_user_myteachers(
     State(state): State<Arc<CleverCompatState>>,
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Result<Json<CleverRelatedUsersResponse>, CleverError> {
-    verify_bearer(&state, &headers).await?;
-
-    let user = find_user_by_clever_id(&state, &user_id).await?;
-
-    let enrollments = state.repo.list_enrollments().await.map_err(clever_db_err)?;
-
-    // Find student's classes
-    let student_classes: Vec<String> = enrollments
-        .iter()
-        .filter(|e| e.user == user.sourced_id)
-        .map(|e| e.class.clone())
-        .collect();
-
-    // Find teachers in those classes
-    let teacher_ids: Vec<String> = enrollments
-        .iter()
-        .filter(|e| student_classes.contains(&e.class) && e.role == EnrollmentRole::Teacher)
-        .map(|e| e.user.clone())
-        .collect();
-
-    let mut teachers = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for tid in &teacher_ids {
-        if seen.contains(tid) {
-            continue;
-        }
-        seen.insert(tid.clone());
-        if let Ok(Some(teacher)) = state.repo.get_user(tid).await {
-            let teacher_clever_id = get_or_create_clever_id(&state, &teacher.sourced_id).await?;
-            teachers.push(CleverRelatedUserEntry {
-                data: CleverRelatedUserData {
-                    id: teacher_clever_id,
-                    name: CleverName {
-                        first: teacher.given_name.clone(),
-                        last: teacher.family_name.clone(),
-                        middle: teacher.middle_name.clone(),
-                    },
-                    email: teacher.email.clone(),
-                    type_: "teacher".to_string(),
-                },
-            });
-        }
-    }
-
-    Ok(Json(CleverRelatedUsersResponse { data: teachers }))
+    let viewer = extract_bearer_user(&state, &headers).await?;
+    let user = readable_target(&state, &viewer, &user_id, CleverResource::MyTeachers).await?;
+    let data = related_users(
+        &state,
+        &user,
+        EnrollmentRole::Student,
+        EnrollmentRole::Teacher,
+    )
+    .await?;
+    Ok(Json(CleverRelatedUsersResponse { data }))
 }
-
-// -- /v3.0/users/{id}/mystudents --
 
 async fn clever_user_mystudents(
     State(state): State<Arc<CleverCompatState>>,
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> Result<Json<CleverRelatedUsersResponse>, CleverError> {
-    verify_bearer(&state, &headers).await?;
-
-    let user = find_user_by_clever_id(&state, &user_id).await?;
-
-    let enrollments = state.repo.list_enrollments().await.map_err(clever_db_err)?;
-
-    // Find teacher's classes
-    let teacher_classes: Vec<String> = enrollments
-        .iter()
-        .filter(|e| e.user == user.sourced_id)
-        .map(|e| e.class.clone())
-        .collect();
-
-    // Find students in those classes
-    let student_ids: Vec<String> = enrollments
-        .iter()
-        .filter(|e| teacher_classes.contains(&e.class) && e.role == EnrollmentRole::Student)
-        .map(|e| e.user.clone())
-        .collect();
-
-    let mut students = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for sid in &student_ids {
-        if seen.contains(sid) {
-            continue;
-        }
-        seen.insert(sid.clone());
-        if let Ok(Some(student)) = state.repo.get_user(sid).await {
-            let student_clever_id = get_or_create_clever_id(&state, &student.sourced_id).await?;
-            students.push(CleverRelatedUserEntry {
-                data: CleverRelatedUserData {
-                    id: student_clever_id,
-                    name: CleverName {
-                        first: student.given_name.clone(),
-                        last: student.family_name.clone(),
-                        middle: student.middle_name.clone(),
-                    },
-                    email: student.email.clone(),
-                    type_: "student".to_string(),
-                },
-            });
-        }
-    }
-
-    Ok(Json(CleverRelatedUsersResponse { data: students }))
+    let viewer = extract_bearer_user(&state, &headers).await?;
+    let user = readable_target(&state, &viewer, &user_id, CleverResource::MyStudents).await?;
+    let data = related_users(
+        &state,
+        &user,
+        EnrollmentRole::Teacher,
+        EnrollmentRole::Student,
+    )
+    .await?;
+    Ok(Json(CleverRelatedUsersResponse { data }))
 }
 
 // -- /v3.0/districts/{id} --
@@ -843,30 +895,7 @@ async fn clever_userinfo(
     State(state): State<Arc<CleverCompatState>>,
     headers: HeaderMap,
 ) -> Result<Json<CleverUserInfoResponse>, CleverError> {
-    let bearer = extract_bearer(&headers)?;
-
-    let token_record = state
-        .repo
-        .get_oidc_code(bearer)
-        .await
-        .map_err(clever_db_err)?
-        .ok_or_else(|| CleverError::unauthorized("invalid access token"))?;
-
-    let scopes: Vec<&str> = token_record.scope.split_whitespace().collect();
-    if !scopes.contains(&"access_token") {
-        return Err(CleverError::unauthorized("invalid access token"));
-    }
-
-    if token_record.expires_at < Utc::now() {
-        return Err(CleverError::unauthorized("access token expired"));
-    }
-
-    let user = state
-        .repo
-        .get_user(&token_record.user_sourced_id)
-        .await
-        .map_err(clever_db_err)?
-        .ok_or_else(|| CleverError::internal("user not found"))?;
+    let user = extract_bearer_user(&state, &headers).await?;
 
     Ok(Json(CleverUserInfoResponse {
         sub: user.sourced_id.clone(),
@@ -874,14 +903,14 @@ async fn clever_userinfo(
         name: format!("{} {}", user.given_name, user.family_name),
         given_name: user.given_name.clone(),
         family_name: user.family_name.clone(),
-        role: format!("{:?}", user.role).to_lowercase(),
+        role: role_name(&user.role),
         district_id: state.district_id.clone(),
     }))
 }
 
 // -- Router --
 
-/// Build the Clever-compat router. Mount at `/idp/clever`.
+/// Build the Clever-compat router. Merged at the server root.
 pub fn clever_compat_router(state: Arc<CleverCompatState>) -> Router {
     let api_routes = Router::new()
         .route("/me", get(clever_me))
@@ -895,10 +924,10 @@ pub fn clever_compat_router(state: Arc<CleverCompatState>) -> Router {
 
     Router::new()
         .route("/.well-known/openid-configuration", get(clever_discovery))
-        .route("/jwks", get(clever_jwks))
-        .route("/oauth/authorize", get(clever_authorize))
-        .route("/oauth/tokens", post(clever_token))
-        .route("/userinfo", get(clever_userinfo))
+        .route(JWKS_PATH, get(clever_jwks))
+        .route(AUTHORIZE_PATH, get(clever_authorize))
+        .route(TOKEN_PATH, post(clever_token))
+        .route(USERINFO_PATH, get(clever_userinfo))
         .nest("/v3.0", api_routes.clone())
         .nest("/v3.1", api_routes)
         .with_state(state)
@@ -906,159 +935,95 @@ pub fn clever_compat_router(state: Arc<CleverCompatState>) -> Router {
 
 // -- Helpers --
 
-/// Parse an RSA private key from PEM, accepting either PKCS#8
-/// (`-----BEGIN PRIVATE KEY-----`) or PKCS#1
-/// (`-----BEGIN RSA PRIVATE KEY-----`) encodings.
-///
-/// In the hosted runtime the SAML keypair is unsealed as PKCS#8 PEM, but
-/// other call sites may emit PKCS#1, so the JWKS handler tries both.
-fn parse_rsa_private_key(pem: &str) -> Result<rsa::RsaPrivateKey, String> {
-    use rsa::pkcs1::DecodeRsaPrivateKey;
-    use rsa::pkcs8::DecodePrivateKey;
-
-    match rsa::RsaPrivateKey::from_pkcs8_pem(pem) {
-        Ok(key) => Ok(key),
-        Err(pkcs8_err) => rsa::RsaPrivateKey::from_pkcs1_pem(pem)
-            .map_err(|pkcs1_err| format!("pkcs8 error: {pkcs8_err}; pkcs1 error: {pkcs1_err}")),
-    }
-}
-
-/// Generate a Clever-format ID: 24-char hex string (12 random bytes).
+/// Generate a Clever-format random value (24 hex chars): authorization codes.
 fn generate_clever_id() -> String {
-    let mut bytes = [0u8; 12];
-    rand::rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
+    crate::compat_common::generate_random_hex(CLEVER_ID_HEX_LEN / 2)
 }
 
-/// Extract Bearer token string from headers.
-fn extract_bearer(headers: &HeaderMap) -> Result<&str, CleverError> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .ok_or_else(|| CleverError::unauthorized("Bearer token required"))
+/// The Clever id for a user: a SHA-256 prefix of their sourcedId, so it is
+/// the same however many requests mint it at once. A random id per minting
+/// request let two concurrent requests for a user without one each write a
+/// different id; the first caller's id then named nobody, and the partner
+/// that stored it lost the user.
+pub(crate) fn derive_clever_id(user_sourced_id: &str) -> String {
+    let digest = Sha256::digest(format!("chalk:{CLEVER_ID_KEY}:{user_sourced_id}").as_bytes());
+    hex::encode(&digest[..CLEVER_ID_HEX_LEN / 2])
 }
 
-/// Verify bearer token and return the token record.
+/// Verify the bearer token was issued to an enabled Clever-compatible partner
+/// and is still usable.
 async fn verify_bearer(
     state: &CleverCompatState,
     headers: &HeaderMap,
-) -> Result<OidcAuthorizationCode, CleverError> {
-    let bearer = extract_bearer(headers)?;
-
-    let token_record = state
-        .repo
-        .get_oidc_code(bearer)
-        .await
-        .map_err(clever_db_err)?
-        .ok_or_else(|| CleverError::unauthorized("invalid access token"))?;
-
-    let scopes: Vec<&str> = token_record.scope.split_whitespace().collect();
-    if !scopes.contains(&"access_token") {
-        return Err(CleverError::unauthorized("invalid access token"));
-    }
-
-    if token_record.expires_at < Utc::now() {
-        return Err(CleverError::unauthorized("access token expired"));
-    }
-
-    Ok(token_record)
+) -> Result<chalk_core::models::access_token::AccessToken, CleverError> {
+    resolve_bearer(state.repo.as_ref(), headers, Utc::now(), |client| {
+        state.find_partner(client).is_some()
+    })
+    .await
+    .map_err(clever_db_err)?
+    .map_err(|r| CleverError::unauthorized(r.description()))
 }
 
-/// Extract bearer user and their Clever ID.
+/// The user the bearer token was issued for.
 async fn extract_bearer_user(
     state: &CleverCompatState,
     headers: &HeaderMap,
-) -> Result<(chalk_core::models::user::User, String), CleverError> {
-    let token_record = verify_bearer(state, headers).await?;
-
-    let user = state
+) -> Result<User, CleverError> {
+    let token = verify_bearer(state, headers).await?;
+    state
         .repo
-        .get_user(&token_record.user_sourced_id)
+        .get_user(&token.user_sourced_id)
         .await
         .map_err(clever_db_err)?
-        .ok_or_else(|| CleverError::internal("user not found"))?;
-
-    let clever_id = get_or_create_clever_id(state, &user.sourced_id).await?;
-
-    Ok((user, clever_id))
+        .ok_or_else(|| CleverError::internal("user not found"))
 }
 
-/// Get or create a Clever-format external ID for a user.
+/// Get or create a Clever-format external ID for a user. Ids minted before
+/// ids were derived are kept as they are.
 async fn get_or_create_clever_id(
     state: &CleverCompatState,
     user_sourced_id: &str,
 ) -> Result<String, CleverError> {
-    let ext_ids = state
+    let mut ext_ids = state
         .repo
         .get_external_ids(user_sourced_id)
         .await
         .map_err(clever_db_err)?;
 
-    if let Some(serde_json::Value::String(cid)) = ext_ids.get("clever_id") {
+    if let Some(serde_json::Value::String(cid)) = ext_ids.get(CLEVER_ID_KEY) {
         return Ok(cid.clone());
     }
 
-    // Generate and store new Clever ID
-    let clever_id = generate_clever_id();
-    let mut new_ids = ext_ids;
-    new_ids.insert(
-        "clever_id".to_string(),
+    let clever_id = derive_clever_id(user_sourced_id);
+    ext_ids.insert(
+        CLEVER_ID_KEY.to_string(),
         serde_json::Value::String(clever_id.clone()),
     );
     state
         .repo
-        .set_external_ids(user_sourced_id, &new_ids)
+        .set_external_ids(user_sourced_id, &ext_ids)
         .await
         .map_err(clever_db_err)?;
 
     Ok(clever_id)
 }
 
-/// Find a user by their Clever external ID.
-async fn find_user_by_clever_id(
-    state: &CleverCompatState,
-    clever_id: &str,
-) -> Result<chalk_core::models::user::User, CleverError> {
-    use chalk_core::models::sync::UserFilter;
-
-    // List all users and find the one with the matching clever_id
-    let filter = UserFilter::default();
-    let users = state
-        .repo
-        .list_users(&filter)
-        .await
-        .map_err(clever_db_err)?;
-
-    for user in &users {
-        let ext_ids = state
-            .repo
-            .get_external_ids(&user.sourced_id)
-            .await
-            .map_err(clever_db_err)?;
-
-        if let Some(serde_json::Value::String(cid)) = ext_ids.get("clever_id") {
-            if cid == clever_id {
-                return Ok(user.clone());
-            }
-        }
-    }
-
-    Err(CleverError::not_found("user not found"))
-}
-
 /// Convert RoleType to Clever user type string.
 ///
 /// Uses exhaustive match (no wildcard) so that adding a new RoleType variant
 /// produces a compile error, forcing an explicit mapping decision.
+///
+/// A relative maps like a guardian or parent: to the generic `staff` type.
 fn role_to_clever_type(role: &RoleType) -> String {
     match role {
         RoleType::Student => "student".to_string(),
         RoleType::Teacher => "teacher".to_string(),
         RoleType::Administrator => "district_admin".to_string(),
-        RoleType::Aide | RoleType::Proctor | RoleType::Guardian | RoleType::Parent => {
-            "staff".to_string()
-        }
+        RoleType::Aide
+        | RoleType::Proctor
+        | RoleType::Guardian
+        | RoleType::Parent
+        | RoleType::Relative => "staff".to_string(),
     }
 }
 
@@ -1077,29 +1042,13 @@ fn build_clever_roles(role: &RoleType) -> serde_json::Value {
         RoleType::Administrator => serde_json::json!({
             "district_admin": {}
         }),
-        RoleType::Aide | RoleType::Proctor | RoleType::Guardian | RoleType::Parent => {
-            serde_json::json!({
-                "staff": {}
-            })
-        }
-    }
-}
-
-/// URL-encoding helper (minimal, self-contained).
-mod urlencoding {
-    pub fn encode(input: &str) -> String {
-        let mut result = String::with_capacity(input.len() * 3);
-        for byte in input.bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    result.push(byte as char);
-                }
-                _ => {
-                    result.push_str(&format!("%{:02X}", byte));
-                }
-            }
-        }
-        result
+        RoleType::Aide
+        | RoleType::Proctor
+        | RoleType::Guardian
+        | RoleType::Parent
+        | RoleType::Relative => serde_json::json!({
+            "staff": {}
+        }),
     }
 }
 
@@ -1175,9 +1124,13 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
-    use chalk_core::db::repository::OidcCodeRepository;
+    use base64::Engine;
+    use chalk_core::db::repository::{AccessTokenRepository, OidcCodeRepository};
     use chalk_core::db::sqlite::SqliteRepository;
-    use chalk_core::models::sso::{SsoPartner, SsoPartnerSource, SsoProtocol};
+    use chalk_core::models::access_token::AccessToken;
+    use chalk_core::models::sso::{
+        OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol,
+    };
     use chrono::Utc;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use tower::ServiceExt;
@@ -1287,20 +1240,27 @@ mod tests {
     }
 
     async fn create_access_token(repo: &SqliteRepository) -> String {
-        let now = Utc::now();
-        let access_token = "test-access-token-123abc";
-        let access_code = OidcAuthorizationCode {
-            code: access_token.to_string(),
-            client_id: "test-clever-client".to_string(),
-            user_sourced_id: "user-1".to_string(),
-            redirect_uri: String::new(),
-            scope: "access_token openid".to_string(),
-            nonce: None,
-            created_at: now,
-            expires_at: now + Duration::hours(1),
-        };
-        repo.create_oidc_code(&access_code).await.unwrap();
-        access_token.to_string()
+        token_for(
+            repo,
+            "test-access-token-123abc",
+            "test-clever-client",
+            "user-1",
+        )
+        .await
+    }
+
+    async fn token_for(repo: &SqliteRepository, token: &str, client: &str, user: &str) -> String {
+        repo.create_access_token(&AccessToken::issue(
+            token.to_string(),
+            client,
+            user,
+            "openid",
+            Utc::now(),
+            3600,
+        ))
+        .await
+        .unwrap();
+        token.to_string()
     }
 
     #[tokio::test]
@@ -1329,17 +1289,17 @@ mod tests {
         assert_eq!(doc["issuer"], "https://chalk.school.edu");
         assert_eq!(
             doc["authorization_endpoint"],
-            "https://chalk.school.edu/idp/clever/oauth/authorize"
+            "https://chalk.school.edu/oauth/authorize"
         );
         assert_eq!(
             doc["token_endpoint"],
-            "https://chalk.school.edu/idp/clever/oauth/tokens"
+            "https://chalk.school.edu/oauth/tokens"
         );
         assert_eq!(
             doc["userinfo_endpoint"],
-            "https://chalk.school.edu/idp/clever/userinfo"
+            "https://chalk.school.edu/userinfo"
         );
-        assert_eq!(doc["jwks_uri"], "https://chalk.school.edu/idp/clever/jwks");
+        assert_eq!(doc["jwks_uri"], "https://chalk.school.edu/jwks");
     }
 
     #[tokio::test]
@@ -1726,6 +1686,16 @@ mod tests {
         assert_eq!(role_to_clever_type(&RoleType::Parent), "staff");
     }
 
+    /// OneRoster's `relative` role maps like guardian and parent.
+    #[test]
+    fn role_to_clever_type_relative() {
+        assert_eq!(role_to_clever_type(&RoleType::Relative), "staff");
+        assert_eq!(
+            build_clever_roles(&RoleType::Relative),
+            serde_json::json!({"staff": {}})
+        );
+    }
+
     // -- build_clever_roles exhaustive tests --
 
     #[test]
@@ -1834,5 +1804,408 @@ mod tests {
         // Same key, different encoding -> identical JWK modulus / exponent.
         assert_eq!(jwk1["n"], jwk8["n"]);
         assert_eq!(jwk1["e"], jwk8["e"]);
+    }
+
+    // -- Scoping regressions --
+
+    use chalk_core::db::repository::{
+        ClassRepository, CourseRepository, EnrollmentRepository, ExternalIdRepository,
+        OrgRepository, UserRepository,
+    };
+    use chalk_core::models::class::Class;
+    use chalk_core::models::common::{ClassType, OrgType};
+    use chalk_core::models::course::Course;
+    use chalk_core::models::org::Org;
+
+    fn person(id: &str, role: RoleType) -> User {
+        User {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: id.to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: id.to_string(),
+            family_name: "X".to_string(),
+            middle_name: None,
+            role,
+            identifier: None,
+            email: Some(format!("{id}@school.edu")),
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["org-1".to_string()],
+            grades: vec![],
+        }
+    }
+
+    fn enrollment(id: &str, user: &str, class: &str, role: EnrollmentRole) -> Enrollment {
+        Enrollment {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            user: user.to_string(),
+            class: class.to_string(),
+            school: "org-1".to_string(),
+            role,
+            primary: None,
+            begin_date: None,
+            end_date: None,
+        }
+    }
+
+    /// A teacher, their student, a stranger in another class, each with a
+    /// Clever id and a token issued to the Clever partner.
+    async fn roster() -> Arc<CleverCompatState> {
+        let repo = test_repo().await;
+        repo.upsert_org(&Org {
+            sourced_id: "org-1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: "School".to_string(),
+            org_type: OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+        repo.upsert_course(&Course {
+            sourced_id: "course-1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            title: "Course".to_string(),
+            school_year: None,
+            course_code: None,
+            org: "org-1".to_string(),
+            grades: vec![],
+            subjects: vec![],
+        })
+        .await
+        .unwrap();
+        for class in ["class-a", "class-b"] {
+            repo.upsert_class(&Class {
+                sourced_id: class.to_string(),
+                status: Status::Active,
+                date_last_modified: Utc::now(),
+                metadata: None,
+                title: class.to_string(),
+                class_code: None,
+                class_type: ClassType::Scheduled,
+                location: None,
+                grades: vec![],
+                subjects: vec![],
+                course: "course-1".to_string(),
+                school: "org-1".to_string(),
+                terms: vec![],
+                periods: vec![],
+            })
+            .await
+            .unwrap();
+        }
+        for (id, role) in [
+            ("teacher", RoleType::Teacher),
+            ("student", RoleType::Student),
+            ("stranger", RoleType::Student),
+        ] {
+            repo.upsert_user(&person(id, role)).await.unwrap();
+            let mut ids = serde_json::Map::new();
+            ids.insert(
+                CLEVER_ID_KEY.to_string(),
+                serde_json::Value::String(format!("cid-{id}")),
+            );
+            repo.set_external_ids(id, &ids).await.unwrap();
+            token_for(&repo, &format!("tok-{id}"), "test-clever-client", id).await;
+        }
+        for e in [
+            enrollment("e1", "teacher", "class-a", EnrollmentRole::Teacher),
+            enrollment("e2", "student", "class-a", EnrollmentRole::Student),
+            enrollment("e3", "stranger", "class-b", EnrollmentRole::Student),
+        ] {
+            repo.upsert_enrollment(&e).await.unwrap();
+        }
+        // No id_token is signed here; skip the slow RSA key generation.
+        test_state(repo, vec![])
+    }
+
+    async fn get(
+        state: &Arc<CleverCompatState>,
+        token: &str,
+        uri: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[test]
+    fn conforms_to_tla_clever_classlink_compat() {
+        let spec = chalk_formal::Spec::load("CleverClassLinkCompat");
+        spec.assert_mapping(
+            "CleverReadable",
+            CleverResource::ALL,
+            |r| r.as_str(),
+            |r| {
+                chalk_formal::Value::Set(
+                    Relation::ALL
+                        .iter()
+                        .filter(|rel| r.readable_by(**rel))
+                        .map(|rel| chalk_formal::Value::from(rel.as_str()))
+                        .collect(),
+                )
+            },
+        );
+        // ClassLink's /v2/my/info resolves only the token's own user.
+        spec.assert_strings("ClassLinkReadable", [Relation::SelfUser.as_str()]);
+        // The Clever user type for every role, from the exhaustive match;
+        // build_clever_roles keys its object by the same type.
+        spec.assert_mapping(
+            "CleverUserTypes",
+            RoleType::ALL,
+            |r| r.as_str(),
+            |r| {
+                let kind = role_to_clever_type(r);
+                assert_eq!(
+                    build_clever_roles(r)
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .collect::<Vec<_>>(),
+                    vec![&kind]
+                );
+                kind
+            },
+        );
+        spec.assert_value("CleverIdKey", CLEVER_ID_KEY);
+        spec.assert_int("CleverIdHexLength", CLEVER_ID_HEX_LEN as i64);
+        assert_eq!(derive_clever_id("u").len(), CLEVER_ID_HEX_LEN);
+    }
+
+    /// Any valid token used to read any user. Now: yourself, or (for the
+    /// record only) a teacher/student you share a class with; anyone else is
+    /// a 404, the same answer as for an id that names nobody.
+    #[tokio::test]
+    async fn a_token_reads_only_itself_and_related_users() {
+        let state = roster().await;
+        let (s, _) = get(&state, "tok-student", "/v3.0/users/cid-stranger").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "a stranger's record");
+        let (s, _) = get(&state, "tok-student", "/v3.0/users/cid-stranger/sections").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "a stranger's sections");
+        let (s, body) = get(&state, "tok-student", "/v3.0/users/cid-teacher").await;
+        assert_eq!(s, StatusCode::OK, "their own teacher: {body}");
+        let (s, _) = get(&state, "tok-teacher", "/v3.0/users/cid-student").await;
+        assert_eq!(s, StatusCode::OK, "their own student");
+        let (s, _) = get(&state, "tok-teacher", "/v3.0/users/cid-stranger").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "someone else's student");
+        // Related users see each other's record, not what hangs off it.
+        let (s, _) = get(&state, "tok-student", "/v3.0/users/cid-teacher/mystudents").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "the teacher's roster");
+        let (s, _) = get(&state, "tok-teacher", "/v3.0/users/cid-student/schools").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    /// The listings are "my teachers" for a student and "my students" for a
+    /// teacher, active enrollments only, never the caller themself; and
+    /// every id they hand out resolves with the same token.
+    #[tokio::test]
+    async fn listings_return_related_users_whose_links_resolve() {
+        let state = roster().await;
+        let (s, body) = get(&state, "tok-student", "/v3.0/users/cid-student/myteachers").await;
+        assert_eq!(s, StatusCode::OK);
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["data"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cid-teacher"]);
+        for id in ids {
+            let (s, _) = get(&state, "tok-student", &format!("/v3.0/users/{id}")).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        let (_, body) = get(&state, "tok-teacher", "/v3.0/users/cid-teacher/mystudents").await;
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["data"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["cid-student"], "not the stranger, not the teacher");
+        // A student has no students: classmates are not listed.
+        let (_, body) = get(&state, "tok-student", "/v3.0/users/cid-student/mystudents").await;
+        assert!(body["data"].as_array().unwrap().is_empty());
+    }
+
+    /// A token issued to an OIDC client, or to a Clever partner since
+    /// disabled, is not a Clever API credential.
+    #[tokio::test]
+    async fn api_refuses_tokens_of_other_protocols_and_disabled_partners() {
+        let repo = test_repo().await;
+        create_test_user(&repo).await;
+        token_for(&repo, "oidc-tok", "some-oidc-client", "user-1").await;
+        token_for(&repo, "off-tok", "off-clever-client", "user-1").await;
+        let mut oidc = test_partner();
+        oidc.protocol = SsoProtocol::Oidc;
+        oidc.oidc_client_id = Some("some-oidc-client".to_string());
+        let mut off = test_partner();
+        off.enabled = false;
+        off.oidc_client_id = Some("off-clever-client".to_string());
+        let state = Arc::new(CleverCompatState {
+            repo: Arc::new(repo),
+            partners: vec![test_partner(), oidc, off],
+            signing_key: vec![],
+            public_url: "https://chalk.school.edu".to_string(),
+            district_id: "district-001".to_string(),
+            district_name: "D".to_string(),
+        });
+        for tok in ["oidc-tok", "off-tok"] {
+            for uri in ["/v3.0/me", "/userinfo"] {
+                let (s, _) = get(&state, tok, uri).await;
+                assert_eq!(s, StatusCode::UNAUTHORIZED, "{tok} {uri}");
+            }
+        }
+    }
+
+    /// Two requests minting a user's Clever id at once used to write two
+    /// different random ids, leaving the first caller's naming nobody. The id
+    /// is derived from the sourcedId now, so racing mints agree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_minting_hands_out_one_stable_id() {
+        let repo = test_repo().await;
+        create_test_user(&repo).await;
+        let token = create_access_token(&repo).await;
+        let state = test_state(repo, vec![]);
+        let (a, b) = tokio::join!(
+            get(&state, &token, "/v3.0/me"),
+            get(&state, &token, "/v3.1/me")
+        );
+        let id_a = a.1["data"]["id"].as_str().unwrap().to_string();
+        let id_b = b.1["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(id_a, id_b);
+        assert_eq!(id_a, derive_clever_id("user-1"));
+        let (s, _) = get(&state, &token, &format!("/v3.0/users/{id_a}")).await;
+        assert_eq!(s, StatusCode::OK, "the handed-out id resolves");
+        assert_ne!(derive_clever_id("user-1"), derive_clever_id("user-2"));
+    }
+
+    /// The router is merged at the server root; every endpoint the discovery
+    /// document advertises must be one it serves. It used to advertise
+    /// `/idp/clever/...`, where nothing is mounted, and sent a user who had to
+    /// log in first back to `/idp/clever/oauth/authorize`, a 404.
+    #[tokio::test]
+    async fn discovery_endpoints_and_the_login_return_url_are_served() {
+        let state = test_state(test_repo().await, vec![]);
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/openid-configuration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let resp = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/oauth/authorize?client_id=test-clever-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fclever%2Fcallback")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let login = resp.headers()["location"].to_str().unwrap().to_string();
+        let return_url = urlencoding::decode(login.split("redirect=").nth(1).unwrap())
+            .unwrap()
+            .into_owned();
+        let mut urls: Vec<(String, &str)> =
+            ["authorization_endpoint", "userinfo_endpoint", "jwks_uri"]
+                .iter()
+                .map(|k| (doc[*k].as_str().unwrap().to_string(), "GET"))
+                .collect();
+        urls.push((doc["token_endpoint"].as_str().unwrap().to_string(), "POST"));
+        urls.push((return_url, "GET"));
+        for (url, method) in urls {
+            let path = url
+                .strip_prefix("https://chalk.school.edu")
+                .unwrap_or_else(|| panic!("{url} is not on this server"));
+            let resp = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            assert_ne!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// The token endpoint used to check a code and delete it afterwards, so
+    /// two requests could both pass the checks; the second now fails.
+    #[tokio::test]
+    async fn a_clever_code_is_single_use() {
+        let repo = test_repo().await;
+        create_test_user(&repo).await;
+        let now = Utc::now();
+        repo.create_oidc_code(&OidcAuthorizationCode {
+            code: "c1".to_string(),
+            client_id: "test-clever-client".to_string(),
+            user_sourced_id: "user-1".to_string(),
+            redirect_uri: "https://app.example.com/clever/callback".to_string(),
+            scope: "openid".to_string(),
+            nonce: None,
+            created_at: now,
+            expires_at: now + Duration::minutes(10),
+        })
+        .await
+        .unwrap();
+        let state = test_state(repo, test_signing_key());
+        let body = "grant_type=authorization_code&code=c1&redirect_uri=https%3A%2F%2Fapp.example.com%2Fclever%2Fcallback&client_id=test-clever-client&client_secret=test-clever-secret";
+        let mut statuses = vec![];
+        for _ in 0..2 {
+            let resp = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/oauth/tokens")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            statuses.push(resp.status());
+        }
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
     }
 }

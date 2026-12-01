@@ -16,12 +16,14 @@
         {% endif %}
     </div>
     <div style="display: flex; gap: 0.5rem;">
-        {% if !endpoint.is_toml %}
+        {% if endpoint.is_editable %}
         <a href="/webhooks/{{ endpoint.id }}/edit" role="button" class="btn-primary">Edit</a>
+        {% endif %}
         <form method="post" action="/webhooks/{{ endpoint.id }}/test" style="display:inline;">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="outline">Test Endpoint</button>
         </form>
+        {% if endpoint.is_editable %}
         <form method="post" action="/webhooks/{{ endpoint.id }}/delete" style="display:inline;" onsubmit="return confirm('Delete this endpoint? This cannot be undone.');">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn-danger">Delete</button>
@@ -34,6 +36,10 @@
 {% if endpoint.is_toml %}
 <article style="background: var(--c-warning-bg); border-color: var(--c-warning);">
     <p style="margin: 0; color: #92400E;">This endpoint is managed via <code>chalk.toml</code> and is read-only. Edit your configuration file to make changes.</p>
+</article>
+{% else if endpoint.is_marketplace %}
+<article style="background: var(--c-warning-bg); border-color: var(--c-warning);">
+    <p style="margin: 0; color: #92400E;">This endpoint was provisioned by the marketplace and is read-only here. The partner manages it, and its secret, through the marketplace.</p>
 </article>
 {% endif %}
 

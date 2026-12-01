@@ -348,3 +348,223 @@ fn a_shrinking_total_clamps_at_zero_rather_than_going_negative() {
         bands.iter().map(|b| b.count).collect::<Vec<_>>()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Every number opens exactly the devices behind it
+// ---------------------------------------------------------------------------
+
+/// Every `/devices?...` link the page rendered whose query mentions `needle`,
+/// HTML-unescaped (askama writes `&` as `&#38;`; both spellings are the same
+/// character to a browser).
+fn links_with(body: &str, needle: &str) -> Vec<String> {
+    body.match_indices("href=\"/devices?")
+        .map(|(i, _)| {
+            let rest = &body[i + 6..];
+            rest[..rest.find('"').unwrap()]
+                .replace("&#38;", "&")
+                .replace("&amp;", "&")
+        })
+        .filter(|h| h.contains(needle))
+        .collect()
+}
+
+/// How many devices the inventory shows for a link: its own query parser,
+/// the repository's own SQL.
+async fn opened_by(f: &Fx, href: &str) -> i64 {
+    let qs = href.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let q: crate::devices::DevicesQuery = serde_urlencoded::from_str(qs).unwrap();
+    f.repo.count_assets(&q.to_asset_filter()).await.unwrap()
+}
+
+/// One device per band and one with no date. Each band's link used to carry
+/// only its upper edge (`aue_before`), so "within 24 months: 1" opened three
+/// devices, and "No expiry recorded" opened the whole fleet. Now each link
+/// opens exactly the one device its row counted.
+#[tokio::test]
+async fn each_runway_band_link_opens_exactly_the_devices_it_counted() {
+    let f = fixture().await;
+    for (id, months) in [("past", -6), ("soon", 6), ("y2", 18), ("y3", 30)] {
+        device(&f, id, None, AssetStatus::Active, Some(months), None).await;
+    }
+    device(&f, "none", None, AssetStatus::Active, None, None).await;
+
+    let (_, body) = get(f.state.clone(), REPORTS_PATH).await;
+    let bands = links_with(&body, "aue_before");
+    assert_eq!(bands.len(), 4, "{bands:?}");
+    for href in &bands {
+        assert_eq!(
+            opened_by(&f, href).await,
+            1,
+            "{href} opens more than it counted"
+        );
+    }
+    let unknown = links_with(&body, "aue=unknown");
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(
+        opened_by(&f, &unknown[0]).await,
+        1,
+        "only the undated device"
+    );
+}
+
+/// Regression (ReportSharing, SchoolRowsOpenWhatTheyCount): the "No school"
+/// row linked `?school=` — no filter at all — so it and each of its status
+/// cells opened the whole inventory. Every by-school link now opens exactly
+/// the devices its cell counted, the school-less row included.
+#[tokio::test]
+async fn each_by_school_link_opens_exactly_the_devices_it_counted() {
+    let f = fixture().await;
+    device(&f, "a1", Some("org-a"), AssetStatus::Active, None, None).await;
+    device(&f, "a2", Some("org-a"), AssetStatus::Repair, None, None).await;
+    device(&f, "b1", Some("org-b"), AssetStatus::Active, None, None).await;
+    device(&f, "n1", None, AssetStatus::Active, None, None).await;
+    device(&f, "n2", None, AssetStatus::Active, None, None).await;
+    device(&f, "n3", None, AssetStatus::Repair, None, None).await;
+
+    let (_, body) = get(f.state.clone(), REPORTS_PATH).await;
+    let none = links_with(&body, "no_school=true");
+    assert!(
+        !none.is_empty(),
+        "the No school row links somewhere: {body}"
+    );
+    let row = none
+        .iter()
+        .find(|h| !h.contains("status="))
+        .expect("the row's own link");
+    assert_eq!(
+        opened_by(&f, row).await,
+        3,
+        "{row}: only the school-less devices"
+    );
+    let active = none
+        .iter()
+        .find(|h| h.contains("status=active"))
+        .expect("the active cell");
+    assert_eq!(opened_by(&f, active).await, 2, "{active}");
+    let repair = none
+        .iter()
+        .find(|h| h.contains("status=repair"))
+        .expect("the repair cell");
+    assert_eq!(opened_by(&f, repair).await, 1, "{repair}");
+
+    let alpha = links_with(&body, "school=org-a");
+    let alpha_row = alpha.iter().find(|h| !h.contains("status=")).unwrap();
+    assert_eq!(opened_by(&f, alpha_row).await, 2, "{alpha_row}");
+
+    // The link round-trips through the inventory's own query: it is a filter
+    // the page states, so a bulk action over it touches the same devices.
+    let qs = row.split_once('?').unwrap().1;
+    let q: crate::devices::DevicesQuery = serde_urlencoded::from_str(qs).unwrap();
+    assert!(q.to_asset_filter().no_school);
+    assert!(q
+        .filter_pairs()
+        .contains(&("no_school".to_string(), "true".to_string())));
+}
+
+/// The warranty runway's links are bounded the same way, and explained in
+/// warranty words rather than ChromeOS ones.
+#[tokio::test]
+async fn each_warranty_band_link_opens_exactly_the_devices_it_counted() {
+    let f = fixture().await;
+    let today = Utc::now().date_naive();
+    for (id, months) in [("w-past", -6), ("w-soon", 6), ("w-y2", 18), ("w-y3", 30)] {
+        let mut a = Asset::new(id);
+        a.warranty_expires = Some(add_months(today, months));
+        f.repo.create_asset(&a).await.unwrap();
+    }
+    let (_, body) = get(f.state.clone(), REPORTS_PATH).await;
+    let bands = links_with(&body, "warranty_before");
+    assert_eq!(bands.len(), 4, "{bands:?}");
+    for href in &bands {
+        assert_eq!(opened_by(&f, href).await, 1, "{href}");
+    }
+    assert!(body.contains("Out of warranty"), "warranty words");
+}
+
+/// The band arithmetic and the band links agree at every boundary: the links
+/// tile the dated fleet — disjoint, and together everything with a date.
+#[test]
+fn band_links_tile_the_runway() {
+    let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let cumulative: Vec<(NaiveDate, i64)> = BAND_MONTHS
+        .iter()
+        .enumerate()
+        .map(|(i, (m, _, _))| (add_months(today, *m), i as i64))
+        .collect();
+    let bands = bands_from_cumulative(&cumulative);
+    let mut previous: Option<NaiveDate> = None;
+    for (band, (boundary, _)) in bands.iter().zip(&cumulative) {
+        let qs = band.href.split_once('?').unwrap().1;
+        let f = serde_urlencoded::from_str::<crate::devices::DevicesQuery>(qs)
+            .unwrap()
+            .to_asset_filter();
+        assert_eq!(f.aue_before, Some(*boundary));
+        assert_eq!(
+            f.aue_from, previous,
+            "each band starts where the last ended"
+        );
+        previous = Some(*boundary);
+    }
+    let w = warranty_bands_from_cumulative(&cumulative);
+    assert!(
+        w.iter().all(|b| !b.href.contains("aue_")),
+        "warranty keys only"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The site boundary, and the columns
+// ---------------------------------------------------------------------------
+
+/// A building technician's report is a report on their buildings: every
+/// count runs through their boundary, and no other school gets a row.
+#[tokio::test]
+async fn a_scoped_report_counts_only_its_schools() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    for (id, school) in [("d-a", "org-a"), ("d-b", "org-b"), ("d-b2", "org-b")] {
+        let mut a = Asset::new(id);
+        a.school_org_sourced_id = Some(school.into());
+        a.aue_date = Some(add_months(Utc::now().date_naive(), -1));
+        repo.create_asset(&a).await.unwrap();
+    }
+    let tech = crate::physical::tests::scoped_session(&repo, "alpha-tech", &["org-a"], false).await;
+    let (status, _, body) =
+        crate::physical::tests::as_session(state.clone(), "GET", REPORTS_PATH, &tech, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Alpha High"));
+    assert!(!body.contains("Beta Middle"), "another school's row leaked");
+    assert!(body.contains("1 device is past auto-update expiration"));
+
+    let district = crate::physical::tests::scoped_session(&repo, "district", &[], false).await;
+    let (_, _, body) =
+        crate::physical::tests::as_session(state, "GET", REPORTS_PATH, &district, "").await;
+    assert!(body.contains("3 devices are past auto-update expiration"));
+}
+
+/// Every status is a column, so a school's row total is its whole fleet and
+/// the rows add up to the page total. Leaving `deprovisioned` out made a
+/// school's total smaller than the inventory its own link opens.
+#[test]
+fn every_status_is_a_column() {
+    assert_eq!(REPORT_STATUSES, AssetStatus::ALL);
+}
+
+/// The runway boundaries the spec checks the band links against, and the
+/// query key each by-school row links with.
+#[test]
+fn conforms_to_tla_report_sharing() {
+    let spec = chalk_formal::Spec::load("ReportSharing");
+    let keys = spec.mapping("SchoolRowKey");
+    assert_eq!(keys["school"], school_key(Some("org-a")).0.into());
+    assert_eq!(keys["none"], school_key(None).0.into());
+    assert_eq!(keys.len(), 2, "a row is a school or no school");
+    spec.assert_value(
+        "BandMonths",
+        chalk_formal::Value::Tuple(
+            BAND_MONTHS
+                .iter()
+                .map(|(m, _, _)| chalk_formal::Value::Int(*m))
+                .collect(),
+        ),
+    );
+}

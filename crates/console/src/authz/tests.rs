@@ -428,6 +428,22 @@ async fn analytics_captures_templates_and_roles_never_identities() {
     let sink = Arc::new(Capture(Mutex::new(Vec::new())));
     let state = Arc::new(crate::tests::wire_all(repo.clone(), config).with_analytics(sink.clone()));
     let tech = {
+        // The account must exist: a session naming no account is signed out.
+        repo.create_console_user(&ConsoleUser {
+            id: "cu-1".into(),
+            email: "maya@district.test".into(),
+            display_name: "Maya Chen".into(),
+            password_hash: None,
+            role: ConsoleRole::Technician,
+            status: ConsoleUserStatus::Active,
+            totp_secret: None,
+            totp_confirmed: false,
+            totp_recovery: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
         repo.create_admin_session(&chalk_core::models::audit::AdminSession {
             token: "an-tok".into(),
             created_at: Utc::now(),
@@ -497,4 +513,462 @@ async fn without_a_sink_the_console_emits_nothing() {
         fx.state.analytics.is_none(),
         "fixtures mirror chalk serve: no sink unless a test wires one"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ConsoleAuthorization: conformance and the bugs its model found
+// ---------------------------------------------------------------------------
+
+fn kind_of(decl: Option<RouteAuthz>) -> (&'static str, &'static str) {
+    match decl {
+        Some(RouteAuthz::Public) => ("public", ""),
+        Some(RouteAuthz::SelfService) => ("self", ""),
+        Some(RouteAuthz::Read(p)) => ("read", p.as_str()),
+        Some(RouteAuthz::Write(p)) => ("write", p.as_str()),
+        None => ("undeclared", ""),
+    }
+}
+
+/// The spec's literal facts are the code's: roles, the permission enum,
+/// the read half, the derived presets, the safe methods, a sample of the
+/// route table, and what a store failure resolves to.
+#[test]
+fn conforms_to_tla_console_authorization() {
+    use chalk_core::models::permission::preset_for;
+    use chalk_formal::Value;
+    let spec = chalk_formal::Spec::load("ConsoleAuthorization");
+    spec.assert_strings("Roles", ConsoleRole::ALL.iter().map(|r| r.as_str()));
+    spec.assert_strings("Permissions", Permission::ALL.iter().map(|p| p.as_str()));
+    spec.assert_predicate(
+        "ReadPermissions",
+        Permission::ALL.iter().copied(),
+        |p| p.as_str(),
+        |p| p.is_read(),
+    );
+    spec.assert_mapping(
+        "Presets",
+        ConsoleRole::ALL.iter().copied(),
+        |r| r.as_str(),
+        |r| {
+            Value::Set(
+                preset_for(*r)
+                    .iter()
+                    .map(|p| Value::Str(p.as_str().to_string()))
+                    .collect(),
+            )
+        },
+    );
+    spec.assert_strings("SafeMethods", SAFE_METHODS.iter().map(|m| m.as_str()));
+    spec.assert_strings(
+        "FailClosedPermissions",
+        Principal::denied(Actor::shared_admin())
+            .permissions
+            .iter()
+            .map(|p| p.as_str()),
+    );
+    let public_path_routes = spec.strings("PublicPathRoutes");
+    let Value::Set(rows) = spec.value("RouteTable") else {
+        panic!("RouteTable is a set");
+    };
+    for row in rows {
+        let Value::Tuple(cols) = row else {
+            panic!("RouteTable rows are tuples")
+        };
+        let [Value::Str(method), Value::Str(path), Value::Str(kind), Value::Str(perm)] =
+            cols.as_slice()
+        else {
+            panic!("RouteTable rows are <<method, path, kind, permission>>");
+        };
+        let method = Method::from_bytes(method.as_bytes()).unwrap();
+        assert_eq!(
+            kind_of(route_authz(&method, path)),
+            (kind.as_str(), perm.as_str()),
+            "{method} {path}"
+        );
+        // A declared route under a public path skips the gate, so the spec
+        // must know it as one whose handler authorizes itself.
+        if kind == "read" || kind == "write" {
+            let concrete = path.replace("{id}", "some-id");
+            assert_eq!(
+                crate::auth::is_public_path(&concrete),
+                public_path_routes.contains(path.as_str()),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// A store whose reads can be made to fail or come back empty, so the
+/// resolution ladder's failure rungs can be driven.
+struct FlakySets {
+    inner: Arc<SqliteRepository>,
+    access_fails: bool,
+    set_read: SetRead,
+}
+
+#[derive(Clone, Copy)]
+enum SetRead {
+    Real,
+    Fails,
+    Missing,
+}
+
+#[async_trait::async_trait]
+impl PermissionSetRepository for FlakySets {
+    async fn create_permission_set(&self, set: &PermissionSet) -> chalk_core::error::Result<()> {
+        self.inner.create_permission_set(set).await
+    }
+    async fn get_permission_set(
+        &self,
+        id: &str,
+    ) -> chalk_core::error::Result<Option<PermissionSet>> {
+        match self.set_read {
+            SetRead::Real => self.inner.get_permission_set(id).await,
+            SetRead::Fails => Err(chalk_core::error::ChalkError::Config("down".into())),
+            SetRead::Missing => Ok(None),
+        }
+    }
+    async fn list_permission_sets(&self) -> chalk_core::error::Result<Vec<PermissionSet>> {
+        self.inner.list_permission_sets().await
+    }
+    async fn update_permission_set(&self, set: &PermissionSet) -> chalk_core::error::Result<bool> {
+        self.inner.update_permission_set(set).await
+    }
+    async fn delete_permission_set(&self, id: &str) -> chalk_core::error::Result<bool> {
+        self.inner.delete_permission_set(id).await
+    }
+    async fn get_console_authz(&self, id: &str) -> chalk_core::error::Result<Option<ConsoleAuthz>> {
+        self.inner.get_console_authz(id).await
+    }
+    async fn get_console_access(
+        &self,
+        id: &str,
+    ) -> chalk_core::error::Result<Option<chalk_core::models::permission::ConsoleAccess>> {
+        if self.access_fails {
+            return Err(chalk_core::error::ChalkError::Config("down".into()));
+        }
+        self.inner.get_console_access(id).await
+    }
+    async fn set_console_authz(
+        &self,
+        id: &str,
+        authz: &ConsoleAuthz,
+    ) -> chalk_core::error::Result<bool> {
+        self.inner.set_console_authz(id, authz).await
+    }
+}
+
+/// A site-scoped technician on a narrow custom set, the account the old
+/// fallback widened to the whole district.
+async fn scoped_desk_tech(fx: &Fx) -> String {
+    let token = user_with_session(fx, "desk-tech", ConsoleRole::Technician).await;
+    fx.repo
+        .create_permission_set(&PermissionSet {
+            id: "ps-desk".into(),
+            name: "Desk".into(),
+            permissions: vec![Permission::AssetsView, Permission::CustodyView],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    fx.repo
+        .set_console_authz(
+            "desk-tech",
+            &ConsoleAuthz {
+                permission_set_id: Some("ps-desk".into()),
+                include_unscoped: false,
+                sites: vec!["org-a".into()],
+            },
+        )
+        .await
+        .unwrap();
+    token
+}
+
+fn flaky_state(fx: &Fx, access_fails: bool, set_read: SetRead) -> AppState {
+    let mut config = crate::tests::default_config();
+    config.chalk.admin_password_hash = Some(crate::auth::hash_password("unused").unwrap());
+    crate::tests::wire_all(fx.repo.clone(), config).with_permission_sets(Arc::new(FlakySets {
+        inner: fx.repo.clone(),
+        access_fails,
+        set_read,
+    }))
+}
+
+fn desk_actor() -> Actor {
+    Actor {
+        id: "console_user:desk-tech".into(),
+        label: "desk-tech".into(),
+        role: ConsoleRole::Technician,
+    }
+}
+
+/// Regression (ConsoleAuthorization `FailClosed`): an unreadable assigned
+/// set used to fall back to the role preset with no site boundary, so a
+/// database hiccup handed a one-school circulation clerk every technician
+/// permission district-wide. It now resolves to nothing, nowhere.
+#[tokio::test]
+async fn an_unreadable_permission_set_resolves_to_nothing() {
+    let fx = fixture().await;
+    scoped_desk_tech(&fx).await;
+    for set_read in [SetRead::Fails, SetRead::Missing] {
+        let state = flaky_state(&fx, false, set_read);
+        let Resolution::Granted(p) = state.resolve_principal(&desk_actor()).await else {
+            panic!("the account itself was readable and active");
+        };
+        assert!(p.permissions.is_empty(), "no permission survives");
+        assert!(!p.permits_school(Some("org-a")) && !p.permits_school(None));
+    }
+    // Readable, it is exactly the set and the grant.
+    let Resolution::Granted(p) = flaky_state(&fx, false, SetRead::Real)
+        .resolve_principal(&desk_actor())
+        .await
+    else {
+        panic!("granted")
+    };
+    assert!(p.allows(Permission::CustodyView) && !p.allows(Permission::TicketsView));
+    assert!(p.permits_school(Some("org-a")) && !p.permits_school(Some("org-b")));
+}
+
+/// Regression (ConsoleAuthorization `FailClosed`): an unreadable account row
+/// used to resolve to the role preset, unscoped. Now nothing is served: the
+/// middleware answers 503 rather than guess whether the account is active.
+#[tokio::test]
+async fn an_unreadable_account_is_served_nothing() {
+    let fx = fixture().await;
+    let token = scoped_desk_tech(&fx).await;
+    let state = Arc::new(flaky_state(&fx, true, SetRead::Real));
+    assert!(matches!(
+        state.resolve_principal(&desk_actor()).await,
+        Resolution::Unavailable
+    ));
+    let res = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/devices")
+                .header("cookie", format!("chalk_session={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Regression (ConsoleAuthorization `NoWidening`): disabling an account used
+/// to leave its sessions working for up to 24 hours, because nothing on the
+/// request path read the account's status. The next request now signs it
+/// out and deletes the session.
+#[tokio::test]
+async fn a_disabled_account_is_signed_out_on_its_next_request() {
+    let fx = fixture().await;
+    let token = user_with_session(&fx, "leaver", ConsoleRole::Technician).await;
+    assert_eq!(
+        request(&fx, "GET", "/tickets", &token).await,
+        StatusCode::OK
+    );
+
+    let mut u = fx.repo.get_console_user("leaver").await.unwrap().unwrap();
+    u.status = ConsoleUserStatus::Disabled;
+    fx.repo.update_console_user(&u).await.unwrap();
+
+    assert_eq!(
+        request(&fx, "GET", "/tickets", &token).await,
+        StatusCode::SEE_OTHER,
+        "back to sign-in"
+    );
+    assert!(
+        fx.repo.get_admin_session(&token).await.unwrap().is_none(),
+        "the session is gone, not just refused"
+    );
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", format!("chalk_session={token}").parse().unwrap());
+    assert!(crate::auth::admin_principal(&fx.state, &headers)
+        .await
+        .is_none());
+}
+
+/// A session naming an account that no longer exists is signed out too.
+#[tokio::test]
+async fn a_session_for_a_missing_account_is_signed_out() {
+    let fx = fixture().await;
+    fx.repo
+        .create_admin_session(&AdminSession {
+            token: "tok-ghost".into(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + Duration::hours(1),
+            ip_address: None,
+            actor_id: Some("console_user:ghost".into()),
+            actor_label: Some("Ghost".into()),
+            actor_role: Some("admin".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&fx, "GET", "/settings", "tok-ghost").await,
+        StatusCode::SEE_OTHER
+    );
+}
+
+/// The role is read live: a session stamped `admin` at sign-in cannot
+/// manage accounts once the row says read_only.
+#[tokio::test]
+async fn the_role_is_read_live_not_from_the_session() {
+    let fx = fixture().await;
+    let token = user_with_session(&fx, "demoted", ConsoleRole::ReadOnly).await;
+    fx.repo
+        .create_admin_session(&AdminSession {
+            token: "tok-stale-admin".into(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + Duration::hours(1),
+            ip_address: None,
+            actor_id: Some("console_user:demoted".into()),
+            actor_label: Some("demoted".into()),
+            actor_role: Some("admin".into()),
+        })
+        .await
+        .unwrap();
+    for t in [token.as_str(), "tok-stale-admin"] {
+        assert_eq!(
+            request(&fx, "GET", "/settings/console-users", t).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+/// get_console_access reads role, status, set and every grant together.
+#[tokio::test]
+async fn console_access_reads_the_whole_account_in_one_statement() {
+    let fx = fixture().await;
+    scoped_desk_tech(&fx).await;
+    fx.repo
+        .set_console_authz(
+            "desk-tech",
+            &ConsoleAuthz {
+                permission_set_id: Some("ps-desk".into()),
+                include_unscoped: true,
+                sites: vec!["org-b".into(), "org-a".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let access = fx
+        .repo
+        .get_console_access("desk-tech")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(access.role, ConsoleRole::Technician);
+    assert_eq!(access.status, ConsoleUserStatus::Active);
+    assert_eq!(access.authz.permission_set_id.as_deref(), Some("ps-desk"));
+    assert!(access.authz.include_unscoped);
+    assert_eq!(access.authz.sites, vec!["org-a", "org-b"]);
+    // No grants: one row, no sites (district-wide).
+    user_with_session(&fx, "wide", ConsoleRole::Technician).await;
+    let wide = fx.repo.get_console_access("wide").await.unwrap().unwrap();
+    assert!(wide.authz.sites.is_empty());
+    assert_eq!(
+        fx.repo.get_console_authz("wide").await.unwrap(),
+        Some(wide.authz)
+    );
+    assert!(fx
+        .repo
+        .get_console_access("nobody")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Regression: the access page rendered an unreadable grant as the default
+/// (district-wide, role preset), so saving the form as shown widened a
+/// site-scoped account. It refuses to render instead.
+#[tokio::test]
+async fn the_access_page_refuses_to_render_an_unreadable_grant() {
+    let fx = fixture().await;
+    scoped_desk_tech(&fx).await;
+    // The open console (no password) skips session resolution, so the
+    // request reaches the handler with the flaky store behind it.
+    let state = Arc::new(
+        crate::tests::wire_all(fx.repo.clone(), crate::tests::default_config())
+            .with_permission_sets(Arc::new(FlakySets {
+                inner: fx.repo.clone(),
+                access_fails: true,
+                set_read: SetRead::Real,
+            })),
+    );
+    let res = router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/settings/console-users/desk-tech/access")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+fn scoped(schools: &[&str], pool: bool) -> Principal {
+    let mut p = Principal::unrestricted(chalk_core::models::console_user::Actor::shared_admin());
+    p.scope = SiteScope::Schools {
+        schools: schools.iter().map(|s| s.to_string()).collect(),
+        include_unscoped: pool,
+    };
+    p
+}
+
+/// The event-log boundary is the asset boundary, stated once: every granted
+/// school at once, the pool exactly with its grant, intersection with a
+/// caller's own list, an impossible id for an empty result, and nothing at
+/// all for the district.
+#[test]
+fn the_event_boundary_is_the_asset_boundary() {
+    use chalk_core::models::asset::{AssetEventFilter, AssetFilter};
+    let tech = scoped(&["org-a", "org-c"], true);
+    let events = tech.scope_event_filter(AssetEventFilter::default());
+    assert_eq!(events.school_org_sourced_ids, ["org-a", "org-c"]);
+    assert!(events.include_unscoped_school);
+    let assets = tech.scope_asset_filter(AssetFilter::default());
+    assert_eq!(assets.school_org_sourced_ids, events.school_org_sourced_ids);
+    assert_eq!(
+        assets.include_unscoped_school,
+        events.include_unscoped_school
+    );
+
+    let narrowed = tech.scope_event_filter(AssetEventFilter {
+        school_org_sourced_ids: vec!["org-c".into(), "org-b".into()],
+        ..Default::default()
+    });
+    assert_eq!(narrowed.school_org_sourced_ids, ["org-c"], "intersection");
+
+    let nobody = scoped(&[], false).scope_event_filter(AssetEventFilter::default());
+    assert_eq!(nobody.school_org_sourced_ids.len(), 1);
+    assert!(nobody.school_org_sourced_ids[0].starts_with('\u{0}'));
+    assert!(!nobody.include_unscoped_school);
+
+    let district = Principal::unrestricted(chalk_core::models::console_user::Actor::shared_admin())
+        .scope_event_filter(AssetEventFilter::default());
+    assert!(district.school_org_sourced_ids.is_empty(), "no boundary");
+}
+
+/// One audit-kind mapping for every page that writes an audit row.
+#[test]
+fn console_actor_kind_maps_admins_and_everyone_else() {
+    use chalk_core::models::asset::ActorKind;
+    use chalk_core::models::console_user::Actor;
+    for role in ConsoleRole::ALL {
+        let actor = Actor {
+            id: "console_user:x".into(),
+            label: "X".into(),
+            role: *role,
+        };
+        let want = if *role == ConsoleRole::Admin {
+            ActorKind::Admin
+        } else {
+            ActorKind::Technician
+        };
+        assert_eq!(console_actor_kind(&actor), want, "{role:?}");
+    }
+    assert_eq!(console_actor_kind(&Actor::shared_admin()), ActorKind::Admin);
 }

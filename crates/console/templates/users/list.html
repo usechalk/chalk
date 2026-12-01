@@ -21,13 +21,9 @@
                 hx-swap="outerHTML"
                 hx-include="[name='q']">
             <option value="">All Roles</option>
-            <option value="student" {% if role_filter == "student" %}selected{% endif %}>Student</option>
-            <option value="teacher" {% if role_filter == "teacher" %}selected{% endif %}>Teacher</option>
-            <option value="administrator" {% if role_filter == "administrator" %}selected{% endif %}>Administrator</option>
-            <option value="aide" {% if role_filter == "aide" %}selected{% endif %}>Aide</option>
-            <option value="guardian" {% if role_filter == "guardian" %}selected{% endif %}>Guardian</option>
-            <option value="parent" {% if role_filter == "parent" %}selected{% endif %}>Parent</option>
-            <option value="proctor" {% if role_filter == "proctor" %}selected{% endif %}>Proctor</option>
+            {% for role in roles %}
+            <option value="{{ role.as_str() }}" {% if role_filter == role.as_str() %}selected{% endif %}>{{ role.label() }}</option>
+            {% endfor %}
         </select>
     </div>
 </form>

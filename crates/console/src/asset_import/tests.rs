@@ -447,3 +447,192 @@ async fn an_unrestricted_plan_refuses_nothing() {
     assert!(body.contains("adds 2 devices"));
     assert!(!body.contains("could not be used"));
 }
+
+// ---------------------------------------------------------------------------
+// The site boundary (GP-2)
+// ---------------------------------------------------------------------------
+
+fn alpha_only(pool: bool) -> crate::authz::Principal {
+    let mut p = crate::authz::Principal::unrestricted(
+        chalk_core::models::console_user::Actor::shared_admin(),
+    );
+    p.scope = chalk_core::models::site_scope::SiteScope::Schools {
+        schools: vec!["org-a".into()],
+        include_unscoped: pool,
+    };
+    p
+}
+
+/// Alpha and Beta, so a device can sit at either (the school column is a
+/// foreign key into `orgs`).
+async fn two_schools(f: &Fx) {
+    use chalk_core::db::repository::OrgRepository;
+    for (sid, name) in [("org-a", "Alpha High"), ("org-b", "Beta Middle")] {
+        f.repo
+            .upsert_org(&chalk_core::models::org::Org {
+                sourced_id: sid.into(),
+                status: chalk_core::models::common::Status::Active,
+                date_last_modified: chrono::Utc::now(),
+                metadata: None,
+                name: name.into(),
+                org_type: chalk_core::models::common::OrgType::School,
+                identifier: None,
+                parent: None,
+                children: vec![],
+            })
+            .await
+            .unwrap();
+    }
+}
+
+async fn device_at(f: &Fx, id: &str, school: Option<&str>) {
+    let mut a = Asset::new(id);
+    a.serial_number = Some(format!("SN-{id}"));
+    a.school_org_sourced_id = school.map(str::to_string);
+    f.repo.create_asset(&a).await.unwrap();
+}
+
+/// The one rule both checks use: a device is inside when its school is; a
+/// new device (a CSV places it at no school) only with the pool grant.
+#[test]
+fn the_target_rule_is_the_school_rule() {
+    let mut at_a = Asset::new("a");
+    at_a.school_org_sourced_id = Some("org-a".into());
+    let mut at_b = Asset::new("b");
+    at_b.school_org_sourced_id = Some("org-b".into());
+    let pooled = Asset::new("p");
+
+    let p = alpha_only(false);
+    assert!(target_in_boundary(&p, Some(&at_a)));
+    assert!(!target_in_boundary(&p, Some(&at_b)));
+    assert!(!target_in_boundary(&p, Some(&pooled)));
+    assert!(!target_in_boundary(&p, None), "a create needs the pool");
+    let p = alpha_only(true);
+    assert!(target_in_boundary(&p, None));
+    assert!(target_in_boundary(&p, Some(&pooled)));
+    assert!(!target_in_boundary(&p, Some(&at_b)));
+}
+
+/// The race the plan re-check closes: the per-row check saw the device at the
+/// operator's school, the device moved before the planner read it, and the
+/// plan targeted a device outside the boundary. Planned, then moved, the
+/// re-check must say so.
+#[tokio::test]
+async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_check() {
+    let f = fixture().await;
+    two_schools(&f).await;
+    device_at(&f, "a", Some("org-a")).await;
+    let assets = f.state.assets.clone().unwrap();
+    let sets = f.state.change_sets.clone().unwrap();
+    let (rows, errors) = asset_csv::parse(b"serial_number,status\nSN-a,repair\n");
+    let plan = plan_csv_import(&assets, &sets, &rows, &errors, "test")
+        .await
+        .unwrap();
+
+    let p = alpha_only(false);
+    assert!(
+        !set_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+            .await
+            .unwrap()
+    );
+
+    let mut moved = f.repo.get_asset("a").await.unwrap().unwrap();
+    moved.school_org_sourced_id = Some("org-b".into());
+    f.repo.upsert_asset(&moved).await.unwrap();
+    assert!(
+        set_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+            .await
+            .unwrap(),
+        "the plan now targets another school's device"
+    );
+
+    // A create is outside without the pool and inside with it.
+    let (rows, errors) = asset_csv::parse(b"serial_number,status\nSN-new,storage\n");
+    let plan = plan_csv_import(&assets, &sets, &rows, &errors, "test")
+        .await
+        .unwrap();
+    assert!(set_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+        .await
+        .unwrap());
+    assert!(
+        !set_leaves_boundary(&assets, &sets, &alpha_only(true), &plan.change_set_id)
+            .await
+            .unwrap()
+    );
+}
+
+/// Through the real router as a building technician: rows about another
+/// school's device, or creating one without the pool grant, are refused by
+/// line; the row about their own device is planned.
+#[tokio::test]
+async fn a_scoped_upload_refuses_other_schools_devices_by_line() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    for (id, school) in [("a", "org-a"), ("b", "org-b")] {
+        let mut a = Asset::new(id);
+        a.serial_number = Some(format!("SN-{id}"));
+        a.school_org_sourced_id = Some(school.into());
+        repo.create_asset(&a).await.unwrap();
+    }
+    let tech = crate::physical::tests::scoped_session(&repo, "alpha-tech", &["org-a"], false).await;
+
+    let csrf = crate::csrf::generate_csrf_token();
+    let boundary = "----ChalkTestBoundary";
+    let body = multipart_body(
+        boundary,
+        &csrf,
+        "devices.csv",
+        b"serial_number,status\nSN-a,repair\nSN-b,repair\nSN-new,storage\n",
+    );
+    let response = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(IMPORT_PATH)
+                .header("cookie", format!("chalk_session={tech}; chalk_csrf={csrf}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()["location"].to_str().unwrap().to_string();
+    assert!(
+        location.starts_with(crate::preview::PREVIEW_PATH),
+        "landed on {location}"
+    );
+    let id = location.rsplit('/').next().unwrap();
+    let set = repo.get_change_set(id).await.unwrap().unwrap();
+    let rejected = set.summary["rejectedRows"].as_array().unwrap();
+    let lines: Vec<i64> = rejected
+        .iter()
+        .map(|r| r["line"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![3, 4],
+        "the other school's device and the create"
+    );
+    assert_eq!(set.summary["updatedCount"], 1, "only their own device");
+    assert_eq!(
+        set.created_by, "alpha-tech",
+        "the plan records the person who uploaded it, not a shared label"
+    );
+    assert_eq!(
+        repo.get_asset("b").await.unwrap().unwrap().status,
+        AssetStatus::Active,
+        "and nothing was written"
+    );
+}
+
+/// The new error code reads as words, like every other one.
+#[test]
+fn the_moved_device_code_has_words() {
+    let q = ErrQuery {
+        err: "changed".into(),
+    };
+    assert!(q.message().contains("Upload it again"));
+}

@@ -132,8 +132,9 @@ impl InboundEmailParser for PostmarkInbound {
             subject: p.subject.clone(),
             body: text,
             authentication: postmark_authentication(
+                &p.from,
                 &header("Received-SPF"),
-                &header("DKIM-Signature"),
+                &header("X-Spam-Tests"),
             ),
             automatic,
             attachments: p
@@ -153,18 +154,67 @@ impl InboundEmailParser for PostmarkInbound {
     }
 }
 
-/// SPF or DKIM, either is enough.
+/// Whether the `From:` domain authenticated: SPF or DKIM, either is enough,
+/// but each only when it vouches for the **From domain** (DMARC alignment).
 ///
 /// A forwarded message frequently fails SPF while keeping a valid DKIM
 /// signature, and requiring both would leave anybody whose mail passes through
 /// a forwarder permanently unattributed.
-fn postmark_authentication(received_spf: &str, dkim: &str) -> Authentication {
-    let spf_passed = received_spf.trim().to_ascii_lowercase().starts_with("pass");
-    if spf_passed || !dkim.trim().is_empty() {
+///
+/// Neither check, unaligned, says anything about `From:`. SPF authenticates
+/// the envelope sender, which an attacker sets to their own SPF-passing domain
+/// while writing the superintendent into `From:`; so an SPF pass counts only
+/// when Postmark's `envelope-from=` is in the From domain. And a
+/// `DKIM-Signature` header is not a verification at all — anybody can add one
+/// to a forged message — so DKIM counts only when Postmark's own check reports
+/// `DKIM_VALID_AU` (a valid signature *from the author's domain*) in
+/// `X-Spam-Tests`. Both used to pass on far less: any SPF pass, or the mere
+/// presence of a signature header.
+///
+/// Postmark prepends its trace headers, so the first `Received-SPF` and
+/// `X-Spam-Tests` are its own; a copy the sender planted further down is
+/// never the one read.
+pub fn postmark_authentication(from: &str, received_spf: &str, spam_tests: &str) -> Authentication {
+    let Some(from_domain) = crate::email::email_domain(&crate::email::address_from_header(from))
+        .filter(|d| !d.is_empty())
+    else {
+        return Authentication::Unverified;
+    };
+    let spf_aligned = received_spf.trim().to_ascii_lowercase().starts_with("pass")
+        && spf_envelope_domain(received_spf).is_some_and(|d| domains_aligned(&d, &from_domain));
+    let dkim_aligned = spam_tests
+        .split([',', ' ', '\t'])
+        .any(|t| t.trim().eq_ignore_ascii_case(DKIM_ALIGNED_TEST));
+    if spf_aligned || dkim_aligned {
         Authentication::Passed
     } else {
         Authentication::Unverified
     }
+}
+
+/// SpamAssassin's name for "a valid DKIM signature from the author's (From)
+/// domain", which Postmark reports in `X-Spam-Tests`.
+pub const DKIM_ALIGNED_TEST: &str = "DKIM_VALID_AU";
+
+/// The domain of `envelope-from=` in a `Received-SPF` value, lowercased.
+fn spf_envelope_domain(received_spf: &str) -> Option<String> {
+    let lower = received_spf.to_ascii_lowercase();
+    let start = lower.find("envelope-from=")? + "envelope-from=".len();
+    let value: String = lower[start..]
+        .chars()
+        .take_while(|c| !matches!(c, ';' | ' ' | '\t'))
+        .collect();
+    crate::email::email_domain(value.trim_matches(['<', '>', '"'])).filter(|d| !d.is_empty())
+}
+
+/// Relaxed alignment: the same domain, or one a subdomain of the other at a
+/// label boundary (`bounces.district.org` vouches for `district.org`;
+/// `district.org.evil.example` vouches for nothing of the district's).
+pub fn domains_aligned(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}")))
 }
 
 // ---------------------------------------------------------------------------

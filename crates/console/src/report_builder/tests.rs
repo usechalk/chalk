@@ -200,3 +200,114 @@ async fn a_junk_is_refused_and_delete_deletes() {
     assert!(loc.contains("notice=deleted"));
     assert!(f.repo.list_asset_reports().await.unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// What a saved report stores, and who sees which numbers
+// ---------------------------------------------------------------------------
+
+/// The saved query is the inventory's canonical filter for what the form
+/// asked, so the stored string, the summary and the drill-down all describe
+/// the filter that runs. A junk status narrows nothing and is not stored.
+#[test]
+fn a_saved_query_is_the_canonical_filter() {
+    let form = NewReportForm {
+        status: " repair ".into(),
+        school: "org-a".into(),
+        source: "not-a-source".into(),
+        q: "cart 3".into(),
+        ..Default::default()
+    };
+    assert_eq!(saved_query(&form), "status=repair&school=org-a&q=cart+3");
+    let junk = NewReportForm {
+        status: "exploded".into(),
+        ..Default::default()
+    };
+    assert_eq!(saved_query(&junk), "", "a filter that narrows nothing");
+}
+
+/// A building technician runs and exports a shared report over their own
+/// schools only, and is offered only those schools when building one.
+#[tokio::test]
+async fn a_scoped_principal_runs_reports_over_their_schools() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    for (id, school) in [("d-a", "org-a"), ("d-b", "org-b"), ("d-b2", "org-b")] {
+        let mut a = Asset::new(id);
+        a.school_org_sourced_id = Some(school.into());
+        a.status = AssetStatus::Repair;
+        repo.create_asset(&a).await.unwrap();
+    }
+    repo.create_asset_report(&AssetReport {
+        id: "rep-1".into(),
+        name: "Repairs by school".into(),
+        query: "status=repair".into(),
+        group_by: ReportDimension::School,
+        actor: "test".into(),
+        created_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    let tech = crate::physical::tests::scoped_session(&repo, "alpha-tech", &["org-a"], false).await;
+    let run = |uri: &'static str| {
+        let (state, tech) = (state.clone(), tech.clone());
+        async move { crate::physical::tests::as_session(state, "GET", uri, &tech, "").await }
+    };
+
+    let (status, _, html) = run("/devices/reports/custom/rep-1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Alpha High"));
+    assert!(
+        !html.contains("Beta Middle"),
+        "another school's bucket leaked"
+    );
+    assert!(html.contains("1 devices") || html.contains("1 device"));
+
+    let (_, _, csv) = run("/devices/reports/custom/rep-1/export.csv").await;
+    assert_eq!(csv, "group,count\n\"Alpha High\",1\n");
+
+    let (_, _, html) = run("/devices/reports/custom").await;
+    assert!(html.contains("Alpha High"));
+    assert!(
+        !html.contains("Beta Middle"),
+        "only their schools in the picker"
+    );
+}
+
+/// A school name the SIS sent that starts like a formula opens as text in
+/// the report's CSV, the same rule the device export follows.
+#[tokio::test]
+async fn a_report_csv_cell_never_opens_as_a_formula() {
+    let f = fixture().await;
+    f.repo
+        .upsert_org(&Org {
+            sourced_id: "org-x".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: "=HYPERLINK(\"https://evil.example\")".into(),
+            org_type: OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+    let mut a = Asset::new("dx");
+    a.school_org_sourced_id = Some("org-x".into());
+    f.repo.create_asset(&a).await.unwrap();
+    f.repo
+        .create_asset_report(&AssetReport {
+            id: "rep-x".into(),
+            name: "By school".into(),
+            query: String::new(),
+            group_by: ReportDimension::School,
+            actor: "test".into(),
+            created_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let (_, csv) = get(f.state.clone(), "/devices/reports/custom/rep-x/export.csv").await;
+    assert!(
+        csv.contains("\"'=HYPERLINK(\"\"https://evil.example\"\")\",1"),
+        "{csv}"
+    );
+}

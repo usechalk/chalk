@@ -1,7 +1,11 @@
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::http::HeaderValue;
+use axum::Router;
 use chalk_core::config::{ChalkConfig, DatabaseDriver};
 use chalk_core::db::postgres::PostgresRepository;
 use chalk_core::db::repository::ChalkRepository;
@@ -14,6 +18,7 @@ use chalk_idp::oidc::{oidc_router, OidcState};
 use chalk_idp::routes::{router as idp_router, IdpState};
 use chrono::Utc;
 use tokio::net::TcpListener;
+use tower::ServiceExt;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{info, warn};
 
@@ -69,8 +74,15 @@ fn assert_the_console_is_not_wide_open(config: &ChalkConfig) -> anyhow::Result<(
     );
 }
 
+/// How long a supervisor waits before restarting a background task that
+/// ended, so one that dies at once does not spin.
+const RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Run the `serve` command: start the admin console web server.
-pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
+///
+/// `shutdown` is installed by `main` before anything else happens (see
+/// [`ShutdownSignals`]); the server drains and returns when it fires.
+pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> anyhow::Result<()> {
     let config = ChalkConfig::load(Path::new(config_path))?;
     config.validate()?;
     assert_the_console_is_not_wide_open(&config)?;
@@ -290,7 +302,7 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     // behaviour: settings pages say "not configured" and TOML remains the only
     // source. That is a degraded mode, not a failure, so it warns rather than
     // refusing to start a server that otherwise works.
-    let key_path = std::path::Path::new(&config.chalk.data_dir).join("chalk.key");
+    let key_path = super::init::master_key_path(&config);
     let sealing: Option<Arc<dyn chalk_core::db::repository::TenantConfigRepo>> =
         match chalk_core::db::sealing::SealingConfigRepo::load_key(&key_path) {
             Ok(master_key) => {
@@ -384,7 +396,22 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
         state = state.with_console_sso(sso.clone());
         info!("Console SSO via the local IdP is available on the login page");
     }
+    // Every SSO-partner change the console makes (and every settings save)
+    // calls this hook; the IdP routes are rebuilt on the next request.
+    let partner_changes = Arc::new(AtomicU64::new(0));
+    let changes = partner_changes.clone();
+    state = state.with_sso_invalidator(
+        String::new(),
+        Arc::new(move |_tenant: &str| {
+            changes.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
     let state = Arc::new(state);
+
+    // One stop request for every background task, sent when the shutdown
+    // signal arrives: supervisors stop restarting, and the job worker
+    // finishes the job in hand and claims no other (see `Drain`).
+    let mut drain = Drain::new();
 
     // The daily fleet digest (GP-5): one email a day to [chalk] alerts_email
     // when daily_digest is on. A plain 24-hour loop rather than a job row —
@@ -392,11 +419,14 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     // price for zero new machinery.
     if config.chalk.daily_digest {
         let digest_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
-                if chalk_console::dashboard::send_digest(&digest_state).await {
-                    tracing::info!("fleet digest sent");
+        supervise("fleet_digest", RESTART_DELAY, drain.stop(), move || {
+            let digest_state = digest_state.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+                    if chalk_console::dashboard::send_digest(&digest_state).await {
+                        tracing::info!("fleet digest sent");
+                    }
                 }
             }
         });
@@ -416,25 +446,41 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
         || config.mdm.intune.is_configured()
         || config.mdm.jamf.is_configured()
     {
-        let runner = crate::jobs::build_runner(
-            config.clone(),
-            jobs_repo,
-            (
-                assets_for_jobs,
-                events_for_jobs,
-                state_for_jobs,
-                roster_for_jobs,
-            ),
-            sealing_for_jobs,
-            change_sets_for_jobs,
-        );
-        tokio::spawn(runner.run_forever());
+        let config = config.clone();
+        let stop = drain.stop();
+        // Rebuilt on every (re)start: `run_until` consumes the runner. Its
+        // supervisor is awaited on shutdown, so a running job is finished
+        // and settled instead of cancelled with its lease held.
+        let worker = supervise("job_worker", RESTART_DELAY, drain.stop(), move || {
+            crate::jobs::build_runner(
+                config.clone(),
+                jobs_repo.clone(),
+                (
+                    assets_for_jobs.clone(),
+                    events_for_jobs.clone(),
+                    state_for_jobs.clone(),
+                    roster_for_jobs.clone(),
+                ),
+                sealing_for_jobs.clone(),
+                change_sets_for_jobs.clone(),
+            )
+            .run_until(stop.clone().requested())
+        });
+        drain.wait_for("job_worker", worker);
         info!("Background job worker started");
     } else {
         info!("Device sync disabled — background job worker not started");
     }
 
-    let mut app = chalk_console::router(state);
+    // The webhook retry worker. Without it a delivery whose first attempt
+    // failed sat in `retrying` until someone ran `chalk webhook
+    // retry-pending` by hand, although the partner docs promise automatic
+    // retries. Claims make it safe beside that command.
+    let retry_repo = repo.clone();
+    supervise("webhook_retry", RESTART_DELAY, drain.stop(), move || {
+        webhook_retry_loop(retry_repo.clone())
+    });
+    info!("Webhook retry worker started");
 
     // Serving SAML, OIDC, the launcher portal and the Clever/ClassLink compat
     // endpoints is Chalk acting as an identity provider *for the rest of the
@@ -445,147 +491,21 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     if !config.modules.roster_sso && config.idp.enabled {
         info!("IDP configured but the roster/SSO module is off — not mounting it");
     }
-    if config.modules.roster_sso && config.idp.enabled {
-        // Resolve SSO partners from all sources
-        let mut partners = resolve_sso_partners(&config, repo.as_ref()).await;
-        info!("Loaded {} SSO partners", partners.len());
-
-        // First-party console SSO client (SS-6): register the per-boot
-        // partner computed before the state was built, so the IdP and the
-        // console agree on the secret.
-        if let Some(sso) = &console_sso {
-            partners.push(chalk_core::models::sso::SsoPartner {
-                id: "chalk-console".to_string(),
-                name: "Chalk Console".to_string(),
-                logo_url: None,
-                protocol: chalk_core::models::sso::SsoProtocol::Oidc,
-                enabled: true,
-                source: chalk_core::models::sso::SsoPartnerSource::Toml,
-                tenant_id: None,
-                roles: Vec::new(),
-                audience: None,
-                saml_entity_id: None,
-                saml_acs_url: None,
-                oidc_client_id: Some(sso.client_id.clone()),
-                oidc_client_secret: Some(sso.client_secret.clone()),
-                oidc_redirect_uris: vec![sso.redirect_uri.clone()],
-                launch_url: None,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            });
-            info!("Console SSO client registered against the local IdP");
-        }
-
-        // Load signing key from disk
-        let signing_key = load_signing_key(&config);
-        let signing_cert = load_signing_cert(&config);
-
-        let idp_state = Arc::new(IdpState::new(
-            repo.clone(),
-            config.clone(),
-            partners.clone(),
-            signing_key.clone(),
-            signing_cert.clone(),
-        ));
-        app = app.nest("/idp", idp_router(idp_state));
-        info!("IDP routes mounted at /idp");
-
-        // Mount OIDC provider if we have a signing key
-        if let Some(ref key) = signing_key {
-            let public_url = config
-                .chalk
-                .public_url
-                .clone()
-                .unwrap_or_else(|| "https://chalk.local".to_string());
-            let oidc_state = Arc::new(OidcState::new(
-                repo.clone(),
-                partners.clone(),
-                key.clone(),
-                public_url,
-            ));
-            app = app.nest("/idp/oidc", oidc_router(oidc_state));
-            info!("OIDC provider mounted at /idp/oidc");
-        }
-
-        // Mount Clever-compatible routes at root level
-        let has_clever_partners = partners
-            .iter()
-            .any(|p| p.protocol == SsoProtocol::CleverCompat && p.enabled);
-        if has_clever_partners {
-            if let Some(ref key) = signing_key {
-                let public_url = config
-                    .chalk
-                    .public_url
-                    .clone()
-                    .unwrap_or_else(|| "https://chalk.local".to_string());
-
-                let district_id = config.chalk.instance_name.replace(' ', "-").to_lowercase();
-                let clever_state = Arc::new(CleverCompatState::new(
-                    repo.clone(),
-                    partners
-                        .iter()
-                        .filter(|p| p.protocol == SsoProtocol::CleverCompat)
-                        .cloned()
-                        .collect(),
-                    key.clone(),
-                    public_url.clone(),
-                    district_id,
-                    config.chalk.instance_name.clone(),
-                ));
-                app = app.merge(clever_compat_router(clever_state));
-                info!("Clever-compatible SSO routes mounted");
-            } else {
-                warn!("Clever-compatible partners configured but no signing key available");
-            }
-        }
-
-        // Mount ClassLink-compatible routes at root level
-        let has_classlink_partners = partners
-            .iter()
-            .any(|p| p.protocol == SsoProtocol::ClassLinkCompat && p.enabled);
-        if has_classlink_partners {
-            if let Some(ref key) = signing_key {
-                let public_url = config
-                    .chalk
-                    .public_url
-                    .clone()
-                    .unwrap_or_else(|| "https://chalk.local".to_string());
-                let classlink_state = Arc::new(ClassLinkCompatState::new(
-                    repo.clone(),
-                    partners
-                        .iter()
-                        .filter(|p| p.protocol == SsoProtocol::ClassLinkCompat)
-                        .cloned()
-                        .collect(),
-                    key.clone(),
-                    public_url,
-                ));
-                app = app.merge(classlink_compat_router(classlink_state));
-                info!("ClassLink-compatible SSO routes mounted");
-            } else {
-                warn!("ClassLink-compatible partners configured but no signing key available");
-            }
-        }
-
-        // Mount portal at /portal (student-friendly URL)
-        let portal_state = Arc::new(IdpState::new(
-            repo.clone(),
-            config.clone(),
-            partners,
-            signing_key,
-            signing_cert,
-        ));
-        app = app.nest("/portal", chalk_idp::portal::portal_router(portal_state));
-        info!("Student portal mounted at /portal");
-
-        // Log deprecation notice for legacy [idp.google] config
-        if config.idp.google.is_some() {
-            warn!(
-                "The [idp.google] config section is deprecated. \
-                 Consider migrating to [[sso_partners]] format for Google SSO."
-            );
-        }
+    let idp = IdpRoutes {
+        config: config.clone(),
+        repo: repo.clone(),
+        console_sso: console_sso.clone(),
+        signing_key: load_signing_key(&config),
+        signing_cert: load_signing_cert(&config),
+    };
+    if idp.mounted() && config.idp.google.is_some() {
+        warn!(
+            "The [idp.google] config section is deprecated. \
+             Consider migrating to [[sso_partners]] format for Google SSO."
+        );
     }
+    let app = Arc::new(LiveApp::new(chalk_console::router(state), idp, partner_changes).await)
+        .into_router();
 
     // Add security headers
     let app = app
@@ -603,17 +523,389 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
         ));
 
     let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr).await?;
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            // The workers are already running: a job claimed before the bind
+            // failed is finished, not cut off, before the error exits.
+            drain.finish().await;
+            return Err(e.into());
+        }
+    };
 
     println!("Chalk admin console listening on http://{}", addr);
     info!("Starting server on {}", addr);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let stopper = drain.stopper();
+    let served = axum::serve(listener, with_peer_addresses(app))
+        .with_graceful_shutdown(async move {
+            let name = shutdown.wait().await;
+            info!("Received {name}, shutting down");
+            // Stop claiming jobs now, while in-flight requests drain.
+            stopper.request();
+        })
+        .await;
+    // Requests are drained; wait for the job in hand before exiting.
+    drain.finish().await;
+    served?;
 
     info!("Server shut down gracefully");
     Ok(())
+}
+
+/// The service `axum::serve` runs: the app, with each connection's peer
+/// address attached as `ConnectInfo<SocketAddr>`.
+///
+/// Without it no handler could see the peer, so the console's login limiter
+/// (`rate_limit_key`) fell back to the rightmost `X-Forwarded-For` entry,
+/// which the client writes itself when nothing sits in front of Chalk:
+/// a script could put a fresh address on every attempt and never run out
+/// of tries. With the peer known, a client that connects directly is charged
+/// to its own address whatever its headers say.
+fn with_peer_addresses(app: Router) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
+    app.into_make_service_with_connect_info::<SocketAddr>()
+}
+
+/// A stop request shared by every background task. Cheap to clone; once
+/// sent it stays sent.
+#[derive(Clone)]
+struct StopRequest(tokio::sync::watch::Receiver<bool>);
+
+impl StopRequest {
+    fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolve once the stop has been requested (at once if it already was).
+    async fn requested(mut self) {
+        // An error means the sender is gone: nothing can ask any more, so
+        // treat it as asked.
+        let _ = self.0.wait_for(|stop| *stop).await;
+    }
+}
+
+/// Sends the stop request.
+struct Stopper(tokio::sync::watch::Sender<bool>);
+
+impl Stopper {
+    fn request(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Graceful shutdown of the background tasks.
+///
+/// Every supervisor stops restarting its task once the stop is requested.
+/// The tasks registered with [`wait_for`](Self::wait_for) (the job worker)
+/// are also awaited: `JobRunner::run_until` finishes the job in hand and
+/// claims no other, so shutdown no longer cancels a job mid-run, leaving its
+/// lease for the next start's sweep to fail. The rest (webhook retries, the
+/// digest) are cancelled where they stand when the runtime drops; their
+/// work is retried from durable state.
+struct Drain {
+    stopper: Arc<Stopper>,
+    stop: StopRequest,
+    awaited: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+}
+
+impl Drain {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            stopper: Arc::new(Stopper(tx)),
+            stop: StopRequest(rx),
+            awaited: Vec::new(),
+        }
+    }
+
+    /// The stop request, for a supervisor or a task to watch.
+    fn stop(&self) -> StopRequest {
+        self.stop.clone()
+    }
+
+    /// What the shutdown signal handler calls to request the stop.
+    fn stopper(&self) -> Arc<Stopper> {
+        self.stopper.clone()
+    }
+
+    /// Await this supervisor before exiting.
+    fn wait_for(&mut self, name: &'static str, task: tokio::task::JoinHandle<()>) {
+        self.awaited.push((name, task));
+    }
+
+    /// Request the stop (if the signal handler has not already) and wait for
+    /// every awaited task to return.
+    async fn finish(self) {
+        self.stopper.request();
+        for (name, task) in self.awaited {
+            info!("Waiting for {name} to finish its current work");
+            if let Err(e) = task.await {
+                warn!("{name} did not stop cleanly: {e}");
+            }
+        }
+    }
+}
+
+/// Everything the IdP's routes are built from, besides the partner list.
+struct IdpRoutes {
+    config: ChalkConfig,
+    repo: Arc<dyn ChalkRepository>,
+    console_sso: Option<Arc<chalk_console::ConsoleSso>>,
+    signing_key: Option<Vec<u8>>,
+    signing_cert: Option<String>,
+}
+
+impl IdpRoutes {
+    /// Whether this install serves the IdP at all.
+    fn mounted(&self) -> bool {
+        self.config.modules.roster_sso && self.config.idp.enabled
+    }
+
+    /// The SSO partners as they are now: TOML, database, legacy Google, and
+    /// the per-boot console client (SS-6), whose secret lives only in this
+    /// process so the IdP and the console agree on it.
+    async fn partners(&self) -> Vec<SsoPartner> {
+        let mut partners = resolve_sso_partners(&self.config, self.repo.as_ref()).await;
+        if let Some(sso) = &self.console_sso {
+            partners.push(SsoPartner {
+                id: "chalk-console".to_string(),
+                name: "Chalk Console".to_string(),
+                logo_url: None,
+                protocol: SsoProtocol::Oidc,
+                enabled: true,
+                source: SsoPartnerSource::Toml,
+                tenant_id: None,
+                roles: Vec::new(),
+                audience: None,
+                saml_entity_id: None,
+                saml_acs_url: None,
+                oidc_client_id: Some(sso.client_id.clone()),
+                oidc_client_secret: Some(sso.client_secret.clone()),
+                oidc_redirect_uris: vec![sso.redirect_uri.clone()],
+                launch_url: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            });
+        }
+        partners
+    }
+
+    /// SAML and the login pages at /idp, OIDC at /idp/oidc (with a signing
+    /// key), the Clever and ClassLink compat routes at the root (while an
+    /// enabled partner of that kind exists), and the portal at /portal.
+    async fn build(&self) -> Router {
+        if !self.mounted() {
+            return Router::new();
+        }
+        let partners = self.partners().await;
+        let (config, repo) = (&self.config, &self.repo);
+        let public_url = config
+            .chalk
+            .public_url
+            .clone()
+            .unwrap_or_else(|| "https://chalk.local".to_string());
+        let of_kind = |protocol: SsoProtocol| -> Vec<SsoPartner> {
+            partners
+                .iter()
+                .filter(|p| p.protocol == protocol)
+                .cloned()
+                .collect()
+        };
+        let any_enabled =
+            |protocol: SsoProtocol| partners.iter().any(|p| p.protocol == protocol && p.enabled);
+
+        let idp_state = Arc::new(IdpState::new(
+            repo.clone(),
+            config.clone(),
+            partners.clone(),
+            self.signing_key.clone(),
+            self.signing_cert.clone(),
+        ));
+        let mut app = Router::new().nest("/idp", idp_router(idp_state));
+
+        if let Some(key) = &self.signing_key {
+            let oidc_state = Arc::new(OidcState::new(
+                repo.clone(),
+                partners.clone(),
+                key.clone(),
+                public_url.clone(),
+            ));
+            app = app.nest("/idp/oidc", oidc_router(oidc_state));
+        }
+
+        if any_enabled(SsoProtocol::CleverCompat) {
+            match &self.signing_key {
+                Some(key) => {
+                    let clever_state = Arc::new(CleverCompatState::new(
+                        repo.clone(),
+                        of_kind(SsoProtocol::CleverCompat),
+                        key.clone(),
+                        public_url.clone(),
+                        config.chalk.instance_name.replace(' ', "-").to_lowercase(),
+                        config.chalk.instance_name.clone(),
+                    ));
+                    app = app.merge(clever_compat_router(clever_state));
+                }
+                None => warn!("Clever-compatible partners configured but no signing key available"),
+            }
+        }
+
+        if any_enabled(SsoProtocol::ClassLinkCompat) {
+            match &self.signing_key {
+                Some(key) => {
+                    let classlink_state = Arc::new(ClassLinkCompatState::new(
+                        repo.clone(),
+                        of_kind(SsoProtocol::ClassLinkCompat),
+                        key.clone(),
+                        public_url,
+                    ));
+                    app = app.merge(classlink_compat_router(classlink_state));
+                }
+                None => {
+                    warn!("ClassLink-compatible partners configured but no signing key available")
+                }
+            }
+        }
+
+        let partner_count = partners.len();
+        let portal_state = Arc::new(IdpState::new(
+            repo.clone(),
+            config.clone(),
+            partners,
+            self.signing_key.clone(),
+            self.signing_cert.clone(),
+        ));
+        info!("IdP routes built for {partner_count} SSO partner(s)");
+        app.nest("/portal", chalk_idp::portal::portal_router(portal_state))
+    }
+}
+
+/// The app every request is answered by, with the IdP's routes kept in step
+/// with the SSO partners.
+///
+/// They used to be built once, at boot. A partner added, edited, disabled
+/// or deleted in the console afterwards changed the portal at once (it reads
+/// the database) while SAML, OIDC, Clever and ClassLink kept answering from
+/// the boot-time list until a restart: a new app's sign-ins were refused, a
+/// disabled one kept working, and the Clever/ClassLink routes did not exist
+/// at all unless such a partner did at boot. Now each change the console
+/// makes bumps `changes` (the SSO invalidator hook, which the hosted runtime
+/// uses for the same purpose), and the next request rebuilds the routes
+/// before it is answered. A rebuild starts a fresh login throttle, as a
+/// hosted tenant's does.
+struct LiveApp {
+    console: Router,
+    idp: IdpRoutes,
+    changes: Arc<AtomicU64>,
+    current: tokio::sync::RwLock<(u64, Router)>,
+    rebuilding: tokio::sync::Mutex<()>,
+}
+
+impl LiveApp {
+    async fn new(console: Router, idp: IdpRoutes, changes: Arc<AtomicU64>) -> Self {
+        let seen = changes.load(Ordering::SeqCst);
+        let router = console.clone().merge(idp.build().await);
+        Self {
+            console,
+            idp,
+            changes,
+            current: tokio::sync::RwLock::new((seen, router)),
+            rebuilding: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The current app, if no partner changed since it was built.
+    async fn fresh(&self) -> Option<Router> {
+        let current = self.current.read().await;
+        (current.0 == self.changes.load(Ordering::SeqCst)).then(|| current.1.clone())
+    }
+
+    /// The app to answer a request with, rebuilt first if it is stale.
+    async fn router(&self) -> Router {
+        if let Some(router) = self.fresh().await {
+            return router;
+        }
+        let _one_rebuild_at_a_time = self.rebuilding.lock().await;
+        if let Some(router) = self.fresh().await {
+            return router;
+        }
+        // The change count is read BEFORE the partners are: a change that
+        // lands while they are being read leaves this build marked stale,
+        // so the next request builds again rather than losing the change.
+        let seen = self.changes.load(Ordering::SeqCst);
+        let router = self.console.clone().merge(self.idp.build().await);
+        *self.current.write().await = (seen, router.clone());
+        router
+    }
+
+    /// One router that hands each request to the current app.
+    fn into_router(self: Arc<Self>) -> Router {
+        Router::new().fallback_service(tower::service_fn(move |req: axum::extract::Request| {
+            let live = self.clone();
+            async move { live.router().await.oneshot(req).await }
+        }))
+    }
+}
+
+/// Keep a background task running for the life of the server.
+///
+/// Every long-running task `serve` starts goes through here. A bare
+/// `tokio::spawn` whose task panics (a handler bug, an `expect` on a bad
+/// row) or returns just ends: the panic lands in a `JoinHandle` nobody
+/// holds, and the job queue, webhook retries or digest stop until the next
+/// restart while the console keeps accepting work for them. The supervisor
+/// logs the death at error level and starts a fresh instance after `delay`.
+///
+/// It stops when `stop` is requested (a task that returns after that is
+/// done, not dead) or when the runtime shuts down and cancels it. The
+/// returned handle resolves when it has stopped.
+fn supervise<F, Fut>(
+    name: &'static str,
+    delay: std::time::Duration,
+    stop: StopRequest,
+    mut start: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            if stop.is_requested() {
+                return;
+            }
+            let ended = tokio::spawn(start()).await;
+            if stop.is_requested() {
+                return;
+            }
+            match ended {
+                Ok(()) => tracing::error!("background task {name} stopped; restarting it"),
+                Err(e) if e.is_panic() => {
+                    tracing::error!("background task {name} panicked; restarting it")
+                }
+                // Cancelled: the runtime is going down with the server.
+                Err(_) => return,
+            }
+            tokio::select! {
+                () = stop.clone().requested() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+    })
+}
+
+/// Drain the webhook retry queue forever, on the engine's poll interval. A
+/// failed pass (the database briefly unreachable) is logged and the loop
+/// carries on — the queue is durable, so the next pass picks up the rest.
+async fn webhook_retry_loop(repo: Arc<dyn ChalkRepository>) {
+    let engine = chalk_core::webhooks::delivery::WebhookDeliveryEngine::new();
+    let interval = engine.poll_interval();
+    loop {
+        if let Err(e) = engine.process_pending_retries(repo.as_ref()).await {
+            warn!("webhook retry pass failed: {e}");
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// Resolve SSO partners from TOML config, database, and legacy Google config.
@@ -772,11 +1064,67 @@ fn load_signing_cert(config: &ChalkConfig) -> Option<String> {
     }
 }
 
-async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("failed to install CTRL+C handler");
-    info!("Received shutdown signal");
+/// The signals that stop `serve` gracefully.
+///
+/// Only Ctrl-C used to be handled. SIGTERM is what `docker stop`, systemd
+/// and Kubernetes send, and in the image `chalk` is PID 1 (the entrypoint
+/// `exec`s it), where a signal with no handler is *ignored*: every
+/// `docker stop` waited out its timeout and ended in SIGKILL, cutting off
+/// in-flight requests instead of draining them.
+///
+/// `main` installs these before it does anything else for `serve`. They
+/// used to be installed after the listener bound, so a stop request during
+/// startup (migrations can take a while) was ignored the same way, and the
+/// server came up and ran until it was killed.
+pub(crate) struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    /// Names, as logged, of every signal that stops the server.
+    #[cfg(unix)]
+    const NAMES: [&'static str; 2] = ["SIGINT", "SIGTERM"];
+    #[cfg(not(unix))]
+    const NAMES: [&'static str; 1] = ["SIGINT"];
+
+    /// Install the handlers now. A signal delivered any time after this is
+    /// held until [`wait`](Self::wait) collects it.
+    pub(crate) fn install() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Ok(Self {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    /// Resolve when a shutdown signal arrives, naming it.
+    async fn wait(self) -> &'static str {
+        #[cfg(unix)]
+        {
+            let (mut interrupt, mut terminate) = (self.interrupt, self.terminate);
+            tokio::select! {
+                _ = interrupt.recv() => Self::NAMES[0],
+                _ = terminate.recv() => Self::NAMES[1],
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c()
+                .await
+                .expect("failed to install CTRL+C handler");
+            Self::NAMES[0]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -851,5 +1199,535 @@ mod tests {
             );
         }
         std::env::remove_var(ALLOW_UNAUTHENTICATED);
+    }
+
+    /// `docker stop` sends SIGTERM, and `chalk` is PID 1 in the image, so an
+    /// unhandled SIGTERM was ignored until the SIGKILL that follows it. Both
+    /// signals are held from `install` on, even before anyone waits: that is
+    /// what lets `main` install them before startup begins.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_signals_are_caught_from_install_on() {
+        for (flag, name) in [("-TERM", "SIGTERM"), ("-INT", "SIGINT")] {
+            let signals = ShutdownSignals::install().expect("install handlers");
+            let status = std::process::Command::new("kill")
+                .args([flag, &std::process::id().to_string()])
+                .status()
+                .expect("run kill");
+            assert!(status.success());
+            // Delivered before anyone waits, as during startup.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let caught = tokio::time::timeout(std::time::Duration::from_secs(5), signals.wait())
+                .await
+                .unwrap_or_else(|_| panic!("{name} must end the wait"));
+            assert_eq!(caught, name);
+        }
+    }
+
+    /// A background task that panicked or returned used to stay dead: the
+    /// queue it drained stopped until the next restart, with nothing but a
+    /// stderr line to say so.
+    #[tokio::test]
+    async fn a_supervised_task_is_restarted_after_it_panics_or_returns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let drain = Drain::new();
+        let _supervisor = supervise(
+            "test_task",
+            std::time::Duration::from_millis(10),
+            drain.stop(),
+            move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0 => panic!("first run panics"),
+                        1 => {} // second run returns
+                        _ => std::future::pending::<()>().await,
+                    }
+                }
+            },
+        );
+        for _ in 0..200 {
+            if starts.load(Ordering::SeqCst) >= 3 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the task was started {} time(s); it must come back after a panic and a return",
+            starts.load(Ordering::SeqCst)
+        );
+    }
+
+    /// Once the stop is requested a supervisor stops restarting its task and
+    /// its handle resolves, so shutdown can await it.
+    #[tokio::test]
+    async fn a_stopped_supervisor_does_not_restart_its_task() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let drain = Drain::new();
+        let supervisor = supervise(
+            "test_task",
+            std::time::Duration::from_millis(5),
+            drain.stop(),
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        );
+        while starts.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drain.stopper().request();
+        tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+            .await
+            .expect("the supervisor must stop once asked")
+            .unwrap();
+        let after = starts.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            after,
+            "no restart after stop"
+        );
+    }
+
+    /// Holds the job it is handed until released.
+    struct GatedHandler {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl chalk_core::jobs::JobHandler for GatedHandler {
+        fn kind(&self) -> chalk_core::models::job::JobKind {
+            chalk_core::models::job::JobKind::GoogleDeviceSync
+        }
+
+        async fn run(&self, _job: &chalk_core::models::job::Job) -> chalk_core::error::Result<()> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    /// Regression: the job worker had no stop hook, so shutdown cancelled a
+    /// running job; it kept its lease and the next start's sweep failed it.
+    /// `serve` now drains it exactly as wired here: the supervisor is awaited,
+    /// the job in hand finishes and settles, and nothing more is claimed.
+    #[tokio::test]
+    async fn shutdown_waits_for_the_job_in_hand_and_claims_no_more() {
+        use chalk_core::db::repository::JobRepository;
+        use chalk_core::jobs::JobRunner;
+        use chalk_core::models::job::{JobKind, JobStatus, NewJob};
+
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let DatabasePool::Sqlite(p) = pool else {
+            unreachable!()
+        };
+        let repo = Arc::new(SqliteRepository::new(p));
+        let first = repo
+            .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+            .await
+            .unwrap();
+        let handler = Arc::new(GatedHandler {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+
+        let mut drain = Drain::new();
+        let stop = drain.stop();
+        let (jobs, h) = (repo.clone(), handler.clone());
+        let worker = supervise("job_worker", RESTART_DELAY, drain.stop(), move || {
+            JobRunner::new(jobs.clone())
+                .register(h.clone())
+                .with_poll_interval(std::time::Duration::from_millis(5))
+                .run_until(stop.clone().requested())
+        });
+        drain.wait_for("job_worker", worker);
+
+        handler.started.notified().await;
+        let second = repo
+            .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+            .await
+            .unwrap();
+        let shutdown = tokio::spawn(drain.finish());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must wait for the job in hand"
+        );
+
+        handler.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown completes once the job is settled")
+            .unwrap();
+        let first = repo.get_job(&first.id).await.unwrap().unwrap();
+        assert_eq!(first.status, JobStatus::Succeeded);
+        let second = repo.get_job(&second.id).await.unwrap().unwrap();
+        assert_eq!(second.status, JobStatus::Queued, "claimed after the stop");
+    }
+
+    /// Regression: `serve` ran without connect info, so the console's login
+    /// limiter never saw the peer and charged the rightmost X-Forwarded-For
+    /// entry, which a client connecting directly writes itself: a fresh
+    /// address per attempt meant unlimited attempts. Served the way `run`
+    /// serves, a direct peer is charged to its own address.
+    #[tokio::test]
+    async fn a_direct_peer_is_charged_whatever_it_forwards() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use chalk_console::auth::LOGIN_BUCKET_CAPACITY;
+
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo: Arc<dyn ChalkRepository> = match pool {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let mut config = ChalkConfig::generate_default();
+        config.chalk.admin_password_hash =
+            Some(chalk_console::auth::hash_password("right").unwrap());
+        config.idp.enabled = false;
+        let app = || {
+            let state = Arc::new(chalk_console::AppState::new(repo.clone(), config.clone()));
+            let idp = IdpRoutes {
+                config: config.clone(),
+                repo: repo.clone(),
+                console_sso: None,
+                signing_key: None,
+                signing_cert: None,
+            };
+            async move {
+                Arc::new(
+                    LiveApp::new(
+                        chalk_console::router(state),
+                        idp,
+                        Arc::new(AtomicU64::new(0)),
+                    )
+                    .await,
+                )
+                .into_router()
+            }
+        };
+        let attempt = |n: u32| {
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("content-type", "application/x-www-form-urlencoded")
+                // Every entry rotates: no proxy appended anything.
+                .header("x-forwarded-for", format!("198.51.100.{n}"))
+                .body(Body::from("password=wrong"))
+                .unwrap()
+        };
+
+        // Without the peer address, rotating the header never runs dry.
+        let blind = app().await;
+        for n in 0..=LOGIN_BUCKET_CAPACITY {
+            let status = blind.clone().oneshot(attempt(n)).await.unwrap().status();
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        // As served: each connection carries its peer address.
+        let served = with_peer_addresses(app().await);
+        let mut last = StatusCode::OK;
+        for n in 0..=LOGIN_BUCKET_CAPACITY {
+            let peer = SocketAddr::from(([203, 0, 113, 9], 40_000 + n as u16));
+            let connection = served.clone().oneshot(peer).await.unwrap();
+            last = connection.oneshot(attempt(n)).await.unwrap().status();
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// The text of `fn` starting at `signature`, up to its closing brace.
+    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let len = src[start..].find("\n}\n").expect("function end");
+        &src[start..start + len]
+    }
+
+    #[test]
+    fn conforms_to_tla_serve_lifecycle() {
+        let spec = chalk_formal::Spec::load("ServeLifecycle");
+        let src = include_str!("serve.rs");
+        let shipped = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let run = fn_body(shipped, "pub async fn run(");
+        let main = fn_body(include_str!("../main.rs"), "async fn main()");
+
+        // Each step's marker, in StartupSteps order; the first two are in
+        // main, which calls serve::run after them.
+        let steps: [(&str, &str, &str); 9] = [
+            ("install_signals", main, "ShutdownSignals::install()"),
+            ("resolve_config", main, "resolve_config_path(cli.config"),
+            ("load_config", run, "ChalkConfig::load("),
+            (
+                "auth_guard",
+                run,
+                "assert_the_console_is_not_wide_open(&config)",
+            ),
+            ("migrate", run, "run_migrations_postgres("),
+            ("wire_state", run, "chalk_console::AppState::new("),
+            ("spawn_workers", run, "supervise("),
+            ("bind", run, "TcpListener::bind("),
+            ("serve", run, "axum::serve("),
+        ];
+        spec.assert_value(
+            "StartupSteps",
+            chalk_formal::Value::Tuple(
+                steps
+                    .iter()
+                    .map(|(name, _, _)| chalk_formal::Value::from(*name))
+                    .collect(),
+            ),
+        );
+        let at = |body: &str, marker: &str| {
+            body.find(marker)
+                .unwrap_or_else(|| panic!("startup marker {marker:?} not found"))
+        };
+        for pair in steps.windows(2) {
+            let ((a, body_a, marker_a), (b, body_b, marker_b)) = (pair[0], pair[1]);
+            if std::ptr::eq(body_a, body_b) {
+                assert!(
+                    at(body_a, marker_a) < at(body_b, marker_b),
+                    "startup step {a} must come before {b}"
+                );
+            }
+        }
+
+        // Every background task, by its supervisor name; the ones started
+        // unconditionally sit at the top level of run, outside any `if`.
+        let name_after = |rest: &str| rest[..rest.find('"').unwrap()].to_string();
+        spec.assert_strings(
+            "BackgroundTasks",
+            run.match_indices("supervise(\"")
+                .map(|(i, m)| name_after(&run[i + m.len()..])),
+        );
+        spec.assert_strings(
+            "AlwaysStarted",
+            run.lines()
+                .filter_map(|l| l.strip_prefix("    supervise(\""))
+                .map(name_after),
+        );
+        // Nothing in run spawns around the supervisor (restarts themselves
+        // are checked by a_supervised_task_is_restarted_after_it_panics_or_returns).
+        spec.assert_value(
+            "Supervised",
+            !run.contains("tokio::spawn(") && !run.contains(".run_forever());"),
+        );
+
+        // Shutdown drains the job worker: it runs with a stop hook, its
+        // supervisor is awaited, the graceful-shutdown future sends the stop,
+        // and both exits after spawn_workers (a failed bind, the end of
+        // serving) wait for it. The behaviour itself is tested by
+        // shutdown_waits_for_the_job_in_hand_and_claims_no_more.
+        let serve_at = at(run, "axum::serve(");
+        let finishes: Vec<usize> = run
+            .match_indices("drain.finish().await")
+            .map(|(i, _)| i)
+            .collect();
+        let graceful = &run[serve_at..];
+        let graceful = &graceful[..graceful.find("\n        .await;").unwrap()];
+        spec.assert_value(
+            "ShutdownDrainsJobs",
+            run.contains(".run_until(stop.clone().requested())")
+                && run.contains("drain.wait_for(\"job_worker\", worker)")
+                && graceful.contains("stopper.request()")
+                && finishes.len() == 2
+                && (at(run, "TcpListener::bind(")..serve_at).contains(&finishes[0])
+                && finishes[1] > serve_at,
+        );
+        spec.assert_value(
+            "PeerAddressAttached",
+            run.contains("axum::serve(listener, with_peer_addresses(app))"),
+        );
+
+        #[cfg(unix)]
+        spec.assert_strings("StopSignals", ShutdownSignals::NAMES);
+
+        // The live IdP routes: the console's hook is wired, and a rebuild
+        // reads the change count before the partners.
+        let rebuild = fn_body(shipped, "    async fn router(&self) -> Router {");
+        let read_first = run.contains(".with_sso_invalidator(")
+            && rebuild.find("self.changes.load(") < rebuild.find("self.idp.build()")
+            && rebuild.contains("self.changes.load(");
+        spec.assert_value("ChangeCountReadFirst", read_first);
+    }
+
+    /// A partner added after boot used to be refused by OIDC, Clever and
+    /// ClassLink (whose routes did not even exist without one at boot) until
+    /// a restart, and a disabled one kept working. The routes now follow the
+    /// partner rows as soon as the console announces a change.
+    #[tokio::test]
+    async fn sso_partner_changes_reach_the_idp_without_a_restart() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo: Arc<dyn ChalkRepository> = match pool {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let mut config = ChalkConfig::generate_default();
+        config.modules.roster_sso = true;
+        config.idp.enabled = true;
+        config.chalk.public_url = Some("https://chalk.example".into());
+        let (_, key_pem) = chalk_idp::certs::generate_saml_keypair("Chalk IDP").unwrap();
+        let idp = IdpRoutes {
+            config,
+            repo: repo.clone(),
+            console_sso: None,
+            signing_key: Some(key_pem.into_bytes()),
+            signing_cert: None,
+        };
+        let changes = Arc::new(AtomicU64::new(0));
+        let app = Arc::new(LiveApp::new(Router::new(), idp, changes.clone()).await).into_router();
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let cb = "https%3A%2F%2Fapp.example%2Fcb";
+        let clever = format!("/oauth/authorize?client_id=late-clever&redirect_uri={cb}");
+        let oidc = format!(
+            "/idp/oidc/authorize?client_id=late-oidc&redirect_uri={cb}&response_type=code&scope=openid"
+        );
+        let partner = |id: &str, protocol: SsoProtocol, enabled: bool| SsoPartner {
+            id: id.to_string(),
+            name: id.to_string(),
+            logo_url: None,
+            protocol,
+            enabled,
+            source: SsoPartnerSource::Database,
+            tenant_id: None,
+            roles: Vec::new(),
+            audience: None,
+            saml_entity_id: None,
+            saml_acs_url: None,
+            oidc_client_id: Some(id.to_string()),
+            oidc_client_secret: Some("s".into()),
+            oidc_redirect_uris: vec!["https://app.example/cb".into()],
+            launch_url: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        assert_eq!(get(clever.clone()).await, StatusCode::NOT_FOUND);
+        assert!(get(oidc.clone()).await.is_client_error());
+
+        repo.upsert_sso_partner(&partner("late-clever", SsoProtocol::CleverCompat, true))
+            .await
+            .unwrap();
+        repo.upsert_sso_partner(&partner("late-oidc", SsoProtocol::Oidc, true))
+            .await
+            .unwrap();
+        // What the console's invalidator hook does after a partner write.
+        changes.fetch_add(1, Ordering::SeqCst);
+        // Known client, no session: off to the login page.
+        assert!(get(clever.clone()).await.is_redirection());
+        assert!(get(oidc.clone()).await.is_redirection());
+
+        repo.upsert_sso_partner(&partner("late-oidc", SsoProtocol::Oidc, false))
+            .await
+            .unwrap();
+        changes.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            get(oidc).await.is_client_error(),
+            "a disabled partner must stop working without a restart"
+        );
+    }
+
+    /// The analytics seam from the binary's side: serve wires no sink, and
+    /// the console emits only the spec's event names.
+    #[test]
+    fn conforms_to_tla_platform_seams_wiring() {
+        let spec = chalk_formal::Spec::load("PlatformSeams");
+        let src = include_str!("serve.rs");
+        let shipped = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        // Spelled in two halves so this test is not itself a call site.
+        let builder = format!(".with_{}(", "analytics");
+        spec.assert_value("ServeWiresAnalytics", shipped.contains(&builder));
+
+        let auth = include_str!("../../../console/src/auth.rs");
+        let start = auth
+            .find("sink.capture(chalk_core::analytics::AnalyticsEvent {")
+            .expect("the console's capture site");
+        let capture = &auth[start..start + auth[start..].find("});").unwrap()];
+        let names: Vec<String> = capture
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        spec.assert_strings("EventNames", names);
+    }
+
+    /// Before `serve` ran a retry worker, a failed first attempt was never
+    /// retried unless an operator ran `chalk webhook retry-pending`.
+    #[tokio::test]
+    async fn the_webhook_retry_worker_finishes_due_deliveries() {
+        use chalk_core::webhooks::models::{
+            DeliveryStatus, WebhookDelivery, WebhookEndpoint, WebhookMode, WebhookSecurityMode,
+            WebhookSource,
+        };
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo: Arc<dyn ChalkRepository> = match pool {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let now = Utc::now();
+        // Disabled, so the worker settles the row without any network.
+        repo.upsert_webhook_endpoint(&WebhookEndpoint {
+            id: "wh".into(),
+            name: "Hook".into(),
+            url: "https://hook.example/in".into(),
+            secret: "test-secret".into(),
+            enabled: false,
+            mode: WebhookMode::Batched,
+            security_mode: WebhookSecurityMode::SignOnly,
+            source: WebhookSource::Database,
+            tenant_id: None,
+            scoping: Default::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        repo.create_webhook_delivery(&WebhookDelivery {
+            id: 0,
+            webhook_endpoint_id: "wh".into(),
+            event_id: "evt".into(),
+            sync_run_id: 1,
+            status: DeliveryStatus::Retrying,
+            http_status: Some(503),
+            response_body: None,
+            attempt_count: 1,
+            next_retry_at: Some(now - chrono::Duration::seconds(5)),
+            payload: Some("{}".into()),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let worker = tokio::spawn(webhook_retry_loop(repo.clone()));
+        let mut settled = false;
+        for _ in 0..50 {
+            let rows = repo.list_deliveries_by_webhook("wh", 10).await.unwrap();
+            if rows[0].status == DeliveryStatus::Failed {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        worker.abort();
+        assert!(settled, "the worker must process the due delivery");
     }
 }

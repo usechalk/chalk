@@ -77,12 +77,18 @@ pub fn parse_filter(input: &str) -> Result<Filter, String> {
 }
 
 /// Split on a logical keyword, case-insensitively, outside single quotes.
+///
+/// Works on bytes: the keyword is ASCII, ASCII lowercasing keeps every byte
+/// offset of `input` valid, and comparing byte slices never lands inside a
+/// multi-byte character. (Unicode lowercasing changes lengths -- `İ` grows
+/// -- and slicing `&str` mid-character panicked the request on a filter
+/// like `givenName~José`.)
 fn split_logical(input: &str, keyword: &str) -> Vec<String> {
-    let lower = input.to_lowercase();
+    let lower = input.to_ascii_lowercase();
     let mut parts = Vec::new();
     let mut start = 0;
     let mut in_quotes = false;
-    let kw_len = keyword.len();
+    let kw = keyword.as_bytes();
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -91,10 +97,10 @@ fn split_logical(input: &str, keyword: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        if !in_quotes && i + kw_len <= bytes.len() && &lower[i..i + kw_len] == keyword {
+        if !in_quotes && bytes[i..].starts_with(kw) {
             parts.push(input[start..i].trim().to_string());
-            start = i + kw_len;
-            i += kw_len;
+            start = i + kw.len();
+            i += kw.len();
             continue;
         }
         i += 1;
@@ -151,6 +157,10 @@ fn parse_predicate(input: &str) -> Result<Predicate, String> {
     ))
 }
 
+/// Byte offset of `symbol` outside single quotes. Byte-wise for the same
+/// reason as `split_logical`: the operators are ASCII, and a match can only
+/// start on a character boundary because ASCII bytes never occur inside a
+/// multi-byte UTF-8 sequence.
 fn find_outside_quotes(input: &str, symbol: &str) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut in_quotes = false;
@@ -158,7 +168,7 @@ fn find_outside_quotes(input: &str, symbol: &str) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i] == b'\'' {
             in_quotes = !in_quotes;
-        } else if !in_quotes && input[i..].starts_with(symbol) {
+        } else if !in_quotes && bytes[i..].starts_with(symbol.as_bytes()) {
             return Some(i);
         }
         i += 1;
@@ -246,15 +256,32 @@ pub fn sort_items(items: &mut [Value], field: &str, descending: bool) {
     });
 }
 
+/// Rank of a JSON type in the sort order, so values of different types
+/// still compare consistently.
+fn type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Number(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Object(_) => 5,
+    }
+}
+
+/// A total order on JSON values: by type first, then by value. Comparing a
+/// number with a string as "equal" (while numbers and strings each order
+/// among themselves) is not transitive, and `sort_by` may panic on such a
+/// comparator -- free-form `metadata.*` fields mix types across rows.
 fn json_cmp(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x
             .as_f64()
-            .partial_cmp(&y.as_f64())
-            .unwrap_or(Ordering::Equal),
+            .unwrap_or(f64::NAN)
+            .total_cmp(&y.as_f64().unwrap_or(f64::NAN)),
         (Value::String(x), Value::String(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        _ => Ordering::Equal,
+        _ => type_rank(a).cmp(&type_rank(b)),
     }
 }
 

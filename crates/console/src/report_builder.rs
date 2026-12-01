@@ -90,6 +90,7 @@ fn summarize_filter(query: &str) -> String {
 pub async fn builder_page(
     State(state): State<Arc<AppState>>,
     axum::Extension(csrf): axum::Extension<crate::csrf::CsrfToken>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     Query(q): Query<ReportNoticeQuery>,
 ) -> Response {
     let Some(reports) = state.asset_reports.clone() else {
@@ -107,10 +108,13 @@ pub async fn builder_page(
             filter_summary: summarize_filter(&r.query),
         })
         .collect();
+    // Only the schools inside the caller's boundary: a filter on another
+    // school would run, for them, as a report on nothing.
     let schools = match state.repo.list_orgs().await {
         Ok(orgs) => orgs
             .into_iter()
             .filter(|o| o.org_type == chalk_core::models::common::OrgType::School)
+            .filter(|o| principal.permits_school(Some(&o.sourced_id)))
             .map(|o| SchoolOption {
                 sourced_id: o.sourced_id,
                 name: o.name,
@@ -147,6 +151,29 @@ pub struct NewReportForm {
     pub q: String,
 }
 
+/// The inventory query parameters the builder form sets, in form order. Each
+/// is one of [`DevicesQuery`]'s own filter keys, so a saved report is a
+/// filter the inventory understands.
+pub const REPORT_FILTER_KEYS: [&str; 4] = ["status", "school", "source", "q"];
+
+/// The query string a report form saves: the inventory's own canonical
+/// filter pairs ([`DevicesQuery::filter_pairs`]) for what the form asked.
+///
+/// Canonical rather than the raw form text, so the stored string is exactly
+/// the filter that runs: `status=exploded` narrows nothing, and storing it
+/// made the saved query, the summary and the drill-down link disagree about
+/// what the report counts.
+pub fn saved_query(form: &NewReportForm) -> String {
+    let q = DevicesQuery {
+        status: form.status.trim().to_string(),
+        school: form.school.trim().to_string(),
+        source: form.source.trim().to_string(),
+        q: form.q.trim().to_string(),
+        ..DevicesQuery::default()
+    };
+    serde_urlencoded::to_string(q.filter_pairs()).unwrap_or_default()
+}
+
 /// `POST /devices/reports/custom` — save a report. The filter is stored as
 /// the same query string the inventory would put in its URL, so the two
 /// surfaces can never disagree about what a filter means.
@@ -165,18 +192,7 @@ pub async fn create_report(
     if name.is_empty() {
         return back("bad_input");
     }
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    for (k, v) in [
-        ("status", form.status.trim()),
-        ("school", form.school.trim()),
-        ("source", form.source.trim()),
-        ("q", form.q.trim()),
-    ] {
-        if !v.is_empty() {
-            pairs.push((k, v));
-        }
-    }
-    let query = serde_urlencoded::to_string(&pairs).unwrap_or_default();
+    let query = saved_query(&form);
     let report = AssetReport {
         id: uuid::Uuid::new_v4().to_string(),
         name: name.to_string(),
@@ -228,7 +244,7 @@ pub struct ReportViewTemplate {
     pub inventory_href: String,
 }
 
-async fn bucket_label(
+pub(crate) async fn bucket_label(
     state: &Arc<AppState>,
     dimension: ReportDimension,
     value: &Option<String>,
@@ -326,6 +342,9 @@ pub async fn export_report(
     let mut out = String::from("group,count\n");
     for b in &buckets {
         let label = bucket_label(&state, report.group_by, &b.group_value).await;
+        // School names come from the SIS; one that starts like a formula must
+        // open as text, the same rule the device export follows.
+        let label = chalk_core::asset_csv::escape_cell(&label);
         out.push_str(&format!("\"{}\",{}\n", label.replace('"', "\"\""), b.count));
     }
     (

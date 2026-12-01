@@ -9,6 +9,7 @@ use chalk_core::connectors::skyward::SkywardConnector;
 use chalk_core::connectors::SisConnector;
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
+use chalk_core::models::sync::{SyncRun, SyncStatus};
 use chalk_core::sync::{PasswordGenConfig, SyncEngine};
 use chalk_core::webhooks::delivery::{load_all_endpoints, WebhookDeliveryEngine};
 use chalk_idp::auth::hash_password;
@@ -64,17 +65,7 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
         println!("Provider: {}", connector.provider_name());
         println!("Base URL: {}", config.sis.base_url);
 
-        match connector.test_connection().await {
-            Ok(()) => {
-                println!("Connection test: SUCCESS");
-                info!("Dry run connection test passed");
-            }
-            Err(e) => {
-                println!("Connection test: FAILED - {e}");
-                error!("Dry run connection test failed: {e}");
-            }
-        }
-        return Ok(());
+        return dry_run_verdict(connector.test_connection().await);
     }
 
     // Full sync
@@ -100,6 +91,15 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
         .run_with_webhooks(connector.as_ref(), pw_config.as_ref())
         .await
     {
+        // A failed sync comes back as `Ok` with a failed run. It used to be
+        // printed as "Sync completed successfully" and exit 0, so a cron job
+        // never noticed a sync that had stopped working.
+        Ok((sync_run, _)) if failure_of(&sync_run).is_some() => {
+            let reason = failure_of(&sync_run).unwrap_or_default();
+            error!("Sync failed: {reason}");
+            println!("Sync failed: {reason}");
+            return Err(anyhow::anyhow!("sync run {} failed: {reason}", sync_run.id));
+        }
         Ok((sync_run, changeset)) => {
             let duration = start.elapsed();
             println!(
@@ -113,9 +113,6 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
             println!("  Classes:     {}", sync_run.classes_synced);
             println!("  Enrollments: {}", sync_run.enrollments_synced);
             println!("  Changes:     {}", changeset.changes.len());
-            if let Some(err) = &sync_run.error_message {
-                println!("  Warning:     {err}");
-            }
 
             // Deliver webhooks if any endpoints are configured
             if !changeset.changes.is_empty() {
@@ -150,4 +147,90 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// The dry run's verdict. A failed connection test exits non-zero, like a
+/// failed sync — it used to print FAILED and exit 0, so a script checking
+/// credentials with `chalk sync --dry-run` never saw the failure.
+fn dry_run_verdict(test: chalk_core::error::Result<()>) -> anyhow::Result<()> {
+    match test {
+        Ok(()) => {
+            println!("Connection test: SUCCESS");
+            info!("Dry run connection test passed");
+            Ok(())
+        }
+        Err(e) => {
+            println!("Connection test: FAILED - {e}");
+            error!("Dry run connection test failed: {e}");
+            Err(anyhow::anyhow!("SIS connection test failed: {e}"))
+        }
+    }
+}
+
+/// Why a returned run is not a success, or `None` when it completed. Anything
+/// but `completed` is a failure to report: a run still `running` here means
+/// the engine could not settle it.
+fn failure_of(run: &SyncRun) -> Option<String> {
+    (run.status != SyncStatus::Completed).then(|| {
+        run.error_message
+            .clone()
+            .unwrap_or_else(|| format!("the run ended {}", run.status.as_str()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn run(status: SyncStatus, error: Option<&str>) -> SyncRun {
+        SyncRun {
+            id: 7,
+            provider: "powerschool".into(),
+            status,
+            started_at: Utc::now(),
+            completed_at: None,
+            error_message: error.map(str::to_string),
+            users_synced: 0,
+            orgs_synced: 0,
+            courses_synced: 0,
+            classes_synced: 0,
+            enrollments_synced: 0,
+        }
+    }
+
+    /// The regression: a failed run was reported as a success (exit 0).
+    #[test]
+    fn only_a_completed_run_is_a_success() {
+        assert_eq!(failure_of(&run(SyncStatus::Completed, None)), None);
+        assert_eq!(
+            failure_of(&run(SyncStatus::Failed, Some("401 from PowerSchool"))).as_deref(),
+            Some("401 from PowerSchool")
+        );
+        assert!(failure_of(&run(SyncStatus::Running, None))
+            .unwrap()
+            .contains("running"));
+    }
+
+    #[test]
+    fn a_failed_dry_run_connection_test_exits_non_zero() {
+        assert!(dry_run_verdict(Ok(())).is_ok());
+        let err = dry_run_verdict(Err(chalk_core::error::ChalkError::Sync(
+            "401 from PowerSchool".into(),
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("401 from PowerSchool"));
+    }
+
+    /// The spec this command's exit status is modelled in.
+    #[test]
+    fn conforms_to_tla_sis_sync_run_terminal_statuses() {
+        let spec = chalk_formal::Spec::load("SisSyncRun");
+        spec.assert_predicate(
+            "TerminalStatuses",
+            SyncStatus::ALL,
+            |s| s.as_str(),
+            |s| s.is_terminal(),
+        );
+    }
 }

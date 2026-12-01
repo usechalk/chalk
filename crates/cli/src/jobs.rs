@@ -12,18 +12,18 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chalk_core::change_commit::commit_change_set_with;
+use chalk_core::change_commit::{commit_change_set_with, CommitJobPayload};
 use chalk_core::config::ChalkConfig;
 use chalk_core::db::repository::{ChangeSetRepository, JobRepository, TenantConfigRepo};
 use chalk_core::error::{ChalkError, Result};
 use chalk_core::jobs::{JobHandler, JobRunner};
 use chalk_core::models::job::{Job, JobKind};
 use chalk_core::remote_write::{RemoteWriter, UnavailableWriter};
-use chalk_devices::mdm::{MdmSource, MdmSyncEngine};
 use chalk_devices::writer::ChromeOsWriter;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::commands::devices::{build_engine, build_write_client, DeviceSyncRepos};
+use crate::commands::mdm::{sync_requested, MdmRepos};
 
 /// Runs a ChromeOS device sync.
 ///
@@ -171,7 +171,7 @@ impl JobHandler for DeviceSyncHandler {
 /// Registering this is what fills the `change_set_commit` kind the runner
 /// previously reported as unhandled at startup. It writes to a district's
 /// records, so `max_attempts` is 1: a failed commit is re-armed by a person
-/// through `chalk jobs retry`, never by the runner.
+/// through `chalk devices changeset retry-failed`, never by the runner.
 pub struct ChangeSetCommitHandler {
     sets: Arc<dyn ChangeSetRepository>,
     /// Shares `DeviceSyncHandler`'s resolver so the commit path and the sync
@@ -234,21 +234,10 @@ impl JobHandler for ChangeSetCommitHandler {
         // The payload carries the hash and count the operator's preview was
         // built from, not just the id — so a set whose rows drifted between
         // preview and worker is refused rather than applied.
-        let id = job
-            .payload
-            .get("changeSetId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ChalkError::Sync("commit job has no changeSetId".into()))?;
-        let plan_hash = job
-            .payload
-            .get("planHash")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ChalkError::Sync("commit job has no planHash".into()))?;
-        let expected = job
-            .payload
-            .get("expectedItemCount")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| ChalkError::Sync("commit job has no expectedItemCount".into()))?;
+        let payload = CommitJobPayload::from_job(job)?;
+        let id = payload.change_set_id.as_str();
+        let plan_hash = payload.plan_hash.as_str();
+        let expected = payload.expected_item_count;
 
         info!(job_id = job.id, change_set = id, "committing change set");
 
@@ -300,37 +289,41 @@ const COMMIT_ACTOR: &str = "console:admin";
 /// Runs a non-Google MDM sync (Intune, Jamf).
 ///
 /// Read-only against the MDM, so — like the Google sync — a retry converges.
-/// The payload may name one source; absent, every configured connector runs.
+/// The payload may name one source (`"source"`: intune, jamf or all);
+/// absent, every configured connector runs.
+///
+/// It resolves and runs the consoles through the same
+/// [`sync_requested`](crate::commands::mdm::sync_requested) as
+/// `chalk mdm sync`. It used to keep its own copy of that logic, which had
+/// kept the bug the command had fixed: it stopped at the first console that
+/// failed, so an Intune outage also skipped the Jamf sync. Every console now
+/// runs and the job fails at the end naming each failure.
 pub struct MdmSyncHandler {
     config: ChalkConfig,
-    repos: DeviceSyncRepos,
+    repos: MdmRepos,
 }
 
 impl MdmSyncHandler {
     pub fn new(config: ChalkConfig, repos: DeviceSyncRepos) -> Arc<Self> {
-        Arc::new(Self { config, repos })
+        let (assets, events, _state, roster) = repos;
+        Arc::new(Self {
+            config,
+            repos: MdmRepos {
+                assets,
+                events,
+                roster,
+            },
+        })
     }
+}
 
-    fn requested_sources(&self, job: &Job) -> Vec<MdmSource> {
-        let named = job
-            .payload
-            .get("source")
-            .and_then(|v| v.as_str())
-            .and_then(MdmSource::parse);
-        match named {
-            Some(source) => vec![source],
-            None => {
-                let mut all = Vec::new();
-                if self.config.mdm.intune.is_configured() {
-                    all.push(MdmSource::Intune);
-                }
-                if self.config.mdm.jamf.is_configured() {
-                    all.push(MdmSource::Jamf);
-                }
-                all
-            }
-        }
-    }
+/// The consoles an `mdm_sync` job asks for: its payload's `"source"`, or
+/// every configured one.
+fn job_source(job: &Job) -> &str {
+    job.payload
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("all")
 }
 
 #[async_trait]
@@ -340,36 +333,31 @@ impl JobHandler for MdmSyncHandler {
     }
 
     async fn run(&self, job: &Job) -> Result<()> {
-        let (assets, events, _state, roster) = &self.repos;
-        for source in self.requested_sources(job) {
-            let connector = match source {
-                MdmSource::Intune => {
-                    if !self.config.mdm.intune.is_configured() {
-                        return Err(ChalkError::Sync("[mdm.intune] is not configured".into()));
-                    }
-                    chalk_devices::intune::connector(self.config.mdm.intune.clone())
-                }
-                MdmSource::Jamf => {
-                    if !self.config.mdm.jamf.is_configured() {
-                        return Err(ChalkError::Sync("[mdm.jamf] is not configured".into()));
-                    }
-                    chalk_devices::jamf::connector(self.config.mdm.jamf.clone())
-                }
-            };
-            let engine =
-                MdmSyncEngine::new(assets.clone(), events.clone(), roster.clone(), connector);
-            let summary = engine.run_sync(false).await?;
-            info!(
-                source = source.as_str(),
-                fetched = summary.fetched,
-                created = summary.created,
-                updated = summary.updated,
-                matched = summary.matched,
-                unmatched = summary.unmatched,
-                "MDM sync finished"
-            );
-        }
-        Ok(())
+        sync_requested(
+            &self.config,
+            job_source(job),
+            false,
+            &self.repos,
+            |source, outcome| match outcome {
+                Ok(summary) => info!(
+                    job_id = job.id,
+                    source = source.as_str(),
+                    fetched = summary.fetched,
+                    created = summary.created,
+                    updated = summary.updated,
+                    matched = summary.matched,
+                    unmatched = summary.unmatched,
+                    "MDM sync finished"
+                ),
+                Err(e) => warn!(
+                    job_id = job.id,
+                    source = source.as_str(),
+                    "MDM sync failed: {e}"
+                ),
+            },
+        )
+        .await
+        .map_err(|e| ChalkError::Sync(e.to_string()))
     }
 }
 
@@ -386,4 +374,94 @@ pub fn build_runner(
         .register(devices.clone())
         .register(mdm)
         .register(ChangeSetCommitHandler::new(change_sets, devices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chalk_core::db::repository::JobRepository;
+    use chalk_core::db::sqlite::SqliteRepository;
+    use chalk_core::db::DatabasePool;
+    use chalk_core::models::job::NewJob;
+
+    async fn repo() -> Arc<SqliteRepository> {
+        let DatabasePool::Sqlite(p) = DatabasePool::new_sqlite_memory().await.unwrap() else {
+            unreachable!()
+        };
+        Arc::new(SqliteRepository::new(p))
+    }
+
+    /// Both consoles configured against a closed local port, so every
+    /// connector fails fast without touching the network.
+    fn unreachable_consoles() -> ChalkConfig {
+        let mut config = ChalkConfig::generate_default();
+        config.mdm.intune = chalk_core::config::IntuneConfig {
+            enabled: true,
+            tenant_id: "t".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            base_url: Some("http://127.0.0.1:9".into()),
+        };
+        config.mdm.jamf = chalk_core::config::JamfConfig {
+            enabled: true,
+            url: "http://127.0.0.1:9".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+        };
+        config
+    }
+
+    async fn run_job(config: ChalkConfig, payload: serde_json::Value) -> Result<()> {
+        let repo = repo().await;
+        let job = repo
+            .enqueue(&NewJob::now(JobKind::MdmSync).with_payload(payload))
+            .await
+            .unwrap();
+        let handler = MdmSyncHandler::new(config, (repo.clone(), repo.clone(), repo.clone(), repo));
+        handler.run(&job).await
+    }
+
+    /// Regression: the job kept its own copy of the source/connector logic
+    /// and stopped at the first console that failed, so an Intune outage
+    /// also skipped the Jamf sync. Like `chalk mdm sync --source all`, every
+    /// console runs and the job fails at the end naming each failure.
+    #[tokio::test]
+    async fn an_mdm_job_runs_every_console_and_names_each_failure() {
+        let err = run_job(unreachable_consoles(), serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("intune:"), "{err}");
+        assert!(err.contains("jamf:"), "the second console still ran: {err}");
+    }
+
+    /// The payload's source is read exactly as the CLI's `--source` is: one
+    /// console, or a refusal for a name that is not one. It used to fall back
+    /// to every console for a misspelt name.
+    #[tokio::test]
+    async fn an_mdm_job_runs_only_the_console_its_payload_names() {
+        let err = run_job(
+            unreachable_consoles(),
+            serde_json::json!({"source": "jamf"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("jamf:") && !err.contains("intune"), "{err}");
+
+        let err = run_job(
+            unreachable_consoles(),
+            serde_json::json!({"source": "kandji"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown MDM source"), "{err}");
+
+        let err = run_job(ChalkConfig::generate_default(), serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no MDM connector is configured"), "{err}");
+    }
 }

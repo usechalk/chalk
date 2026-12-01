@@ -89,7 +89,8 @@ fn postmark(id: &str, subject: &str, body: &str) -> String {
     format!(
         r#"{{"MessageID":"{id}","From":"lisa@example.edu","Subject":"{subject}",
             "TextBody":"{body}",
-            "Headers":[{{"Name":"Received-SPF","Value":"pass"}}]}}"#
+            "Headers":[{{"Name":"Received-SPF",
+                         "Value":"Pass (sender SPF authorized) identity=mailfrom; envelope-from=lisa@example.edu"}}]}}"#
     )
 }
 
@@ -112,6 +113,79 @@ async fn the_endpoint_does_not_exist_until_it_is_configured() {
     let status = post(&f, INBOUND_PATH, &postmark("m1", "s", "b")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(ticket_count(&f).await, 0);
+}
+
+/// Regression: a secret configured as "" (or blank) was matched by a request
+/// presenting no secret at all — `enabled()` said shut, but the handler only
+/// checked that both settings were present, so the door stood open.
+#[tokio::test]
+async fn a_blank_secret_does_not_open_the_door_to_a_request_with_none() {
+    for blank in ["", "   "] {
+        let mut config = ChalkConfig::generate_default();
+        config.helpdesk.inbound.provider = Some("postmark".into());
+        config.helpdesk.inbound.secret = Some(blank.into());
+        let f = fixture_with(config).await;
+        for uri in [
+            INBOUND_PATH.to_string(),
+            format!("{INBOUND_PATH}?secret="),
+            format!("{INBOUND_PATH}?secret={}", urlencoding::encode(blank)),
+        ] {
+            let status = post(&f, &uri, &postmark("m1", "s", "b")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "secret={blank:?} uri={uri}");
+        }
+        assert_eq!(ticket_count(&f).await, 0);
+    }
+}
+
+#[test]
+fn conforms_to_tla_inbound_email_threading_responses() {
+    use chalk_core::inbound_email::DropReason;
+    let spec = chalk_formal::Spec::load("InboundEmailThreading");
+    let outcomes: Vec<(&str, chalk_core::error::Result<Ingested>)> = vec![
+        ("raised", Ok(Ingested::Raised("t".into()))),
+        ("replied", Ok(Ingested::Replied("t".into(), 1))),
+        ("already_seen", Ok(Ingested::AlreadySeen("t".into()))),
+        ("dropped", Ok(Ingested::Dropped(DropReason::Automatic))),
+        (
+            "write_failed",
+            Err(chalk_core::error::ChalkError::Validation("db down".into())),
+        ),
+    ];
+    spec.assert_mapping(
+        "OutcomeStatus",
+        outcomes.iter(),
+        |(name, _)| *name,
+        |(_, result)| i64::from(ingest_status(result).as_u16()),
+    );
+}
+
+/// The door's answers, as the spec's DoorStatus states them.
+#[tokio::test]
+async fn the_door_answers_as_the_spec_says() {
+    let spec = chalk_formal::Spec::load("InboundEmailThreading");
+    let door = spec.mapping("DoorStatus");
+    let code = |k: &str| match &door[k] {
+        chalk_formal::Value::Int(i) => *i as u16,
+        v => panic!("{k} is {v}"),
+    };
+    let closed = fixture_with(ChalkConfig::generate_default()).await;
+    assert_eq!(
+        post(&closed, INBOUND_PATH, &postmark("m1", "s", "b"))
+            .await
+            .as_u16(),
+        code("not_configured")
+    );
+    let open = fixture().await;
+    assert_eq!(
+        post(
+            &open,
+            &format!("{INBOUND_PATH}?secret=nope"),
+            &postmark("m1", "s", "b")
+        )
+        .await
+        .as_u16(),
+        code("wrong_secret")
+    );
 }
 
 /// Half-configured is still closed. A provider with no secret, or a secret
@@ -314,4 +388,79 @@ async fn an_unknown_provider_fails_loudly_rather_than_silently_dropping_mail() {
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Regression: a photo mailed as a *reply* was filed with no comment,
+/// detached from the message it arrived with; a first message's files still
+/// belong to the ticket itself.
+#[tokio::test]
+async fn an_emailed_replys_attachment_belongs_to_that_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture().await;
+    let store: Arc<dyn chalk_core::attachments::AttachmentStore> =
+        Arc::new(chalk_core::attachments::FsAttachmentStore::new(dir.path()));
+    let tickets: Arc<dyn TicketRepository> = f.repo.clone();
+    let state = Arc::new(
+        AppState::new(f.state.repo.clone(), f.state.config.clone())
+            .with_tickets(tickets)
+            .with_attachments(store),
+    );
+    let png = "iVBORw0KGgpwbmc="; // "\x89PNG\r\n\x1a\npng", base64
+    let uri = format!("{INBOUND_PATH}?secret={SECRET}");
+    let send = |id: &str, extra: &str| {
+        format!(
+            r#"{{"MessageID":"{id}","From":"lisa@example.edu","Subject":"Screen",
+                "TextBody":"see photo","Headers":[{extra}],
+                "Attachments":[{{"Name":"photo.png","Content":"{png}"}}]}}"#
+        )
+    };
+    let post_to = |body: String| {
+        let state = state.clone();
+        let uri = uri.clone();
+        async move {
+            router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(post_to(send("first@x", "")).await, StatusCode::OK);
+    assert_eq!(
+        post_to(send(
+            "reply@x",
+            r#"{"Name":"In-Reply-To","Value":"<first@x>"}"#
+        ))
+        .await,
+        StatusCode::OK
+    );
+
+    let ticket = f
+        .repo
+        .get_ticket_by_message_id("first@x")
+        .await
+        .unwrap()
+        .expect("the first message raised a ticket");
+    let comments = f.repo.list_comments(&ticket.id, true).await.unwrap();
+    let reply = comments
+        .iter()
+        .find(|c| c.email_message_id.as_deref() == Some("reply@x"))
+        .expect("the reply is on the thread");
+    let files = f.repo.list_attachments(&ticket.id).await.unwrap();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(
+        files.iter().any(|a| a.comment_id.is_none()),
+        "the first message's photo is the ticket's own"
+    );
+    assert!(
+        files.iter().any(|a| a.comment_id == Some(reply.id)),
+        "the reply's photo is filed against the reply"
+    );
 }

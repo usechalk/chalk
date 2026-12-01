@@ -215,4 +215,40 @@ mod tests {
         let r2 = collector.collect_report(&input, 100, 1, 1);
         assert_ne!(r1.report_id, r2.report_id);
     }
+
+    /// collect_report lists exactly the enabled features, in FeatureOrder,
+    /// for every combination of switches.
+    #[test]
+    fn conforms_to_tla_telemetry_features() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("Telemetry");
+        let order: Vec<String> = match spec.value("FeatureOrder") {
+            Value::Tuple(items) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Str(s) => s,
+                    other => panic!("FeatureOrder holds {other}"),
+                })
+                .collect(),
+            other => panic!("FeatureOrder is not a tuple: {other}"),
+        };
+        let collector = TelemetryCollector::new("0.1.0".to_string());
+        for bits in 0u8..16 {
+            let on = |i: u8| bits & (1 << i) != 0;
+            let input = TelemetryInput {
+                sis_provider: "powerschool".to_string(),
+                db_driver: "sqlite".to_string(),
+                idp_enabled: on(0),
+                google_sync_enabled: on(1),
+                agent_enabled: on(2),
+                marketplace_enabled: on(3),
+            };
+            let expected: Vec<String> = (0u8..4)
+                .filter(|i| on(*i))
+                .map(|i| order[usize::from(i)].clone())
+                .collect();
+            let report = collector.collect_report(&input, 0, 0, 0);
+            assert_eq!(report.features_enabled, expected, "switches {bits:04b}");
+        }
+    }
 }

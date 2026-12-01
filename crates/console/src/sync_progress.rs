@@ -31,6 +31,8 @@ use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use chalk_core::config::ChalkConfig;
+use chalk_core::db::repository::DeviceConfigRecord;
 use chalk_core::models::device_sync::{DeviceSyncRun, DeviceSyncRunStatus};
 use chalk_core::models::job::{JobFilter, JobKind, JobStatus, NewJob};
 use chalk_core::models::page::PageRequest;
@@ -52,6 +54,43 @@ pub const HISTORY_LIMIT: i64 = 10;
 /// spinner forever on a sync whose process died — the exact failure this
 /// module exists not to imitate.
 pub const LIVENESS: Duration = Duration::minutes(30);
+
+/// Whether a device sync queued now would actually run: the worker's own
+/// reading of the configuration (`DeviceSyncHandler::resolve` and
+/// `build_engine`), stated once for the button and the trigger.
+///
+/// A stored row is the newer instruction and decides `enabled` outright, even
+/// over chalk.toml; the key and the administrator to impersonate fall back to
+/// chalk.toml. The page used to offer — and the trigger to queue — a sync
+/// whenever chalk.toml said enabled, so a district that had switched it off
+/// in the console, or never uploaded a key, got a job that failed three
+/// times. `formal/tla/FirstRunConnect.tla` checks the two answers agree.
+pub fn device_sync_ready(config: &ChalkConfig, stored: Option<&DeviceConfigRecord>) -> bool {
+    let toml = &config.device_sync;
+    let toml_key = toml.service_account_key_path.is_some();
+    let toml_admin = toml.resolved_admin_email(&config.google_sync).is_some();
+    match stored {
+        Some(row) => {
+            row.enabled
+                && (row.service_account_key.is_some() || toml_key)
+                && (row
+                    .admin_email
+                    .as_deref()
+                    .is_some_and(|e| !e.trim().is_empty())
+                    || toml_admin)
+        }
+        None => toml.enabled && toml_key && toml_admin,
+    }
+}
+
+/// [`device_sync_ready`] against this console's configuration.
+async fn device_sync_configured(state: &AppState) -> chalk_core::error::Result<bool> {
+    let stored = match &state.tenant_config {
+        Some(repo) => repo.get_device_config().await?,
+        None => None,
+    };
+    Ok(device_sync_ready(&state.config, stored.as_ref()))
+}
 
 // ---------------------------------------------------------------------------
 // View
@@ -206,7 +245,7 @@ impl NoticeQuery {
             "queued" => "Sync queued. It starts within a few seconds.".to_string(),
             "already" => "A sync is already queued or running.".to_string(),
             "disabled" => "Device sync is not enabled. Connect Google Workspace first.".to_string(),
-            "checkfailed" => "Could not check whether a sync is already running.".to_string(),
+            "checkfailed" => "Could not check whether a sync can run right now.".to_string(),
             "failed" => "Could not queue the sync. Check the server log.".to_string(),
             _ => String::new(),
         }
@@ -250,8 +289,13 @@ pub async fn sync_trigger(State(state): State<Arc<AppState>>) -> Response {
         return not_configured();
     };
 
-    if !state.config.device_sync.enabled && state.tenant_config.is_none() {
-        return back_with("disabled");
+    match device_sync_configured(&state).await {
+        Ok(true) => {}
+        Ok(false) => return back_with("disabled"),
+        Err(e) => {
+            tracing::error!("could not read the device sync configuration: {e}");
+            return back_with("checkfailed");
+        }
     }
 
     match pending_work(&state).await {
@@ -324,18 +368,9 @@ async fn build_view(
         Some(views.remove(0))
     };
 
-    // Configured enough to run: either TOML says so, or a stored config does.
-    let configured = state.config.device_sync.enabled
-        || match &state.tenant_config {
-            Some(repo) => repo
-                .get_device_config()
-                .await
-                .ok()
-                .flatten()
-                .map(|c| c.enabled && c.service_account_key.is_some())
-                .unwrap_or(false),
-            None => false,
-        };
+    // Exactly the trigger's answer, so the button never offers a sync the
+    // trigger refuses or the worker fails.
+    let configured = device_sync_configured(state).await.unwrap_or(false);
 
     let work_pending = pending_work(state).await.unwrap_or(false)
         || latest.as_ref().map(|r| r.in_progress).unwrap_or(false);

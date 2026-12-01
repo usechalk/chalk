@@ -192,6 +192,36 @@ mod tests {
         assert_eq!(Fixture::from_str("beta_two").unwrap(), Fixture::BetaTwo);
     }
 
+    /// The macro's generated codec is the one formal/tla/StrEnumCodec.tla
+    /// model-checks: the same literal table, every unknown string rejected,
+    /// and serde/Display/FromStr sharing the `as_str` literal.
+    #[test]
+    fn conforms_to_tla_str_enum_codec() {
+        use std::str::FromStr;
+        let spec = chalk_formal::Spec::load("StrEnumCodec");
+        spec.assert_mapping(
+            "Encode",
+            Fixture::ALL.iter().copied(),
+            |v| format!("{v:?}"),
+            |v| v.as_str(),
+        );
+        assert!(spec.bool("FailsClosed"));
+        for unknown in spec.strings("Unknowns") {
+            assert!(
+                Fixture::parse(&unknown).is_err(),
+                "{unknown:?} must not parse to a variant"
+            );
+        }
+        assert!(spec.bool("SurfacesShareLiterals"));
+        for v in Fixture::ALL {
+            let literal = v.as_str();
+            assert_eq!(serde_json::to_string(v).unwrap(), format!("\"{literal}\""));
+            assert_eq!(v.to_string(), literal);
+            assert_eq!(&Fixture::from_str(literal).unwrap(), v);
+            assert_eq!(&Fixture::parse(literal).unwrap(), v);
+        }
+    }
+
     #[test]
     fn with_default_arm_honours_the_marked_variant() {
         assert_eq!(DefaultedFixture::default(), DefaultedFixture::Second);

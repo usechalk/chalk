@@ -197,7 +197,19 @@ async fn a_field_write_patches_each_device_and_isolates_failures() {
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].device_id, "g-ok");
     assert_eq!(out[0].result, RemoteResult::Applied);
-    assert!(matches!(out[1].result, RemoteResult::Failed { .. }));
+    // Regression: a refused PATCH reached the writer as a bare error, the
+    // same shape a timeout has, so every Google error was reported "may have
+    // applied". The client now classifies it: a 403 is a definite refusal,
+    // `failed` (provably unchanged), with Google's reason and words kept.
+    match &out[1].result {
+        RemoteResult::Failed { message } => {
+            assert!(
+                message.contains("forbidden") && message.contains("not authorized"),
+                "{message}"
+            )
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
 
     // The body carried the camelCase field Google expects, and only it.
     let requests = server.received_requests().await.unwrap();
@@ -236,5 +248,119 @@ async fn a_bad_field_or_oversize_value_fails_before_sending() {
     assert!(
         server.received_requests().await.unwrap().is_empty(),
         "nothing reached Google"
+    );
+}
+
+/// Regression: a PATCH that timed out after it was sent used to be reported
+/// `failed` ("provably unchanged, safe to re-arm") although Google may well
+/// have applied it. Any error that came back from Google is `indeterminate`.
+#[tokio::test]
+async fn a_field_write_that_times_out_is_never_reported_failed() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("backend error"))
+        .mount(&server)
+        .await;
+    let out = writer_against(&server)
+        .await
+        .write_field("notes", "cart 3", &["g-1".into()])
+        .await;
+    assert_eq!(out.len(), 1);
+    assert!(
+        matches!(out[0].result, RemoteResult::Indeterminate { .. }),
+        "got {:?}",
+        out[0].result
+    );
+}
+
+#[test]
+fn conforms_to_tla_device_remote_actions() {
+    use chalk_core::models::device_action::{ChangeStatusAction, DeprovisionReason};
+    use chalk_formal::Value;
+
+    let spec = chalk_formal::Spec::load("DeviceRemoteActions");
+
+    // The action vocabulary and the stored item encoding, exhaustively.
+    let mut actions: Vec<ChangeStatusAction> = DeprovisionReason::ALL
+        .iter()
+        .map(|r| ChangeStatusAction::Deprovision(*r))
+        .collect();
+    actions.push(ChangeStatusAction::Disable);
+    actions.push(ChangeStatusAction::Reenable);
+    let kind = |a: &ChangeStatusAction| match a {
+        ChangeStatusAction::Deprovision(_) => "deprovision",
+        ChangeStatusAction::Disable => "disable",
+        ChangeStatusAction::Reenable => "reenable",
+    };
+    spec.assert_strings("ActionKinds", actions.iter().map(kind));
+    spec.assert_strings(
+        "Destructive",
+        actions.iter().filter(|a| a.is_destructive()).map(kind),
+    );
+    spec.assert_strings(
+        "DeprovisionReasons",
+        DeprovisionReason::ALL.iter().map(|r| r.as_str()),
+    );
+    let encoded: std::collections::BTreeSet<Value> = actions
+        .iter()
+        .map(|a| {
+            let reason = match a {
+                ChangeStatusAction::Deprovision(r) => r.as_str(),
+                _ => "",
+            };
+            // Round trip, as the commit path re-reads every stored item.
+            assert_eq!(
+                ChangeStatusAction::parse_item_value(&a.as_item_value()).unwrap(),
+                *a
+            );
+            Value::Tuple(vec![
+                kind(a).into(),
+                reason.into(),
+                a.as_item_value().into(),
+            ])
+        })
+        .collect();
+    spec.assert_value("ItemValues", Value::Set(encoded));
+
+    // The fields write_field sends; anything else is refused before sending.
+    spec.assert_strings(
+        "WritableFields",
+        [
+            "annotated_user",
+            "annotated_asset_id",
+            "annotated_location",
+            "notes",
+        ],
+    );
+
+    // Verdicts: a chunk's answer reaches its devices unchanged. A PATCH's
+    // answer is the same ChunkResult (classified by the client like a chunk
+    // of one), so write_field reports it through this same mapping;
+    // a_field_write_patches_each_device_and_isolates_failures (refused) and
+    // a_field_write_that_times_out_is_never_reported_failed (lost) check the
+    // classified answers end to end.
+    let outcome = |r: &RemoteResult| match r {
+        RemoteResult::Applied => "applied",
+        RemoteResult::Failed { .. } => "failed",
+        RemoteResult::Indeterminate { .. } => "indeterminate",
+    };
+    let answers = ["confirmed", "refused", "lost"];
+    spec.assert_mapping(
+        "ChunkVerdict",
+        answers,
+        |a| *a,
+        |a| {
+            let chunk = match *a {
+                "confirmed" => ChunkResult::Applied,
+                "refused" => ChunkResult::Failed {
+                    reason: "forbidden".into(),
+                    message: "denied".into(),
+                },
+                _ => ChunkResult::Indeterminate {
+                    detail: "timed out".into(),
+                },
+            };
+            outcome(&chunk_verdict(&chunk))
+        },
     );
 }

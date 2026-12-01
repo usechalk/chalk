@@ -6,10 +6,21 @@ use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
 use chalk_core::migration::classlink::parse_classlink_export;
 use chalk_core::migration::clever::parse_clever_export;
+use chalk_core::migration::MigrationPlan;
 use chalk_core::sync::SyncEngine;
 use tracing::{error, info};
 
 use super::common;
+use super::import::{persist_completed, print_run};
+
+/// Parse the export for the named source platform.
+pub fn parse_plan(from: &str, export_path: &Path) -> anyhow::Result<MigrationPlan> {
+    Ok(match from {
+        "clever" => parse_clever_export(export_path)?,
+        "classlink" => parse_classlink_export(export_path)?,
+        _ => anyhow::bail!("Unsupported migration source: {from}. Use 'clever' or 'classlink'."),
+    })
+}
 
 /// Run the `migrate` command: parse a Clever or ClassLink export and persist to the database.
 pub async fn run(
@@ -27,11 +38,7 @@ pub async fn run(
     println!("Parsing {from} export from: {}", export_path.display());
 
     let start = Instant::now();
-    let plan = match from {
-        "clever" => parse_clever_export(export_path)?,
-        "classlink" => parse_classlink_export(export_path)?,
-        _ => anyhow::bail!("Unsupported migration source: {from}. Use 'clever' or 'classlink'."),
-    };
+    let plan = parse_plan(from, export_path)?;
 
     let summary = plan.roster_summary();
     println!(
@@ -85,26 +92,41 @@ pub async fn run(
     let provider = format!("{}-migration", from);
     let persist_start = Instant::now();
 
-    match engine.persist_payload(&provider, &plan.roster_data).await {
-        Ok(sync_run) => {
-            let duration = persist_start.elapsed();
-            println!(
-                "\nMigration import completed in {:.1}s",
-                duration.as_secs_f64()
-            );
-            println!("  Provider:    {}", sync_run.provider);
-            println!("  Orgs:        {}", sync_run.orgs_synced);
-            println!("  Users:       {}", sync_run.users_synced);
-            println!("  Courses:     {}", sync_run.courses_synced);
-            println!("  Classes:     {}", sync_run.classes_synced);
-            println!("  Enrollments: {}", sync_run.enrollments_synced);
-        }
+    match persist_completed(&engine, &provider, &plan.roster_data, None).await {
+        Ok(sync_run) => print_run("Migration import", &sync_run, persist_start.elapsed()),
         Err(e) => {
             error!("Migration import failed: {e}");
             println!("Migration import failed: {e}");
-            return Err(e.into());
+            return Err(e);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chalk_core::migration::MigrationSource;
+
+    #[test]
+    fn parse_plan_dispatches_on_the_source_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            parse_plan("clever", dir.path()).unwrap().source,
+            MigrationSource::Clever
+        );
+        assert_eq!(
+            parse_plan("classlink", dir.path()).unwrap().source,
+            MigrationSource::ClassLink
+        );
+        let err = parse_plan("powerschool", dir.path()).unwrap_err();
+        assert!(err.to_string().contains("Unsupported migration source"));
+    }
+
+    #[test]
+    fn parse_plan_fails_on_a_missing_export_directory() {
+        let err = parse_plan("clever", Path::new("/nonexistent/export")).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
 }

@@ -83,41 +83,25 @@ fn hash_token(token: &str) -> String {
         .collect()
 }
 
-/// Extract CSRF token from cookie.
-/// The CSRF token from a request's Cookie header, for POST handlers that
-/// re-render a form and must echo the token the cookie already holds (the
-/// middleware only surfaces it as an extension on GET).
-/// Any named cookie from a request's headers.
+/// Any named cookie from a request's headers. The one cookie parser: the
+/// session, CSRF and SSO-state cookies are all read through it.
 pub fn csrf_named_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
     let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for cookie in cookies.split(';') {
-        if let Some(value) = cookie.trim().strip_prefix(&format!("{name}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    let prefix = format!("{name}=");
+    cookies
+        .split(';')
+        .find_map(|cookie| cookie.trim().strip_prefix(&prefix).map(str::to_string))
 }
 
+/// The CSRF token from a request's Cookie header, for POST handlers that
+/// re-render a form and must echo the token the cookie already holds (the
+/// middleware only surfaces it as an extension on safe methods).
 pub fn csrf_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for cookie in cookies.split(';') {
-        if let Some(value) = cookie.trim().strip_prefix(&format!("{CSRF_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    csrf_named_cookie(headers, CSRF_COOKIE_NAME)
 }
 
 fn extract_csrf_cookie(req: &Request<Body>) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
-    for cookie in cookie_str.split(';') {
-        let cookie = cookie.trim();
-        if let Some(value) = cookie.strip_prefix(&format!("{CSRF_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    csrf_from_headers(req.headers())
 }
 
 /// Pull the `boundary=…` token out of a `multipart/form-data` Content-Type.
@@ -180,6 +164,18 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// The token cookie's attributes. Strict, so no cross-site request carries
+/// it; readable by script (not HttpOnly), because HTMX echoes it in a header.
+fn token_cookie_attrs(secure: bool) -> CookieAttrs {
+    CookieAttrs {
+        same_site: SameSite::Strict,
+        http_only: false,
+        secure,
+        path: "/",
+        max_age_secs: Some(86400),
+    }
+}
+
 /// Paths that skip CSRF validation.
 const CSRF_EXEMPT_PREFIXES: &[&str] = &[
     "/health",
@@ -194,6 +190,18 @@ const CSRF_EXEMPT_PREFIXES: &[&str] = &[
 
 fn is_csrf_exempt(path: &str) -> bool {
     CSRF_EXEMPT_PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+/// Exact paths whose mutations need no token: the sign-in forms (no session
+/// yet, so no ambient authority to forge with) and sign-out.
+const CSRF_EXEMPT_PATHS: &[&str] = &["/login", "/login/totp", "/logout", "/set-password"];
+
+/// Does this request need a valid token before its handler runs? Every
+/// mutating method (anything but GET/HEAD/OPTIONS, the same list the route
+/// gate uses) on a path that is not exempt. The check used to name
+/// POST/PUT/DELETE, so a PATCH sailed through unchecked.
+fn needs_token(method: &Method, path: &str) -> bool {
+    crate::authz::is_mutating(method) && !is_csrf_exempt(path) && !CSRF_EXEMPT_PATHS.contains(&path)
 }
 
 /// CSRF protection middleware.
@@ -217,7 +225,9 @@ pub async fn csrf_middleware(
     // request extensions so handlers can embed the *same* value in their
     // forms. `set_cookie_if_new` tracks whether we need to mint a cookie.
     let mut set_cookie_if_new: Option<String> = None;
-    if method == Method::GET {
+    if !crate::authz::is_mutating(&method) {
+        // Every safe method, not just GET: axum answers HEAD with the GET
+        // handler, and a form handler that extracts the token 500'd on HEAD.
         let token = match extract_csrf_cookie(&req) {
             Some(t) => t,
             None => {
@@ -230,10 +240,9 @@ pub async fn csrf_middleware(
     }
 
     // For state-changing methods, validate the token
-    if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+    if crate::authz::is_mutating(&method) {
         // Skip CSRF for login, logout, and set-password forms (no session yet).
-        if path == "/login" || path == "/login/totp" || path == "/logout" || path == "/set-password"
-        {
+        if !needs_token(&method, &path) {
             return next.run(req).await;
         }
 
@@ -334,13 +343,7 @@ pub async fn csrf_middleware(
         let cookie = set_cookie(
             CSRF_COOKIE_NAME,
             &token,
-            &CookieAttrs {
-                same_site: SameSite::Strict,
-                http_only: false,
-                secure: state.config.chalk.cookies_secure(),
-                path: "/",
-                max_age_secs: Some(86400),
-            },
+            &token_cookie_attrs(state.config.chalk.cookies_secure()),
         );
         response
             .headers_mut()
@@ -353,6 +356,73 @@ pub async fn csrf_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CsrfProtection's literal facts are the code's: the safe methods, the
+    /// exempt lists, how each sample path is classified, and the cookie.
+    #[test]
+    fn conforms_to_tla_csrf_protection() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("CsrfProtection");
+        spec.assert_strings(
+            "SafeMethods",
+            crate::authz::SAFE_METHODS.iter().map(|m| m.as_str()),
+        );
+        spec.assert_strings("ExemptPrefixes", CSRF_EXEMPT_PREFIXES.iter().copied());
+        spec.assert_strings("ExemptPaths", CSRF_EXEMPT_PATHS.iter().copied());
+        for method in spec.strings("Methods") {
+            let m = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(
+                needs_token(&m, "/settings/api-tokens"),
+                !spec.strings("SafeMethods").contains(&method),
+                "{method}"
+            );
+        }
+        for (path, class) in spec.pairs("SamplePaths") {
+            let code = if is_csrf_exempt(&path) {
+                "exempt_prefix"
+            } else if CSRF_EXEMPT_PATHS.contains(&path.as_str()) {
+                "exempt_path"
+            } else {
+                assert!(needs_token(&Method::POST, &path), "{path}");
+                "protected"
+            };
+            assert_eq!(code, class, "{path}");
+        }
+        let attrs = token_cookie_attrs(false);
+        spec.assert_value(
+            "TokenCookie",
+            Value::Record(
+                [
+                    ("name".to_string(), Value::from(CSRF_COOKIE_NAME)),
+                    ("same_site".to_string(), Value::from("Strict")),
+                    ("http_only".to_string(), Value::from(attrs.http_only)),
+                    (
+                        "max_age_secs".to_string(),
+                        Value::from(attrs.max_age_secs.unwrap()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        assert_eq!(attrs.same_site, SameSite::Strict);
+    }
+
+    /// Regression (CsrfProtection `NoForgedMutation`): the token check named
+    /// POST/PUT/DELETE, so any other mutating method passed unchecked.
+    #[test]
+    fn every_mutating_method_needs_a_token() {
+        for m in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(needs_token(&m, "/settings/api-tokens"), "{m}");
+        }
+        let custom = Method::from_bytes(b"PURGE").unwrap();
+        assert!(needs_token(&custom, "/settings/api-tokens"));
+        for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!needs_token(&m, "/settings/api-tokens"), "{m}");
+        }
+        assert!(!needs_token(&Method::POST, "/login"));
+        assert!(!needs_token(&Method::PATCH, "/api/oneroster/v1p1/users"));
+    }
 
     #[test]
     fn generate_csrf_token_is_64_hex_chars() {

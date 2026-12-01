@@ -49,7 +49,7 @@ use crate::models::device_sync::{
     DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
     DeviceSyncResource, DeviceSyncRun, DeviceSyncRunStatus,
 };
-use crate::models::item::{Item, ItemHolding, ItemType, RepairPart};
+use crate::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
 use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
 use crate::models::kb::KbArticle;
 use crate::models::page::{Page, PageRequest};
@@ -60,10 +60,14 @@ use crate::models::report::{AssetReport, ReportBucket, ReportDimension};
 use crate::models::routing::RoutingRule;
 use crate::models::saved_view::SavedView;
 use crate::models::ticket::{
-    NewTicketComment, Ticket, TicketAttachment, TicketComment, TicketFilter, TicketPatch,
-    TicketPriority, TicketScope, TicketSource, TicketStatus,
+    NewTicketComment, RequesterIdentity, Ticket, TicketAttachment, TicketComment, TicketFilter,
+    TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
 
+use super::escape_like;
+use super::repository::{
+    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
+};
 use super::repository::{
     AcademicSessionRepository, AccessTokenRepository, AdSyncConfigRecord, AdSyncRunRepository,
     AdSyncStateRepository, AdminAuditRepository, AdminSessionRepository, ApiTokenRepository,
@@ -96,6 +100,21 @@ impl SqliteRepository {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// A transaction that holds SQLite's write lock from its first statement
+    /// (`BEGIN IMMEDIATE`) — the "locked_read" strategy of
+    /// `RepositoryAtomicity.tla`, for an operation that reads a row and then
+    /// writes on the strength of that read.
+    ///
+    /// A plain `BEGIN` is deferred: two such transactions both read, and when
+    /// both then try to write SQLite aborts one with "database is locked"
+    /// rather than let it act on a stale read. Safe, but the loser of an
+    /// ordinary race (two clicks on Commit) got an error instead of its
+    /// answer. Taking the lock first makes the second wait its turn, then
+    /// read the first one's result.
+    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
     async fn row_to_user(&self, row: Option<sqlx::sqlite::SqliteRow>) -> Result<Option<User>> {
@@ -187,29 +206,14 @@ fn session_type_to_str(t: &SessionType) -> &'static str {
     }
 }
 
+/// The stored role, by its OneRoster name (`RoleType::parse`, so a role
+/// added to `RoleType` is read back as itself rather than as a student).
 fn parse_role_type(s: &str) -> RoleType {
-    match s {
-        "administrator" => RoleType::Administrator,
-        "aide" => RoleType::Aide,
-        "guardian" => RoleType::Guardian,
-        "parent" => RoleType::Parent,
-        "proctor" => RoleType::Proctor,
-        "student" => RoleType::Student,
-        "teacher" => RoleType::Teacher,
-        _ => RoleType::Student,
-    }
+    RoleType::parse(s).unwrap_or(RoleType::Student)
 }
 
 fn role_type_to_str(r: &RoleType) -> &'static str {
-    match r {
-        RoleType::Administrator => "administrator",
-        RoleType::Aide => "aide",
-        RoleType::Guardian => "guardian",
-        RoleType::Parent => "parent",
-        RoleType::Proctor => "proctor",
-        RoleType::Student => "student",
-        RoleType::Teacher => "teacher",
-    }
+    r.as_str()
 }
 
 fn parse_class_type(s: &str) -> ClassType {
@@ -349,25 +353,66 @@ fn metadata_to_str(v: &Option<serde_json::Value>) -> Option<String> {
     v.as_ref().map(|val| val.to_string())
 }
 
+/// `INSERT ... ON CONFLICT (key) DO UPDATE SET` every column except `key` and
+/// `keep`, with placeholders `?1..?n` in `columns` order — an upsert that
+/// updates the existing row **in place**, exactly like the Postgres driver's.
+///
+/// Never `INSERT OR REPLACE`. SQLite's REPLACE resolves a conflict by
+/// deleting the old row and inserting a new one, and with foreign keys on
+/// (sqlx enables them on every connection) that delete fires each
+/// dependent's `ON DELETE` action: upserting an org during a roster sync
+/// cascaded away every `user_orgs` membership and nulled the school on every
+/// device, ticket and item there; upserting an academic session dropped its
+/// `class_terms`; and upserting an asset with any history failed outright on
+/// `asset_events`' RESTRICT key — the device sync's second run — or, with no
+/// history yet, cascaded away its custody and repair records.
+/// `DriverParity.tla` models both strategies; the parity tests pin this one.
+fn upsert_sql(table: &str, columns: &[&str], key: &str, keep: &[&str]) -> String {
+    let placeholders: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
+    let updates: Vec<String> = columns
+        .iter()
+        .filter(|c| **c != key && !keep.contains(c))
+        .map(|c| format!("{c} = excluded.{c}"))
+        .collect();
+    format!(
+        "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT ({key}) DO UPDATE SET {}",
+        columns.join(", "),
+        placeholders.join(", "),
+        updates.join(", ")
+    )
+}
+
 // -- OrgRepository --
 
 #[async_trait]
 impl OrgRepository for SqliteRepository {
     async fn upsert_org(&self, org: &Org) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO orgs (sourced_id, status, date_last_modified, metadata, name, org_type, identifier, parent_sourced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-        )
-        .bind(&org.sourced_id)
-        .bind(status_to_str(&org.status))
-        .bind(datetime_to_str(&org.date_last_modified))
-        .bind(metadata_to_str(&org.metadata))
-        .bind(&org.name)
-        .bind(org_type_to_str(&org.org_type))
-        .bind(&org.identifier)
-        .bind(&org.parent)
-        .execute(&self.pool)
-        .await?;
+        let sql = upsert_sql(
+            "orgs",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "name",
+                "org_type",
+                "identifier",
+                "parent_sourced_id",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&org.sourced_id)
+            .bind(status_to_str(&org.status))
+            .bind(datetime_to_str(&org.date_last_modified))
+            .bind(metadata_to_str(&org.metadata))
+            .bind(&org.name)
+            .bind(org_type_to_str(&org.org_type))
+            .bind(&org.identifier)
+            .bind(&org.parent)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -458,22 +503,36 @@ impl OrgRepository for SqliteRepository {
 #[async_trait]
 impl AcademicSessionRepository for SqliteRepository {
     async fn upsert_academic_session(&self, session: &AcademicSession) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO academic_sessions (sourced_id, status, date_last_modified, metadata, title, start_date, end_date, session_type, parent_sourced_id, school_year)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        )
-        .bind(&session.sourced_id)
-        .bind(status_to_str(&session.status))
-        .bind(datetime_to_str(&session.date_last_modified))
-        .bind(metadata_to_str(&session.metadata))
-        .bind(&session.title)
-        .bind(naive_date_to_str(&session.start_date))
-        .bind(naive_date_to_str(&session.end_date))
-        .bind(session_type_to_str(&session.session_type))
-        .bind(&session.parent)
-        .bind(&session.school_year)
-        .execute(&self.pool)
-        .await?;
+        let sql = upsert_sql(
+            "academic_sessions",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "title",
+                "start_date",
+                "end_date",
+                "session_type",
+                "parent_sourced_id",
+                "school_year",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&session.sourced_id)
+            .bind(status_to_str(&session.status))
+            .bind(datetime_to_str(&session.date_last_modified))
+            .bind(metadata_to_str(&session.metadata))
+            .bind(&session.title)
+            .bind(naive_date_to_str(&session.start_date))
+            .bind(naive_date_to_str(&session.end_date))
+            .bind(session_type_to_str(&session.session_type))
+            .bind(&session.parent)
+            .bind(&session.school_year)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -810,24 +869,28 @@ impl UserRepository for SqliteRepository {
     }
 
     async fn get_user_counts(&self) -> Result<UserCounts> {
+        // COUNT, never SUM: SUM over zero rows is NULL, which decoding as an
+        // integer turned into a panic on every fresh install (`chalk status`,
+        // the console dashboard). COUNT(expr) skips NULLs and is 0 on an empty
+        // table — the same answer Postgres' COUNT(*) FILTER gives.
         let row = sqlx::query(
             "SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN role = 'student' THEN 1 ELSE 0 END) as students,
-                SUM(CASE WHEN role = 'teacher' THEN 1 ELSE 0 END) as teachers,
-                SUM(CASE WHEN role = 'administrator' THEN 1 ELSE 0 END) as administrators,
-                SUM(CASE WHEN role NOT IN ('student', 'teacher', 'administrator') THEN 1 ELSE 0 END) as other
-             FROM users"
+                COUNT(CASE WHEN role = 'student' THEN 1 END) as students,
+                COUNT(CASE WHEN role = 'teacher' THEN 1 END) as teachers,
+                COUNT(CASE WHEN role = 'administrator' THEN 1 END) as administrators,
+                COUNT(CASE WHEN role NOT IN ('student', 'teacher', 'administrator') THEN 1 END) as other
+             FROM users",
         )
         .fetch_one(&self.pool)
         .await?;
 
         Ok(UserCounts {
-            total: row.get::<i32, _>("total") as i64,
-            students: row.get::<i32, _>("students") as i64,
-            teachers: row.get::<i32, _>("teachers") as i64,
-            administrators: row.get::<i32, _>("administrators") as i64,
-            other: row.get::<i32, _>("other") as i64,
+            total: row.try_get("total")?,
+            students: row.try_get("students")?,
+            teachers: row.try_get("teachers")?,
+            administrators: row.try_get("administrators")?,
+            other: row.try_get("other")?,
         })
     }
 }
@@ -839,20 +902,32 @@ impl CourseRepository for SqliteRepository {
     async fn upsert_course(&self, course: &Course) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(
-            "INSERT OR REPLACE INTO courses (sourced_id, status, date_last_modified, metadata, title, school_year, course_code, org_sourced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-        )
-        .bind(&course.sourced_id)
-        .bind(status_to_str(&course.status))
-        .bind(datetime_to_str(&course.date_last_modified))
-        .bind(metadata_to_str(&course.metadata))
-        .bind(&course.title)
-        .bind(&course.school_year)
-        .bind(&course.course_code)
-        .bind(&course.org)
-        .execute(&mut *tx)
-        .await?;
+        let sql = upsert_sql(
+            "courses",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "title",
+                "school_year",
+                "course_code",
+                "org_sourced_id",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&course.sourced_id)
+            .bind(status_to_str(&course.status))
+            .bind(datetime_to_str(&course.date_last_modified))
+            .bind(metadata_to_str(&course.metadata))
+            .bind(&course.title)
+            .bind(&course.school_year)
+            .bind(&course.course_code)
+            .bind(&course.org)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query("DELETE FROM course_grades WHERE course_sourced_id = ?1")
             .bind(&course.sourced_id)
@@ -1020,22 +1095,36 @@ impl ClassRepository for SqliteRepository {
     async fn upsert_class(&self, class: &Class) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(
-            "INSERT OR REPLACE INTO classes (sourced_id, status, date_last_modified, metadata, title, class_code, class_type, location, course_sourced_id, school_sourced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        )
-        .bind(&class.sourced_id)
-        .bind(status_to_str(&class.status))
-        .bind(datetime_to_str(&class.date_last_modified))
-        .bind(metadata_to_str(&class.metadata))
-        .bind(&class.title)
-        .bind(&class.class_code)
-        .bind(class_type_to_str(&class.class_type))
-        .bind(&class.location)
-        .bind(&class.course)
-        .bind(&class.school)
-        .execute(&mut *tx)
-        .await?;
+        let sql = upsert_sql(
+            "classes",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "title",
+                "class_code",
+                "class_type",
+                "location",
+                "course_sourced_id",
+                "school_sourced_id",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&class.sourced_id)
+            .bind(status_to_str(&class.status))
+            .bind(datetime_to_str(&class.date_last_modified))
+            .bind(metadata_to_str(&class.metadata))
+            .bind(&class.title)
+            .bind(&class.class_code)
+            .bind(class_type_to_str(&class.class_type))
+            .bind(&class.location)
+            .bind(&class.course)
+            .bind(&class.school)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query("DELETE FROM class_terms WHERE class_sourced_id = ?1")
             .bind(&class.sourced_id)
@@ -1193,23 +1282,38 @@ fn enrollment_from_row(r: &sqlx::sqlite::SqliteRow) -> Enrollment {
 #[async_trait]
 impl EnrollmentRepository for SqliteRepository {
     async fn upsert_enrollment(&self, enrollment: &Enrollment) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO enrollments (sourced_id, status, date_last_modified, metadata, user_sourced_id, class_sourced_id, school_sourced_id, role, is_primary, begin_date, end_date)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
-        )
-        .bind(&enrollment.sourced_id)
-        .bind(status_to_str(&enrollment.status))
-        .bind(datetime_to_str(&enrollment.date_last_modified))
-        .bind(metadata_to_str(&enrollment.metadata))
-        .bind(&enrollment.user)
-        .bind(&enrollment.class)
-        .bind(&enrollment.school)
-        .bind(enrollment_role_to_str(&enrollment.role))
-        .bind(enrollment.primary)
-        .bind(enrollment.begin_date.as_ref().map(naive_date_to_str))
-        .bind(enrollment.end_date.as_ref().map(naive_date_to_str))
-        .execute(&self.pool)
-        .await?;
+        let sql = upsert_sql(
+            "enrollments",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "user_sourced_id",
+                "class_sourced_id",
+                "school_sourced_id",
+                "role",
+                "is_primary",
+                "begin_date",
+                "end_date",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&enrollment.sourced_id)
+            .bind(status_to_str(&enrollment.status))
+            .bind(datetime_to_str(&enrollment.date_last_modified))
+            .bind(metadata_to_str(&enrollment.metadata))
+            .bind(&enrollment.user)
+            .bind(&enrollment.class)
+            .bind(&enrollment.school)
+            .bind(enrollment_role_to_str(&enrollment.role))
+            .bind(enrollment.primary)
+            .bind(enrollment.begin_date.as_ref().map(naive_date_to_str))
+            .bind(enrollment.end_date.as_ref().map(naive_date_to_str))
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1273,29 +1377,50 @@ impl EnrollmentRepository for SqliteRepository {
 #[async_trait]
 impl DemographicsRepository for SqliteRepository {
     async fn upsert_demographics(&self, demo: &Demographics) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO demographics (sourced_id, status, date_last_modified, metadata, birth_date, sex, american_indian_or_alaska_native, asian, black_or_african_american, native_hawaiian_or_other_pacific_islander, white, demographic_race_two_or_more_races, hispanic_or_latino_ethnicity, country_of_birth_code, state_of_birth_abbreviation, city_of_birth, public_school_residence_status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
-        )
-        .bind(&demo.sourced_id)
-        .bind(status_to_str(&demo.status))
-        .bind(datetime_to_str(&demo.date_last_modified))
-        .bind(metadata_to_str(&demo.metadata))
-        .bind(demo.birth_date.as_ref().map(naive_date_to_str))
-        .bind(demo.sex.as_ref().map(sex_to_str))
-        .bind(demo.american_indian_or_alaska_native)
-        .bind(demo.asian)
-        .bind(demo.black_or_african_american)
-        .bind(demo.native_hawaiian_or_other_pacific_islander)
-        .bind(demo.white)
-        .bind(demo.demographic_race_two_or_more_races)
-        .bind(demo.hispanic_or_latino_ethnicity)
-        .bind(&demo.country_of_birth_code)
-        .bind(&demo.state_of_birth_abbreviation)
-        .bind(&demo.city_of_birth)
-        .bind(&demo.public_school_residence_status)
-        .execute(&self.pool)
-        .await?;
+        let sql = upsert_sql(
+            "demographics",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "birth_date",
+                "sex",
+                "american_indian_or_alaska_native",
+                "asian",
+                "black_or_african_american",
+                "native_hawaiian_or_other_pacific_islander",
+                "white",
+                "demographic_race_two_or_more_races",
+                "hispanic_or_latino_ethnicity",
+                "country_of_birth_code",
+                "state_of_birth_abbreviation",
+                "city_of_birth",
+                "public_school_residence_status",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&demo.sourced_id)
+            .bind(status_to_str(&demo.status))
+            .bind(datetime_to_str(&demo.date_last_modified))
+            .bind(metadata_to_str(&demo.metadata))
+            .bind(demo.birth_date.as_ref().map(naive_date_to_str))
+            .bind(demo.sex.as_ref().map(sex_to_str))
+            .bind(demo.american_indian_or_alaska_native)
+            .bind(demo.asian)
+            .bind(demo.black_or_african_american)
+            .bind(demo.native_hawaiian_or_other_pacific_islander)
+            .bind(demo.white)
+            .bind(demo.demographic_race_two_or_more_races)
+            .bind(demo.hispanic_or_latino_ethnicity)
+            .bind(&demo.country_of_birth_code)
+            .bind(&demo.state_of_birth_abbreviation)
+            .bind(&demo.city_of_birth)
+            .bind(&demo.public_school_residence_status)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1531,40 +1656,21 @@ fn auth_method_to_str(m: &AuthMethod) -> &'static str {
     }
 }
 
+// The status vocabulary lives on the model types, shared with Postgres.
 fn parse_google_sync_status(s: &str) -> GoogleSyncStatus {
-    match s {
-        "pending" => GoogleSyncStatus::Pending,
-        "synced" => GoogleSyncStatus::Synced,
-        "error" => GoogleSyncStatus::Error,
-        "suspended" => GoogleSyncStatus::Suspended,
-        _ => GoogleSyncStatus::Pending,
-    }
+    GoogleSyncStatus::from_db(s)
 }
 
 fn google_sync_status_to_str(s: &GoogleSyncStatus) -> &'static str {
-    match s {
-        GoogleSyncStatus::Pending => "pending",
-        GoogleSyncStatus::Synced => "synced",
-        GoogleSyncStatus::Error => "error",
-        GoogleSyncStatus::Suspended => "suspended",
-    }
+    s.as_str()
 }
 
 fn parse_google_sync_run_status(s: &str) -> GoogleSyncRunStatus {
-    match s {
-        "running" => GoogleSyncRunStatus::Running,
-        "completed" => GoogleSyncRunStatus::Completed,
-        "failed" => GoogleSyncRunStatus::Failed,
-        _ => GoogleSyncRunStatus::Running,
-    }
+    GoogleSyncRunStatus::from_db(s)
 }
 
 fn google_sync_run_status_to_str(s: &GoogleSyncRunStatus) -> &'static str {
-    match s {
-        GoogleSyncRunStatus::Running => "running",
-        GoogleSyncRunStatus::Completed => "completed",
-        GoogleSyncRunStatus::Failed => "failed",
-    }
+    s.as_str()
 }
 
 // -- IdpSessionRepository --
@@ -1776,13 +1882,17 @@ impl PicturePasswordRepository for SqliteRepository {
     async fn upsert_picture_password(&self, pp: &PicturePassword) -> Result<()> {
         let sequence_json = serde_json::to_string(&pp.image_sequence)
             .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
-        sqlx::query(
-            "INSERT OR REPLACE INTO picture_passwords (user_sourced_id, image_sequence) VALUES (?1, ?2)"
-        )
-        .bind(&pp.user_sourced_id)
-        .bind(&sequence_json)
-        .execute(&self.pool)
-        .await?;
+        let sql = upsert_sql(
+            "picture_passwords",
+            &["user_sourced_id", "image_sequence"],
+            "user_sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
+            .bind(&pp.user_sourced_id)
+            .bind(&sequence_json)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1895,21 +2005,36 @@ impl IdpAuthLogRepository for SqliteRepository {
 #[async_trait]
 impl GoogleSyncStateRepository for SqliteRepository {
     async fn upsert_sync_state(&self, state: &GoogleSyncUserState) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO google_sync_state (user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, last_synced_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-        )
-        .bind(&state.user_sourced_id)
-        .bind(&state.google_id)
-        .bind(&state.google_email)
-        .bind(&state.google_ou)
-        .bind(&state.field_hash)
-        .bind(google_sync_status_to_str(&state.sync_status))
-        .bind(state.last_synced_at.as_ref().map(datetime_to_str))
-        .bind(datetime_to_str(&state.created_at))
-        .bind(datetime_to_str(&state.updated_at))
-        .execute(&self.pool)
-        .await?;
+        // `created_at` is kept on conflict, as Postgres does: it records when
+        // the user was first synced, not when the row was last touched.
+        let sql = upsert_sql(
+            "google_sync_state",
+            &[
+                "user_sourced_id",
+                "google_id",
+                "google_email",
+                "google_ou",
+                "field_hash",
+                "sync_status",
+                "last_synced_at",
+                "created_at",
+                "updated_at",
+            ],
+            "user_sourced_id",
+            &["created_at"],
+        );
+        super::dyn_query(&sql)
+            .bind(&state.user_sourced_id)
+            .bind(&state.google_id)
+            .bind(&state.google_email)
+            .bind(&state.google_ou)
+            .bind(&state.field_hash)
+            .bind(google_sync_status_to_str(&state.sync_status))
+            .bind(state.last_synced_at.as_ref().map(datetime_to_str))
+            .bind(datetime_to_str(&state.created_at))
+            .bind(datetime_to_str(&state.updated_at))
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -2124,6 +2249,18 @@ impl PasswordRepository for SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn set_password_hash_if_absent(&self, user_sourced_id: &str, hash: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE users SET password_hash = ?1 \
+             WHERE sourced_id = ?2 AND (password_hash IS NULL OR password_hash = '')",
+        )
+        .bind(hash)
+        .bind(user_sourced_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -2474,6 +2611,17 @@ impl SsoPartnerRepository for SqliteRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn set_sso_partner_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE sso_partners SET enabled = ?2, updated_at = ?3 WHERE id = ?1")
+                .bind(id)
+                .bind(enabled)
+                .bind(datetime_to_str(&Utc::now()))
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 // -- OidcCodeRepository --
@@ -2527,10 +2675,12 @@ impl OidcCodeRepository for SqliteRepository {
     }
 
     async fn delete_expired_oidc_codes(&self) -> Result<u64> {
-        let result =
-            sqlx::query("DELETE FROM oidc_authorization_codes WHERE expires_at < datetime('now')")
-                .execute(&self.pool)
-                .await?;
+        // Bound in the RFC 3339 shape `create_oidc_code` writes, never
+        // `datetime('now')`: see `DriverParity.tla` (ComparisonsAgree).
+        let result = sqlx::query("DELETE FROM oidc_authorization_codes WHERE expires_at < ?1")
+            .bind(datetime_to_str(&Utc::now()))
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected())
     }
 }
@@ -2554,10 +2704,15 @@ impl PortalSessionRepository for SqliteRepository {
     }
 
     async fn get_portal_session(&self, id: &str) -> Result<Option<PortalSession>> {
+        // `expires_at` is RFC 3339 text ("…T10:00:00+00:00") and SQLite's
+        // `datetime('now')` is "… 10:30:00": within one UTC day the space
+        // sorts below the `T`, so comparing the two returned a session that
+        // had expired earlier the same day. Bind now in the stored shape.
         let row = sqlx::query(
-            "SELECT id, user_sourced_id, created_at, expires_at FROM portal_sessions WHERE id = ?1 AND expires_at > datetime('now')"
+            "SELECT id, user_sourced_id, created_at, expires_at FROM portal_sessions WHERE id = ?1 AND expires_at > ?2"
         )
         .bind(id)
+        .bind(datetime_to_str(&Utc::now()))
         .fetch_optional(&self.pool)
         .await?;
 
@@ -2578,7 +2733,8 @@ impl PortalSessionRepository for SqliteRepository {
     }
 
     async fn delete_expired_portal_sessions(&self) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM portal_sessions WHERE expires_at < datetime('now')")
+        let result = sqlx::query("DELETE FROM portal_sessions WHERE expires_at < ?1")
+            .bind(datetime_to_str(&Utc::now()))
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
@@ -2681,9 +2837,16 @@ fn row_to_webhook_delivery(row: sqlx::sqlite::SqliteRow) -> WebhookDelivery {
         response_body: row.get("response_body"),
         attempt_count: row.get("attempt_count"),
         next_retry_at: next_retry_at.map(|s| parse_datetime(&s)),
+        payload: row.get("payload"),
         created_at: parse_datetime(row.get("created_at")),
         updated_at: parse_datetime(row.get("updated_at")),
     }
+}
+
+/// `next_retry_at` as SQLite stores it: the shape `datetime('now')` returns,
+/// so the due-time string comparisons in the queries below are correct.
+fn delivery_time_str(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 #[async_trait]
@@ -2753,17 +2916,36 @@ impl WebhookEndpointRepository for SqliteRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn update_webhook_endpoint(&self, endpoint: &WebhookEndpoint) -> Result<bool> {
+        let scoping_json =
+            serde_json::to_string(&endpoint.scoping).unwrap_or_else(|_| "{}".to_string());
+        let result = sqlx::query(
+            "UPDATE webhook_endpoints SET name = ?1, url = ?2, secret = ?3, enabled = ?4, mode = ?5,
+                security_mode = ?6, scoping_json = ?7, updated_at = datetime('now')
+             WHERE id = ?8 AND source = 'database'",
+        )
+        .bind(&endpoint.name)
+        .bind(&endpoint.url)
+        .bind(&endpoint.secret)
+        .bind(endpoint.enabled as i32)
+        .bind(webhook_mode_to_str(&endpoint.mode))
+        .bind(webhook_security_mode_to_str(&endpoint.security_mode))
+        .bind(&scoping_json)
+        .bind(&endpoint.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[async_trait]
 impl WebhookDeliveryRepository for SqliteRepository {
     async fn create_webhook_delivery(&self, delivery: &WebhookDelivery) -> Result<i64> {
-        let next_retry = delivery
-            .next_retry_at
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        let next_retry = delivery.next_retry_at.map(delivery_time_str);
         let result = sqlx::query(
-            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(&delivery.webhook_endpoint_id)
         .bind(&delivery.event_id)
@@ -2773,11 +2955,56 @@ impl WebhookDeliveryRepository for SqliteRepository {
         .bind(&delivery.response_body)
         .bind(delivery.attempt_count)
         .bind(&next_retry)
+        .bind(&delivery.payload)
         .execute(&self.pool)
         .await?;
         Ok(result.last_insert_rowid())
     }
 
+    async fn claim_delivery_attempt(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET next_retry_at = ?1, updated_at = datetime('now')
+             WHERE id = ?2 AND attempt_count = ?3 AND status IN ('pending', 'retrying')
+               AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))",
+        )
+        .bind(delivery_time_str(lease_until))
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn record_delivery_outcome(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        outcome: &crate::webhooks::models::DeliveryOutcome,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3,
+                next_retry_at = ?4, attempt_count = attempt_count + ?5, updated_at = datetime('now')
+             WHERE id = ?6 AND attempt_count = ?7 AND status IN ('pending', 'retrying')",
+        )
+        .bind(delivery_status_to_str(&outcome.status))
+        .bind(outcome.http_status)
+        .bind(&outcome.response_body)
+        .bind(outcome.next_retry_at.map(delivery_time_str))
+        .bind(i32::from(outcome.attempted))
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Guarded like `record_delivery_outcome`: a terminal delivery
+    /// (`delivered` / `failed`) is never rewritten.
     async fn update_delivery_status(
         &self,
         id: i64,
@@ -2786,7 +3013,7 @@ impl WebhookDeliveryRepository for SqliteRepository {
         response_body: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3, attempt_count = attempt_count + 1, updated_at = datetime('now') WHERE id = ?4",
+            "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3, attempt_count = attempt_count + 1, updated_at = datetime('now') WHERE id = ?4 AND status IN ('pending', 'retrying')",
         )
         .bind(delivery_status_to_str(&status))
         .bind(http_status)
@@ -2802,10 +3029,10 @@ impl WebhookDeliveryRepository for SqliteRepository {
         id: i64,
         next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<()> {
-        // Use the same string format as `create_webhook_delivery` so the
-        // string comparison in `list_pending_retries` (against SQLite's
-        // `datetime('now')` which uses the same shape) actually works.
-        let next_str = next_retry_at.map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        // Same string format as `create_webhook_delivery` so the string
+        // comparison in `list_pending_retries` (against SQLite's
+        // `datetime('now')`, which uses the same shape) actually works.
+        let next_str = next_retry_at.map(delivery_time_str);
         sqlx::query(
             "UPDATE webhook_deliveries SET next_retry_at = ?1, updated_at = datetime('now') WHERE id = ?2",
         )
@@ -3082,6 +3309,77 @@ impl AdSyncRunRepository for SqliteRepository {
             .await?;
         Ok(rows.iter().map(row_to_ad_sync_run).collect())
     }
+
+    async fn claim_ad_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AdSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "ad_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| AdSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: AdSyncRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            groups_created: 0,
+            groups_updated: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
+    }
+}
+
+/// The claim behind `claim_ad_sync_run` / `claim_entra_sync_run` (the two
+/// run tables share their shape): mark stale `running` rows failed, then
+/// insert a `running` row in ONE statement that refuses while any row is
+/// running. SQLite serialises writers, so two claimers cannot both insert.
+/// Returns the new row's id and start time, or `None` when a run is in
+/// flight. `table` is one of the two literal table names, never input.
+async fn claim_directory_sync_run(
+    pool: &sqlx::SqlitePool,
+    table: &'static str,
+    dry_run: bool,
+    stale_before: DateTime<Utc>,
+) -> Result<Option<(String, DateTime<Utc>)>> {
+    // `table` is a 'static literal chosen by the caller, so interpolating it
+    // cannot inject anything; every value is still a bind parameter.
+    let running: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, started_at FROM {table} WHERE status = 'running'"
+    )))
+    .fetch_all(pool)
+    .await?;
+    let now = Utc::now();
+    for (id, started_at) in running {
+        if parse_datetime(&started_at) < stale_before {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET status = 'failed', completed_at = ?2, error_details = ?3 \
+                 WHERE id = ?1 AND status = 'running'"
+            )))
+            .bind(&id)
+            .bind(datetime_to_str(&now))
+            .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+            .execute(pool)
+            .await?;
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {table} (id, started_at, status, dry_run) \
+         SELECT ?1, ?2, 'running', ?3 \
+         WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE status = 'running')"
+    )))
+    .bind(&id)
+    .bind(datetime_to_str(&now))
+    .bind(dry_run as i32)
+    .execute(pool)
+    .await?;
+    Ok((inserted.rows_affected() == 1).then_some((id, now)))
 }
 
 fn row_to_entra_state(r: &sqlx::sqlite::SqliteRow) -> EntraUserState {
@@ -3238,6 +3536,28 @@ impl EntraSyncRunRepository for SqliteRepository {
             .await?;
         Ok(rows.iter().map(row_to_entra_run).collect())
     }
+
+    async fn claim_entra_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<EntraSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "entra_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| EntraSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: EntraRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
+    }
 }
 
 #[async_trait]
@@ -3313,12 +3633,23 @@ impl AccessTokenRepository for SqliteRepository {
     }
 
     async fn get_access_token(&self, token: &str) -> Result<Option<AccessToken>> {
-        let row: Option<AccessToken> =
-            sqlx::query_as("SELECT * FROM access_tokens WHERE token = ?1")
-                .bind(token)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row)
+        // Mapped by hand like every other row (and like the Postgres driver),
+        // so sqlx's derive macros are not needed anywhere in the workspace.
+        let row = sqlx::query(
+            "SELECT token, client_id, user_sourced_id, scopes, created_at, expires_at, revoked_at FROM access_tokens WHERE token = ?1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| AccessToken {
+            token: r.get("token"),
+            client_id: r.get("client_id"),
+            user_sourced_id: r.get("user_sourced_id"),
+            scopes: r.get("scopes"),
+            created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
+            revoked_at: r.get("revoked_at"),
+        }))
     }
 
     async fn revoke_access_token(&self, token: &str) -> Result<()> {
@@ -4083,15 +4414,6 @@ impl FilterSql {
     }
 }
 
-/// Escape the LIKE metacharacters so a user typing `50%` searches for the
-/// literal string. Paired with `ESCAPE '\'` at every use site.
-fn escape_like(input: &str) -> String {
-    input
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 /// Run the `COUNT(*)` and the windowed `SELECT` from one [`FilterSql`].
 ///
 /// `columns`, `table` and `order_by` are literals from this file; `filter`
@@ -4246,6 +4568,36 @@ fn bind_patch_value<'q>(q: SqliteQuery<'q>, value: &PatchValue) -> SqliteQuery<'
     }
 }
 
+/// A site boundary over `assets.school_org_sourced_id`: `IN (…)`, widened
+/// to `(… OR IS NULL)` when the unassigned pool is granted. The values are
+/// bound into `f`; the returned condition is for the caller to place — on the
+/// assets table directly, or inside the event filter's `assets` subquery —
+/// so the two cannot drift on how a boundary reads. `None` for an empty list,
+/// which means no restriction.
+fn school_scope_condition(
+    f: &mut FilterSql,
+    schools: &[String],
+    include_unscoped: bool,
+) -> Option<String> {
+    if schools.is_empty() {
+        return None;
+    }
+    let placeholders: Vec<String> = schools
+        .iter()
+        .map(|v| {
+            let n = f.next_placeholder();
+            f.binds.push(v.clone());
+            format!("?{n}")
+        })
+        .collect();
+    let in_list = format!("school_org_sourced_id IN ({})", placeholders.join(", "));
+    Some(if include_unscoped {
+        format!("({in_list} OR school_org_sourced_id IS NULL)")
+    } else {
+        in_list
+    })
+}
+
 /// Every [`AssetFilter`] field pushed into SQL.
 fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
     let mut f = FilterSql::default();
@@ -4265,41 +4617,30 @@ fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
     if let Some(v) = &filter.school_org_sourced_id {
         f.text_eq("school_org_sourced_id", v.clone());
     }
-    if !filter.school_org_sourced_ids.is_empty() {
-        // An IN list rather than a second equality, and ANDed with the single
-        // filter above so an operator's choice narrows *within* the token's
-        // boundary and can never widen past it.
-        let placeholders: Vec<String> = filter
-            .school_org_sourced_ids
-            .iter()
-            .map(|v| {
-                let n = f.next_placeholder();
-                f.binds.push(v.clone());
-                format!("?{n}")
-            })
-            .collect();
-        if filter.include_unscoped_school {
-            f.conditions.push(format!(
-                "(school_org_sourced_id IN ({}) OR school_org_sourced_id IS NULL)",
-                placeholders.join(", ")
-            ));
-        } else {
-            f.conditions.push(format!(
-                "school_org_sourced_id IN ({})",
-                placeholders.join(", ")
-            ));
-        }
+    // An IN list rather than a second equality, and ANDed with the single
+    // filter above so an operator's choice narrows *within* the token's
+    // boundary and can never widen past it.
+    if let Some(condition) = school_scope_condition(
+        &mut f,
+        &filter.school_org_sourced_ids,
+        filter.include_unscoped_school,
+    ) {
+        f.conditions.push(condition);
+    }
+    if filter.no_school {
+        f.bare("school_org_sourced_id IS NULL");
     }
     if let Some(v) = &filter.assigned_user_sourced_id {
         f.text_eq("assigned_user_sourced_id", v.clone());
     }
     if let Some(prefix) = &filter.org_unit_path_prefix {
-        // The OU itself plus everything strictly below it. A bare
-        // `LIKE '/Students%'` would also swallow `/StudentsArchive`.
+        // The OU itself plus everything strictly below it, normalised the
+        // same way as the Postgres driver (`ou_prefix_patterns`).
+        let (exact, like) = super::ou_prefix_patterns(prefix);
         let exact_n = f.next_placeholder();
-        f.binds.push(prefix.clone());
+        f.binds.push(exact);
         let like_n = f.next_placeholder();
-        f.binds.push(format!("{}/%", escape_like(prefix)));
+        f.binds.push(like);
         f.conditions.push(format!(
             "(org_unit_path = ?{exact_n} OR org_unit_path LIKE ?{like_n} ESCAPE '\\')"
         ));
@@ -4314,6 +4655,15 @@ fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
     }
     if let Some(d) = filter.warranty_before {
         f.text_cmp("warranty_expires", "<", naive_date_to_str(&d));
+    }
+    if let Some(d) = filter.aue_from {
+        f.text_cmp("aue_date", ">=", naive_date_to_str(&d));
+    }
+    if let Some(d) = filter.warranty_from {
+        f.text_cmp("warranty_expires", ">=", naive_date_to_str(&d));
+    }
+    if filter.aue_unknown {
+        f.bare("aue_date IS NULL");
     }
     if let Some(term) = &filter.search {
         // SQLite's LIKE is already case-insensitive for ASCII.
@@ -4343,9 +4693,11 @@ impl AssetRepository for SqliteRepository {
     }
 
     async fn upsert_asset(&self, asset: &Asset) -> Result<()> {
-        let sql = format!(
-            "INSERT OR REPLACE INTO assets ({ASSET_COLUMNS}) VALUES ({ASSET_INSERT_PLACEHOLDERS})"
-        );
+        // In place: `asset_events.asset_id` is ON DELETE RESTRICT, so a
+        // delete-and-reinsert fails for any asset with history (see
+        // `upsert_sql`). The whole row is still the caller's, as documented.
+        let columns: Vec<&str> = ASSET_COLUMNS.split(',').map(str::trim).collect();
+        let sql = upsert_sql("assets", &columns, "id", &[]);
         bind_asset(super::dyn_query(&sql), asset)
             .execute(&self.pool)
             .await?;
@@ -4504,7 +4856,7 @@ impl AssetRepository for SqliteRepository {
     }
 
     async fn update_asset(&self, id: &str, patch: &AssetPatch) -> Result<bool> {
-        update_asset_on(&self.pool, id, patch).await
+        update_asset_on(&self.pool, id, patch, &[]).await
     }
 
     async fn apply_patch_with_event(
@@ -4513,17 +4865,36 @@ impl AssetRepository for SqliteRepository {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
+        self.apply_patch_guarded(
+            id,
+            &super::repository::AssetGuard::NONE,
+            patch,
+            std::slice::from_ref(event),
+        )
+        .await
+    }
+
+    async fn apply_patch_guarded(
+        &self,
+        id: &str,
+        guard: &super::repository::AssetGuard<'_>,
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = update_asset_on(&mut *tx, id, patch).await?;
-        // A missing asset rolls back rather than logging an event against an id
-        // that does not exist. `asset_events.asset_id` is a RESTRICT foreign
-        // key, so the insert would fail anyway — returning false is the honest
+        let updated = update_asset_guarded_on(&mut *tx, id, patch, guard).await?;
+        // A missing asset (or one that no longer passes the guard) rolls back rather
+        // than logging an event against a change that did not happen.
+        // `asset_events.asset_id` is a RESTRICT foreign key, so the insert
+        // would fail anyway for a missing row — returning false is the honest
         // answer, and it keeps the two backends behaving identically.
         if !updated {
             tx.rollback().await?;
             return Ok(false);
         }
-        append_event_on(&mut *tx, event).await?;
+        for event in events {
+            append_event_on(&mut *tx, event).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -4532,12 +4903,38 @@ impl AssetRepository for SqliteRepository {
 /// The `UPDATE assets` statement, over any executor, so the plain and the
 /// transactional callers cannot drift on set-clause, `updated_at` stamping or
 /// the empty-patch case.
-async fn update_asset_on<'e, E>(exec: E, id: &str, patch: &AssetPatch) -> Result<bool>
+async fn update_asset_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    guard: &[MatchState],
+) -> Result<bool>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
+    update_asset_guarded_on(
+        exec,
+        id,
+        patch,
+        &super::repository::AssetGuard::match_state_in(guard),
+    )
+    .await
+}
+
+/// [`update_asset_on`] with the full [`AssetGuard`](super::repository::AssetGuard):
+/// a match-state set and, optionally, the exact assignee the row must hold.
+async fn update_asset_guarded_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    asset_guard: &super::repository::AssetGuard<'_>,
+) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let guard = asset_guard.match_states;
     let changes = patch.changes();
-    if changes.is_empty() {
+    if changes.is_empty() && asset_guard.is_none() && patch.require_status.is_empty() {
         let exists = sqlx::query("SELECT 1 FROM assets WHERE id = ?1")
             .bind(id)
             .fetch_optional(exec)
@@ -4545,19 +4942,53 @@ where
         return Ok(exists.is_some());
     }
 
-    let set_sql = asset_patch_set_sql(&changes);
-    let id_n = changes.len() + 2;
-    let sql = format!("UPDATE assets SET {set_sql} WHERE id = ?{id_n}");
+    // A guarded empty patch is still an UPDATE (of nothing), so the check
+    // takes the write lock and cannot race the events appended after it.
+    let set_sql = if changes.is_empty() {
+        "match_state = match_state".to_string()
+    } else {
+        asset_patch_set_sql(&changes)
+    };
+    let mut n = if changes.is_empty() {
+        1
+    } else {
+        changes.len() + 2
+    };
+    let mut sql = format!("UPDATE assets SET {set_sql} WHERE id = ?{n}");
+    if !guard.is_empty() {
+        let slots: Vec<String> = guard
+            .iter()
+            .map(|_| {
+                n += 1;
+                format!("?{n}")
+            })
+            .collect();
+        sql.push_str(&format!(" AND match_state IN ({})", slots.join(", ")));
+    }
+    if asset_guard.assignee.is_some() {
+        // `IS` compares NULL to NULL as equal, which `=` does not.
+        n += 1;
+        sql.push_str(&format!(" AND assigned_user_sourced_id IS ?{n}"));
+    }
+    // The patch's own status compare-and-set (desk lifecycle moves): closed
+    // enum literals, interpolated by the model so both drivers agree.
+    sql.push_str(&patch.status_guard_sql());
 
     let mut q = super::dyn_query(&sql);
-    for (_, value) in &changes {
-        q = bind_patch_value(q, value);
+    if !changes.is_empty() {
+        for (_, value) in &changes {
+            q = bind_patch_value(q, value);
+        }
+        q = q.bind(datetime_to_str(&Utc::now()));
     }
-    let result = q
-        .bind(datetime_to_str(&Utc::now()))
-        .bind(id)
-        .execute(exec)
-        .await?;
+    q = q.bind(id);
+    for state in guard {
+        q = q.bind(state.as_str());
+    }
+    if let Some(assignee) = asset_guard.assignee {
+        q = q.bind(assignee.map(str::to_string));
+    }
+    let result = q.execute(exec).await?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -4680,9 +5111,13 @@ impl JobRepository for SqliteRepository {
 
     async fn claim(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
         let ts = datetime_to_str(&now);
+        // `run_after` is re-checked here, not only in `next_claimable`: a
+        // worker holding a stale selection must not claim a job that failed
+        // and was re-queued with a retry delay in the meantime.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'running', started_at = ?1, attempt = attempt + 1, \
-             updated_at = ?1 WHERE id = ?2 AND status = 'queued'",
+             updated_at = ?1 WHERE id = ?2 AND status = 'queued' \
+             AND (run_after IS NULL OR run_after <= ?1)",
         )
         .bind(&ts)
         .bind(id)
@@ -4692,6 +5127,12 @@ impl JobRepository for SqliteRepository {
     }
 
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool> {
+        if !status.is_settlement() {
+            return Err(ChalkError::Sync(format!(
+                "a running job cannot be finished as {}",
+                status.as_str()
+            )));
+        }
         let ts = datetime_to_str(&Utc::now());
         let result = sqlx::query(
             "UPDATE jobs SET status = ?1, finished_at = ?2, last_error = ?3, updated_at = ?2 \
@@ -4728,12 +5169,25 @@ impl JobRepository for SqliteRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE jobs SET updated_at = ?1 WHERE id = ?2 AND status = 'running'")
+                .bind(datetime_to_str(&now))
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn fail_abandoned(&self, cutoff: DateTime<Utc>) -> Result<u64> {
         let ts = datetime_to_str(&Utc::now());
+        // The lease is `updated_at`: the claim stamps it and every heartbeat
+        // renews it. `started_at` would sweep a live job that simply runs
+        // longer than the window.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'failed', finished_at = ?1, updated_at = ?1, \
-             last_error = 'abandoned (process restart)' \
-             WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?2",
+             last_error = 'abandoned (its worker stopped renewing the lease)' \
+             WHERE status = 'running' AND updated_at < ?2",
         )
         .bind(&ts)
         .bind(datetime_to_str(&cutoff))
@@ -4792,6 +5246,17 @@ impl AssetEventRepository for SqliteRepository {
                 format!("asset_id IN (SELECT id FROM assets WHERE school_org_sourced_id = ?{n})")
             });
         }
+        // The site boundary: every granted school at once (and the pool when
+        // granted), through the same subquery, ANDed with the pick above.
+        if let Some(condition) = school_scope_condition(
+            &mut f,
+            &filter.school_org_sourced_ids,
+            filter.include_unscoped_school,
+        ) {
+            f.conditions.push(format!(
+                "asset_id IN (SELECT id FROM assets WHERE {condition})"
+            ));
+        }
         if let Some(v) = filter.since {
             f.text_cmp("created_at", ">=", datetime_to_str(&v));
         }
@@ -4828,14 +5293,10 @@ fn console_user_from_row(r: &sqlx::sqlite::SqliteRow) -> ConsoleUser {
         email: r.get("email"),
         display_name: r.get("display_name"),
         password_hash: r.get("password_hash"),
-        role: r
-            .get::<String, _>("role")
-            .parse()
-            .unwrap_or(ConsoleRole::Technician),
-        status: r
-            .get::<String, _>("status")
-            .parse()
-            .unwrap_or(ConsoleUserStatus::Active),
+        // Fail closed on an unreadable value (it used to read as an active
+        // technician): see `ConsoleRole::from_stored`.
+        role: ConsoleRole::from_stored(&r.get::<String, _>("role")),
+        status: ConsoleUserStatus::from_stored(&r.get::<String, _>("status")),
         totp_secret: r.get("totp_secret"),
         totp_confirmed: r.get::<i64, _>("totp_confirmed") != 0,
         totp_recovery: r.get("totp_recovery"),
@@ -4952,13 +5413,31 @@ impl ConsoleUserRepository for SqliteRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn set_totp_recovery(&self, id: &str, recovery_json: &str) -> Result<bool> {
+    async fn swap_totp_recovery(
+        &self,
+        id: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE console_users SET totp_recovery = ?2, updated_at = datetime('now') \
-             WHERE id = ?1",
+            "UPDATE console_users SET totp_recovery = ?3, updated_at = datetime('now') \
+             WHERE id = ?1 AND totp_recovery = ?2",
         )
         .bind(id)
-        .bind(recovery_json)
+        .bind(expected)
+        .bind(replacement)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn claim_totp_step(&self, id: &str, step: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE console_users SET totp_last_step = ?2 \
+             WHERE id = ?1 AND (totp_last_step IS NULL OR totp_last_step < ?2)",
+        )
+        .bind(id)
+        .bind(step)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -4984,17 +5463,18 @@ impl ConsoleUserRepository for SqliteRepository {
     }
 
     async fn take_totp_challenge(&self, token: &str) -> Result<Option<String>> {
-        let row =
-            sqlx::query("SELECT console_user_id, expires_at FROM totp_challenges WHERE token = ?1")
-                .bind(token)
-                .fetch_optional(&self.pool)
-                .await?;
         // Single use, success or not: a guessed-at token must not be
-        // retryable against the same challenge.
-        sqlx::query("DELETE FROM totp_challenges WHERE token = ?1")
-            .bind(token)
-            .execute(&self.pool)
-            .await?;
+        // retryable against the same challenge. One statement, as Postgres
+        // does: a SELECT followed by a DELETE let concurrent redemptions all
+        // read the row before any deleted it, so N parallel guesses rode one
+        // challenge (ConsoleSession ChallengeRedeemedOnce).
+        let row = sqlx::query(
+            "DELETE FROM totp_challenges WHERE token = ?1 \
+             RETURNING console_user_id, expires_at",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.and_then(|r| {
             let expires = parse_datetime(&r.get::<String, _>("expires_at"));
             (expires > Utc::now()).then(|| r.get("console_user_id"))
@@ -5514,29 +5994,45 @@ impl PermissionSetRepository for SqliteRepository {
     }
 
     async fn get_console_authz(&self, console_user_id: &str) -> Result<Option<ConsoleAuthz>> {
-        let user = sqlx::query(
-            "SELECT permission_set_id, include_unscoped FROM console_users WHERE id = ?1",
-        )
-        .bind(console_user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(user) = user else {
-            return Ok(None);
-        };
-        let sites: Vec<String> = sqlx::query(
-            "SELECT school_org_sourced_id FROM console_user_sites \
-             WHERE console_user_id = ?1 ORDER BY school_org_sourced_id",
+        Ok(self
+            .get_console_access(console_user_id)
+            .await?
+            .map(|a| a.authz))
+    }
+
+    async fn get_console_access(
+        &self,
+        console_user_id: &str,
+    ) -> Result<Option<crate::models::permission::ConsoleAccess>> {
+        // ONE statement: the account row and its site grants from the same
+        // committed state. Two reads let an administrator's change land in
+        // between and yield the old set with the new grants (ConsoleAuthorization
+        // NoWidening). A LEFT JOIN keeps an account with no grants as one row.
+        let rows = sqlx::query(
+            "SELECT u.role, u.status, u.permission_set_id, u.include_unscoped, \
+                    s.school_org_sourced_id AS site \
+             FROM console_users u \
+             LEFT JOIN console_user_sites s ON s.console_user_id = u.id \
+             WHERE u.id = ?1 \
+             ORDER BY s.school_org_sourced_id",
         )
         .bind(console_user_id)
         .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|r| r.get("school_org_sourced_id"))
-        .collect();
-        Ok(Some(ConsoleAuthz {
-            permission_set_id: user.get("permission_set_id"),
-            include_unscoped: user.get::<i64, _>("include_unscoped") != 0,
-            sites,
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::models::permission::ConsoleAccess {
+            role: ConsoleRole::from_stored(&first.get::<String, _>("role")),
+            status: ConsoleUserStatus::from_stored(&first.get::<String, _>("status")),
+            authz: ConsoleAuthz {
+                permission_set_id: first.get("permission_set_id"),
+                include_unscoped: first.get::<i64, _>("include_unscoped") != 0,
+                sites: rows
+                    .iter()
+                    .filter_map(|r| r.get::<Option<String>, _>("site"))
+                    .collect(),
+            },
         }))
     }
 
@@ -5632,11 +6128,42 @@ impl ItemRepository for SqliteRepository {
     }
 
     async fn delete_item(&self, id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = lock_item_stock(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        if stock.issued > 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let result = sqlx::query("DELETE FROM items WHERE id = ?1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn adjust_item_total(&self, id: &str, quantity_total: i64) -> Result<Option<StockLevel>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = lock_item_stock(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        if quantity_total < stock.issued + stock.consumed {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query("UPDATE items SET quantity_total = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(quantity_total)
+            .bind(datetime_to_str(&Utc::now()))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: quantity_total - stock.issued - stock.consumed,
+        }))
     }
 
     async fn issued_quantity(&self, item_id: &str) -> Result<i64> {
@@ -5665,35 +6192,30 @@ impl ItemRepository for SqliteRepository {
         item_id: &str,
         repair_id: &str,
         quantity: i64,
-    ) -> Result<Option<RepairPart>> {
+    ) -> Result<Option<(RepairPart, StockLevel)>> {
         if quantity <= 0 {
             return Ok(None);
         }
         let mut tx = self.pool.begin().await?;
-        let item = sqlx::query("SELECT * FROM items WHERE id = ?1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(item) = item else {
+        // Lock the stock line first: the availability read and the insert
+        // below must be one critical section, or two repairs racing for the
+        // last part both see it on the shelf.
+        let Some(stock) = lock_item_stock(&mut tx, item_id).await? else {
             return Ok(None);
         };
-        let total: i64 = item.get("quantity_total");
-        let issued: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0) FROM item_holdings \
-             WHERE item_id = ?1 AND returned_at IS NULL",
+        // A closed repair's parts list is a record: refuse rather than append
+        // to it. The no-op UPDATE also takes the repair row's lock.
+        let open = sqlx::query(
+            "UPDATE repair_records SET closed_at = closed_at WHERE id = ?1 AND closed_at IS NULL",
         )
-        .bind(item_id)
-        .fetch_one(&mut *tx)
+        .bind(repair_id)
+        .execute(&mut *tx)
         .await?;
-        let consumed: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0) FROM repair_parts WHERE item_id = ?1",
-        )
-        .bind(item_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if total - issued - consumed < quantity {
+        if open.rows_affected() == 0 || stock.available() < quantity {
+            tx.rollback().await?;
             return Ok(None);
         }
+        let item = &stock.row;
         let part = RepairPart {
             id: uuid::Uuid::new_v4().to_string(),
             repair_id: repair_id.to_string(),
@@ -5717,7 +6239,11 @@ impl ItemRepository for SqliteRepository {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Some(part))
+        let level = StockLevel {
+            before: stock.available(),
+            after: stock.available() - quantity,
+        };
+        Ok(Some((part, level)))
     }
 
     async fn list_repair_parts(&self, repair_id: &str) -> Result<Vec<RepairPart>> {
@@ -5740,7 +6266,18 @@ impl ItemRepository for SqliteRepository {
             .collect())
     }
 
-    async fn create_holding(&self, holding: &ItemHolding) -> Result<()> {
+    async fn create_holding(&self, holding: &ItemHolding) -> Result<Option<StockLevel>> {
+        if holding.quantity <= 0 {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = lock_item_stock(&mut tx, &holding.item_id).await? else {
+            return Ok(None);
+        };
+        if stock.available() < holding.quantity {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         sqlx::query(
             "INSERT INTO item_holdings (id, item_id, user_sourced_id, quantity, issued_at, returned_at, actor) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -5752,17 +6289,22 @@ impl ItemRepository for SqliteRepository {
         .bind(datetime_to_str(&holding.issued_at))
         .bind(holding.returned_at.as_ref().map(datetime_to_str))
         .bind(&holding.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: stock.available() - holding.quantity,
+        }))
     }
 
-    async fn return_holding(&self, id: &str) -> Result<bool> {
+    async fn return_holding(&self, item_id: &str, id: &str) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE item_holdings SET returned_at = ?2 \
-             WHERE id = ?1 AND returned_at IS NULL",
+            "UPDATE item_holdings SET returned_at = ?3 \
+             WHERE id = ?1 AND item_id = ?2 AND returned_at IS NULL",
         )
         .bind(id)
+        .bind(item_id)
         .bind(datetime_to_str(&Utc::now()))
         .execute(&self.pool)
         .await?;
@@ -5790,18 +6332,91 @@ impl ItemRepository for SqliteRepository {
     }
 }
 
+/// One item's stock, read inside a transaction that holds its row lock.
+struct LockedStock {
+    row: sqlx::sqlite::SqliteRow,
+    total: i64,
+    issued: i64,
+    consumed: i64,
+}
+
+impl LockedStock {
+    fn available(&self) -> i64 {
+        self.total - self.issued - self.consumed
+    }
+}
+
+/// Take the item's write lock, then read its stock. `None` when the item
+/// does not exist.
+///
+/// The no-op `UPDATE` comes first on purpose: it makes this transaction the
+/// writer *before* it reads, so a second stock movement waits here rather
+/// than reading the same availability and overdrawing. It is the same idiom
+/// as the Postgres driver's, where it takes the row lock.
+async fn lock_item_stock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    item_id: &str,
+) -> Result<Option<LockedStock>> {
+    let locked = sqlx::query("UPDATE items SET updated_at = updated_at WHERE id = ?1")
+        .bind(item_id)
+        .execute(&mut **tx)
+        .await?;
+    if locked.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let row = sqlx::query("SELECT * FROM items WHERE id = ?1")
+        .bind(item_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0) FROM item_holdings \
+         WHERE item_id = ?1 AND returned_at IS NULL",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let consumed: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0) FROM repair_parts WHERE item_id = ?1",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some(LockedStock {
+        total: row.get("quantity_total"),
+        row,
+        issued,
+        consumed,
+    }))
+}
+
 #[async_trait]
 impl AttestationRepository for SqliteRepository {
     async fn create_attestation(&self, a: &Attestation) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the loan row (a no-op write) and learn whether it is still
+        // open in the same statement: an ask is only ever about an open loan,
+        // and the lock makes the duplicate check below race-free.
+        let open = sqlx::query(
+            "UPDATE custody_records SET checked_in_at = checked_in_at \
+             WHERE id = ?1 AND checked_in_at IS NULL",
+        )
+        .bind(&a.custody_id)
+        .execute(&mut *tx)
+        .await?;
+        if open.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         // Nag, never duplicate: an open ask for the same loan wins.
         let existing: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM custody_attestations \
              WHERE custody_id = ?1 AND responded_at IS NULL",
         )
         .bind(&a.custody_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         if existing > 0 {
+            tx.rollback().await?;
             return Ok(false);
         }
         sqlx::query(
@@ -5818,8 +6433,9 @@ impl AttestationRepository for SqliteRepository {
         .bind(a.condition.map(|c| c.as_str()))
         .bind(&a.note)
         .bind(&a.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -5925,6 +6541,86 @@ impl CustodyRepository for SqliteRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn check_out_custody(
+        &self,
+        record: &CustodyRecord,
+        patch: &AssetPatch,
+        event: &NewAssetEvent,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // The asset write first: it takes the write lock, so the open-loan
+        // check below and the insert after it cannot interleave with another
+        // desk's check-out or check-in of the same device.
+        if !update_asset_on(&mut *tx, &record.asset_id, patch, &[]).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM custody_records WHERE asset_id = ?1 AND checked_in_at IS NULL",
+        )
+        .bind(&record.asset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        super::dyn_query(&format!(
+            "INSERT INTO custody_records ({CUSTODY_COLUMNS}) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+        ))
+        .bind(&record.id)
+        .bind(&record.asset_id)
+        .bind(&record.user_sourced_id)
+        .bind(datetime_to_str(&record.checked_out_at))
+        .bind(record.due_at.as_ref().map(datetime_to_str))
+        .bind(record.checked_in_at.as_ref().map(datetime_to_str))
+        .bind(&record.condition_out)
+        .bind(&record.condition_in)
+        .bind(record.agreement_acknowledged as i64)
+        .bind(&record.actor)
+        .bind(record.loaner as i64)
+        .bind(&record.signature_png)
+        .bind(record.signed_at.as_ref().map(datetime_to_str))
+        .execute(&mut *tx)
+        .await?;
+        append_event_on(&mut *tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn check_in_custody(
+        &self,
+        custody_id: &str,
+        asset_id: &str,
+        condition_in: Option<&str>,
+        patch: &AssetPatch,
+        event: &NewAssetEvent,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if !update_asset_on(&mut *tx, asset_id, patch, &[]).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let closed = sqlx::query(
+            "UPDATE custody_records SET checked_in_at = ?1, condition_in = ?2 \
+             WHERE id = ?3 AND asset_id = ?4 AND checked_in_at IS NULL",
+        )
+        .bind(datetime_to_str(&Utc::now()))
+        .bind(condition_in)
+        .bind(custody_id)
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await?;
+        if closed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        append_event_on(&mut *tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn custody_history_for_asset(&self, asset_id: &str) -> Result<Vec<CustodyRecord>> {
         let rows = super::dyn_query(&format!(
             "SELECT {CUSTODY_COLUMNS} FROM custody_records \
@@ -5970,7 +6666,24 @@ const REPAIR_COLUMNS: &str =
 
 #[async_trait]
 impl RepairRepository for SqliteRepository {
-    async fn create_repair(&self, record: &RepairRecord) -> Result<()> {
+    async fn create_repair(&self, record: &RepairRecord) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the asset row (a no-op write) before looking for an open
+        // repair, so two "Open repair" posts cannot both see none.
+        let asset = sqlx::query("UPDATE assets SET updated_at = updated_at WHERE id = ?1")
+            .bind(&record.asset_id)
+            .execute(&mut *tx)
+            .await?;
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM repair_records WHERE asset_id = ?1 AND closed_at IS NULL",
+        )
+        .bind(&record.asset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if asset.rows_affected() == 0 || open.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         super::dyn_query(&format!(
             "INSERT INTO repair_records ({REPAIR_COLUMNS}) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
@@ -5984,9 +6697,10 @@ impl RepairRepository for SqliteRepository {
         .bind(record.closed_at.as_ref().map(datetime_to_str))
         .bind(record.cost_cents)
         .bind(&record.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn open_repair_for_asset(&self, asset_id: &str) -> Result<Option<RepairRecord>> {
@@ -6055,19 +6769,26 @@ impl KbRepository for SqliteRepository {
         Ok(())
     }
 
-    async fn update_kb_article(&self, article: &KbArticle) -> Result<()> {
-        sqlx::query(
+    async fn update_kb_article(
+        &self,
+        article: &KbArticle,
+        expected_updated_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        // Compare-and-set on the version the editor loaded. Both sides go
+        // through `datetime_to_str`, the only writer of this column.
+        let res = sqlx::query(
             "UPDATE kb_articles SET title = ?1, body = ?2, published = ?3, updated_at = ?4 \
-             WHERE id = ?5",
+             WHERE id = ?5 AND updated_at = ?6",
         )
         .bind(&article.title)
         .bind(&article.body)
         .bind(article.published as i64)
         .bind(datetime_to_str(&Utc::now()))
         .bind(&article.id)
+        .bind(datetime_to_str(&expected_updated_at))
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() > 0)
     }
 
     async fn get_kb_article(&self, id: &str) -> Result<Option<KbArticle>> {
@@ -6146,6 +6867,18 @@ impl RoutingRuleRepository for SqliteRepository {
             .await?;
         Ok(())
     }
+
+    async fn routable_technicians(&self) -> Result<Option<Vec<String>>> {
+        // `ConsoleUser::is_active`, not a second copy of it in SQL.
+        let users = ConsoleUserRepository::list_console_users(self).await?;
+        Ok(Some(
+            users
+                .into_iter()
+                .filter(|u| u.is_active())
+                .map(|u| u.id)
+                .collect(),
+        ))
+    }
 }
 
 fn csat_from_row(r: &sqlx::sqlite::SqliteRow) -> CsatResponse {
@@ -6207,13 +6940,29 @@ impl CsatRepository for SqliteRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn csat_stats(&self) -> Result<CsatStats> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS sent, COUNT(score) AS responded, AVG(score) AS average \
-             FROM csat_responses",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+    async fn withdraw_csat(&self, token: &str) -> Result<bool> {
+        let result =
+            sqlx::query("DELETE FROM csat_responses WHERE token = ?1 AND responded_at IS NULL")
+                .bind(token)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn csat_stats(&self, scope: &TicketScope) -> Result<CsatStats> {
+        // The ticket listing's own boundary (`ticket_filter_sql` with no
+        // filter is exactly the scope), applied through the survey's ticket.
+        let f = ticket_filter_sql(&TicketFilter::default(), scope);
+        let sql = format!(
+            "SELECT COUNT(*) AS sent, COUNT(csat_responses.score) AS responded, \
+             AVG(csat_responses.score) AS average \
+             FROM csat_responses JOIN tickets ON tickets.id = csat_responses.ticket_id{}",
+            f.where_sql()
+        );
+        let row = f
+            .bind_all(super::dyn_query(&sql))
+            .fetch_one(&self.pool)
+            .await?;
         Ok(CsatStats {
             sent: row.get("sent"),
             responded: row.get("responded"),
@@ -6284,17 +7033,22 @@ impl ChargeRepository for SqliteRepository {
         id: &str,
         status: ChargeStatus,
         insurance_applied: bool,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        // Compare-and-set: only an outstanding charge changes disposition.
+        if !ChargeStatus::Assessed.can_transition_to(status) {
+            return Ok(false);
+        }
+        let result = sqlx::query(
             "UPDATE charges SET status = ?1, insurance_applied = ?2, \
-             updated_at = datetime('now') WHERE id = ?3",
+             updated_at = datetime('now') WHERE id = ?3 AND status = ?4",
         )
         .bind(status.as_str())
         .bind(insurance_applied as i64)
         .bind(id)
+        .bind(ChargeStatus::Assessed.as_str())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -6361,8 +7115,12 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT(resource_type) DO UPDATE SET \
                page_token = excluded.page_token, \
-               last_full_sync_at = excluded.last_full_sync_at, \
-               last_delta_at = excluded.last_delta_at, \
+               last_full_sync_at = COALESCE(MAX(google_device_sync_cursors.last_full_sync_at, \
+                 excluded.last_full_sync_at), google_device_sync_cursors.last_full_sync_at, \
+                 excluded.last_full_sync_at), \
+               last_delta_at = COALESCE(MAX(google_device_sync_cursors.last_delta_at, \
+                 excluded.last_delta_at), google_device_sync_cursors.last_delta_at, \
+                 excluded.last_delta_at), \
                status = excluded.status, \
                error_message = excluded.error_message, \
                updated_at = excluded.updated_at",
@@ -6404,6 +7162,59 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
         })
     }
 
+    /// Abandon stale `running` rows, then insert a `running` row in ONE
+    /// statement that refuses while any row is running. SQLite serialises
+    /// writers, so two claimers cannot both insert.
+    async fn claim_run(
+        &self,
+        mode: DeviceSyncMode,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeviceSyncRun>> {
+        let running: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, started_at FROM google_device_sync_runs WHERE status = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let started_at = Utc::now();
+        for (id, run_started) in running {
+            if parse_datetime(&run_started) < stale_before {
+                sqlx::query(
+                    "UPDATE google_device_sync_runs SET status = 'failed', completed_at = ?2, \
+                     error_message = ?3 WHERE id = ?1 AND status = 'running'",
+                )
+                .bind(id)
+                .bind(datetime_to_str(&started_at))
+                .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO google_device_sync_runs (started_at, status, mode, dry_run) \
+             SELECT ?1, 'running', ?2, ?3 \
+             WHERE NOT EXISTS (SELECT 1 FROM google_device_sync_runs WHERE status = 'running')",
+        )
+        .bind(datetime_to_str(&started_at))
+        .bind(mode.as_str())
+        .bind(i64::from(dry_run))
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(DeviceSyncRun {
+            id: inserted.last_insert_rowid(),
+            started_at,
+            completed_at: None,
+            status: DeviceSyncRunStatus::Running,
+            mode,
+            counters: DeviceSyncCounters::default(),
+            dry_run,
+            error_message: None,
+        }))
+    }
+
     async fn update_run_counters(&self, id: i64, counters: &DeviceSyncCounters) -> Result<()> {
         // Every counter binds as i64. `as i32` here would silently truncate a
         // district past 2^31 API calls into a negative number.
@@ -6436,7 +7247,7 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
             "UPDATE google_device_sync_runs SET status = ?1, completed_at = ?2, \
              devices_seen = ?3, devices_created = ?4, devices_updated = ?5, devices_matched = ?6, \
              devices_unmatched = ?7, api_calls = ?8, throttle_events = ?9, error_message = ?10 \
-             WHERE id = ?11",
+             WHERE id = ?11 AND status = 'running'",
         )
         .bind(status.as_str())
         .bind(datetime_to_str(&Utc::now()))
@@ -6489,7 +7300,7 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
 // -- change sets (migration 022) --
 
 const CHANGE_SET_COLUMNS: &str = "id, kind, status, created_by, plan_hash, expected_item_count, \
-     summary, created_at, committed_at";
+     summary, created_at, committed_at, claimed_at";
 
 const CHANGE_SET_ITEM_COLUMNS: &str = "id, change_set_id, asset_id, target_ref, google_device_id, \
      op, field, old_value, new_value, remote_target, status, error, applied_at";
@@ -6506,6 +7317,9 @@ fn change_set_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<ChangeSet> {
         created_at: parse_datetime(&r.get::<String, _>("created_at")),
         committed_at: r
             .get::<Option<String>, _>("committed_at")
+            .map(|s| parse_datetime(&s)),
+        claimed_at: r
+            .get::<Option<String>, _>("claimed_at")
             .map(|s| parse_datetime(&s)),
     })
 }
@@ -6536,7 +7350,7 @@ impl ChangeSetRepository for SqliteRepository {
         let mut tx = self.pool.begin().await?;
 
         let sql = format!(
-            "INSERT INTO change_sets ({CHANGE_SET_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+            "INSERT INTO change_sets ({CHANGE_SET_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
         );
         super::dyn_query(&sql)
             .bind(&set.id)
@@ -6548,6 +7362,7 @@ impl ChangeSetRepository for SqliteRepository {
             .bind(set.summary.to_string())
             .bind(datetime_to_str(&set.created_at))
             .bind(set.committed_at.as_ref().map(datetime_to_str))
+            .bind(set.claimed_at.as_ref().map(datetime_to_str))
             .execute(&mut *tx)
             .await?;
 
@@ -6666,7 +7481,11 @@ impl ChangeSetRepository for SqliteRepository {
         plan_hash: &str,
         expected_item_count: i64,
     ) -> Result<CommitClaim> {
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE, the counterpart of Postgres' FOR UPDATE: a second
+        // claimer waits and then reads `committing`, rather than reading
+        // `planned` alongside the first and being aborted as "database is
+        // locked" when both try to write.
+        let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(
             "SELECT status, plan_hash, expected_item_count FROM change_sets WHERE id = ?1",
@@ -6705,10 +7524,13 @@ impl ChangeSetRepository for SqliteRepository {
             });
         }
 
+        // claimed_at is what the interrupted-commit window runs from.
         let result = sqlx::query(
-            "UPDATE change_sets SET status = 'committing' WHERE id = ?1 AND status = 'planned'",
+            "UPDATE change_sets SET status = 'committing', claimed_at = ?2 \
+             WHERE id = ?1 AND status = 'planned'",
         )
         .bind(id)
+        .bind(datetime_to_str(&Utc::now()))
         .execute(&mut *tx)
         .await?;
 
@@ -6734,18 +7556,53 @@ impl ChangeSetRepository for SqliteRepository {
         // thing back — there is no state where the asset moved but its history
         // and item status disagree. Deliberately does not call the other trait
         // methods: those run on `self.pool` and would each be their own atom.
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE: the drift check below reads the asset, and no other
+        // writer may change it between that read and this transaction's write.
+        let mut tx = self.begin_write().await?;
 
-        let row = sqlx::query("SELECT asset_id FROM change_set_items WHERE id = ?1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row = sqlx::query(
+            "SELECT asset_id, field, old_value, remote_target, op \
+             FROM change_set_items WHERE id = ?1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else {
             return Err(ChalkError::Sync(format!(
                 "change set item {item_id} not found"
             )));
         };
         let asset_id: Option<String> = row.get("asset_id");
+
+        // Compare-and-set: a local item writes only over the value its
+        // preview showed. Google items are not checked — Google already
+        // applied them, and the mirror records what it now holds.
+        let local = row.get::<String, _>("remote_target") == RemoteTarget::Local.as_str()
+            && row.get::<String, _>("op") != ChangeSetOp::Create.as_str();
+        let column = crate::models::change_set::drift_checked_column(
+            row.get::<Option<String>, _>("field").as_deref(),
+        );
+        if let (true, Some(_), Some(column), Some(asset_id)) =
+            (local, asset_patch, column, asset_id.as_deref())
+        {
+            // `column` comes from DRIFT_CHECKED_COLUMNS, never from the row.
+            let current: Option<String> = super::dyn_query(&format!(
+                "SELECT CAST({column} AS TEXT) AS v FROM assets WHERE id = ?1"
+            ))
+            .bind(asset_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|r| r.get("v"));
+            let previewed: Option<String> = row.get("old_value");
+            if let Some(reason) = crate::models::change_set::drift_reason(
+                column,
+                previewed.as_deref(),
+                current.as_deref(),
+            ) {
+                // Dropping `tx` rolls back: nothing was written.
+                return Err(ChalkError::Validation(reason));
+            }
+        }
 
         if let (Some(patch), Some(asset_id)) = (asset_patch, asset_id.as_ref()) {
             let changes = patch.changes();
@@ -6865,27 +7722,77 @@ impl ChangeSetRepository for SqliteRepository {
     }
 
     async fn finish_commit(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE change_sets SET status = ?1, committed_at = ?2 WHERE id = ?3")
-            .bind(ChangeSetStatus::Committed.as_str())
+        let op = "finish_commit";
+        let sql = format!(
+            "UPDATE change_sets SET status = ?1, committed_at = ?2 WHERE id = ?3 AND {}",
+            change_set_move_guard(op, "?4")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
             .bind(datetime_to_str(&Utc::now()))
             .bind(id)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() != 1 {
+            return Err(ChalkError::Sync(format!(
+                "change set {id} is not committing; refusing to mark it committed"
+            )));
+        }
         Ok(())
     }
 
     async fn discard_change_set(&self, id: &str) -> Result<bool> {
+        let op = "discard_change_set";
+        // `claimed_at IS NULL`: a re-armed set is `planned` again, but part of
+        // it may already have landed, so "discarded — nothing was changed"
+        // would be false. Only a set no commit ever claimed is discardable.
+        let sql = format!(
+            "UPDATE change_sets SET status = ?1 WHERE id = ?2 AND claimed_at IS NULL AND {}",
+            change_set_move_guard(op, "?3")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn exclude_item(&self, change_set_id: &str, item_id: i64) -> Result<bool> {
+        // One statement: the scoping, the pending check and the planned
+        // check cannot be split by a concurrent claim.
         let result = sqlx::query(
-            "UPDATE change_sets SET status = 'discarded' WHERE id = ?1 AND status = 'planned'",
+            "UPDATE change_set_items SET status = 'skipped', error = NULL, applied_at = NULL \
+             WHERE id = ?1 AND change_set_id = ?2 AND status = 'pending' \
+             AND EXISTS (SELECT 1 FROM change_sets WHERE id = ?2 AND status = 'planned')",
         )
-        .bind(id)
+        .bind(item_id)
+        .bind(change_set_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() == 1)
     }
 
     async fn rearm_failed_items(&self, change_set_id: &str) -> Result<i64> {
+        // The set's status moves FIRST, conditionally: that write takes the
+        // lock, and when it does not land (the set is planned, discarded, or
+        // still being committed by a live worker) nothing else is touched.
+        let op = "rearm_failed_items";
         let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "UPDATE change_sets SET status = ?1 WHERE id = ?2 AND {}",
+            change_set_move_guard(op, "?3")
+        );
+        let moved = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(change_set_id)
+            .bind(datetime_to_str(&change_set_interrupted_cutoff(Utc::now())))
+            .execute(&mut *tx)
+            .await?;
+        if moved.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(0);
+        }
 
         let result = sqlx::query(
             "UPDATE change_set_items SET status = 'pending', error = NULL, applied_at = NULL \
@@ -6894,15 +7801,9 @@ impl ChangeSetRepository for SqliteRepository {
         .bind(change_set_id)
         .execute(&mut *tx)
         .await?;
-        let rearmed = result.rows_affected() as i64;
-
-        sqlx::query("UPDATE change_sets SET status = 'planned' WHERE id = ?1")
-            .bind(change_set_id)
-            .execute(&mut *tx)
-            .await?;
 
         tx.commit().await?;
-        Ok(rearmed)
+        Ok(result.rows_affected() as i64)
     }
 }
 
@@ -6976,6 +7877,23 @@ fn ticket_filter_sql(filter: &TicketFilter, scope: &TicketScope) -> FilterSql {
     }
     if let Some(v) = &filter.requester_user_sourced_id {
         f.text_eq("requester_user_sourced_id", v.clone());
+    }
+    if let Some(who) = &filter.requested_by {
+        // Either identity, matching `RequesterMatch::matches` row for row.
+        let id_n = f.next_placeholder();
+        f.binds.push(who.user_sourced_id.clone());
+        match who.email_lowercase() {
+            Some(email) => {
+                let email_n = f.next_placeholder();
+                f.binds.push(email);
+                f.conditions.push(format!(
+                    "(requester_user_sourced_id = ?{id_n} OR LOWER(TRIM(requester_email)) = ?{email_n})"
+                ));
+            }
+            None => f
+                .conditions
+                .push(format!("requester_user_sourced_id = ?{id_n}")),
+        }
     }
     if let Some(v) = &filter.school_org_sourced_id {
         f.text_eq("school_org_sourced_id", v.clone());
@@ -7183,11 +8101,12 @@ impl TicketRepository for SqliteRepository {
     }
 
     async fn append_comment(&self, comment: &NewTicketComment) -> Result<TicketComment> {
-        // One transaction: the comment and, when it is the first visible reply
-        // from somebody other than the requester, the first-response stamp.
+        // One transaction: the comment and what it does to its ticket — the
+        // first-response stamp, a requester's reply bringing it back to IT.
         // First-response time is the number a district is measured on, and
         // computing it from a second write leaves a window where the comment
-        // exists and the clock says nobody has answered.
+        // exists and the clock says nobody has answered. What the comment
+        // does is `NewTicketComment::ticket_patch`, shared with Postgres.
         let mut tx = self.pool.begin().await?;
         let now = Utc::now();
 
@@ -7209,26 +8128,50 @@ impl TicketRepository for SqliteRepository {
         .await?;
         let id = res.last_insert_rowid();
 
-        if !comment.is_internal {
-            // Only a reply the requester can see counts, and only from someone
-            // else: a requester adding "any update?" is not a first response.
-            sqlx::query(
-                "UPDATE tickets SET first_response_at = ?1, updated_at = ?1 \
-                 WHERE id = ?2 AND first_response_at IS NULL \
-                 AND (requester_user_sourced_id IS NULL OR requester_user_sourced_id IS NOT ?3)",
-            )
-            .bind(datetime_to_str(&now))
+        // The row as it stands inside this transaction (the INSERT above took
+        // SQLite's write lock, so no other writer can move it before the
+        // UPDATE below). The requester's address falls back to their roster
+        // email so mail from a roster requester is recognised as theirs.
+        let row = sqlx::query(
+            "SELECT t.status, t.requester_user_sourced_id, t.first_response_at, \
+             COALESCE(t.requester_email, u.email) AS requester_address \
+             FROM tickets t LEFT JOIN users u ON u.sourced_id = t.requester_user_sourced_id \
+             WHERE t.id = ?1",
+        )
+        .bind(&comment.ticket_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let patch = match &row {
+            Some(r) => {
+                let requester_id: Option<String> = r.get("requester_user_sourced_id");
+                let requester_address: Option<String> = r.get("requester_address");
+                let answered = r.get::<Option<String>, _>("first_response_at").is_some();
+                comment.ticket_patch(
+                    &RequesterIdentity {
+                        user_sourced_id: requester_id.as_deref(),
+                        email: requester_address.as_deref(),
+                    },
+                    TicketStatus::parse(&r.get::<String, _>("status"))?,
+                    answered,
+                    now,
+                )
+            }
+            None => TicketPatch::default(),
+        };
+        let changes = ticket_patch_changes(&patch);
+        let sql = format!(
+            "UPDATE tickets SET {} WHERE id = ?{}",
+            asset_patch_set_sql(&changes),
+            changes.len() + 2
+        );
+        let mut q = super::dyn_query(&sql);
+        for (_, value) in &changes {
+            q = bind_patch_value(q, value);
+        }
+        q.bind(datetime_to_str(&now))
             .bind(&comment.ticket_id)
-            .bind(&comment.author_user_sourced_id)
             .execute(&mut *tx)
             .await?;
-        } else {
-            sqlx::query("UPDATE tickets SET updated_at = ?1 WHERE id = ?2")
-                .bind(datetime_to_str(&now))
-                .bind(&comment.ticket_id)
-                .execute(&mut *tx)
-                .await?;
-        }
 
         tx.commit().await?;
         Ok(TicketComment {
@@ -7527,31 +8470,41 @@ mod tests {
         .await
         .unwrap();
 
-        // The FK demands a real repair — consumption belongs to one.
-        let mut a = crate::models::asset::Asset::new("dev-r");
-        a.serial_number = Some("SN-R".into());
-        repo.create_asset(&a).await.unwrap();
-        for rid in ["rep-1", "rep-2"] {
-            repo.create_repair(&crate::models::repair::RepairRecord {
-                id: rid.into(),
-                asset_id: "dev-r".into(),
-                ticket_id: None,
-                description: "hinge".into(),
-                vendor: None,
-                opened_at: Utc::now(),
-                closed_at: Some(Utc::now()),
-                cost_cents: None,
-                actor: "test".into(),
-            })
-            .await
-            .unwrap();
+        // The FK demands a real repair — consumption belongs to an open one,
+        // and one open repair per device, so two devices.
+        for (rid, aid) in [("rep-1", "dev-r"), ("rep-2", "dev-r2")] {
+            let mut a = crate::models::asset::Asset::new(aid);
+            a.serial_number = Some(format!("SN-{aid}"));
+            repo.create_asset(&a).await.unwrap();
+            assert!(repo
+                .create_repair(&crate::models::repair::RepairRecord {
+                    id: rid.into(),
+                    asset_id: aid.into(),
+                    ticket_id: None,
+                    description: "hinge".into(),
+                    vendor: None,
+                    opened_at: Utc::now(),
+                    closed_at: None,
+                    cost_cents: None,
+                    actor: "test".into(),
+                })
+                .await
+                .unwrap());
         }
 
-        let part = repo
+        let (part, level) = repo
             .consume_for_repair("part-1", "rep-1", 2)
             .await
             .unwrap()
             .expect("2 of 3 available");
+        assert_eq!(
+            level,
+            crate::models::item::StockLevel {
+                before: 3,
+                after: 1
+            },
+            "the level either side is read inside the consuming transaction"
+        );
         assert_eq!(part.item_name, "Chromebook hinge");
         assert_eq!(part.unit_cost_cents, Some(1250));
         assert_eq!(part.total_cents(), Some(2500));
@@ -7573,6 +8526,245 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        // A closed repair's parts list is a record: nothing more is added.
+        assert!(repo.close_repair("rep-1", Some(2500)).await.unwrap());
+        assert!(repo
+            .consume_for_repair("part-1", "rep-1", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(repo.list_repair_parts("rep-1").await.unwrap().len(), 1);
+    }
+
+    /// A desk move is a compare-and-set: the guarded UPDATE writes nothing,
+    /// and `apply_patch_with_event` appends no event, when the device is not
+    /// in one of the move's starting statuses.
+    #[tokio::test]
+    async fn a_status_guarded_patch_writes_nothing_outside_its_from_statuses() {
+        use crate::models::asset::{
+            ActorKind, Asset, AssetEventFilter, AssetEventType, AssetStatus, DeskAction,
+            NewAssetEvent,
+        };
+        let repo = setup().await;
+        let mut a = Asset::new("dev-g");
+        a.status = AssetStatus::Retired;
+        repo.create_asset(&a).await.unwrap();
+        let event = NewAssetEvent::simple(
+            "dev-g",
+            "test",
+            ActorKind::Technician,
+            AssetEventType::StatusChanged,
+        );
+        assert!(!repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkFound.patch(), &event)
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get_asset("dev-g").await.unwrap().unwrap().status,
+            AssetStatus::Retired
+        );
+        assert!(repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkLost.patch(), &event)
+            .await
+            .unwrap());
+        // The second "mark lost" (a double-click) is refused.
+        assert!(!repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkLost.patch(), &event)
+            .await
+            .unwrap());
+        assert!(repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkFound.patch(), &event)
+            .await
+            .unwrap());
+        let a = repo.get_asset("dev-g").await.unwrap().unwrap();
+        assert_eq!(a.status, AssetStatus::Active);
+        let events = repo
+            .list_events(
+                &AssetEventFilter::for_asset("dev-g"),
+                PageRequest::new(10, 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.total, 2, "only the two moves that happened");
+    }
+
+    /// One pending ask per open loan, decided inside the insert's own
+    /// transaction; a returned loan gets none.
+    #[tokio::test]
+    async fn attestations_are_one_per_open_loan() {
+        use crate::models::asset::Asset;
+        use crate::models::attestation::Attestation;
+        use crate::models::custody::CustodyRecord;
+        use crate::models::user::User;
+        let repo = setup().await;
+        repo.upsert_user(&User {
+            sourced_id: "u-att".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: "att".into(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "A".into(),
+            family_name: "T".into(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        })
+        .await
+        .unwrap();
+        repo.create_asset(&Asset::new("dev-att")).await.unwrap();
+        repo.create_custody(&CustodyRecord {
+            id: "loan-att".into(),
+            asset_id: "dev-att".into(),
+            user_sourced_id: "u-att".into(),
+            checked_out_at: Utc::now(),
+            due_at: None,
+            checked_in_at: None,
+            condition_out: None,
+            condition_in: None,
+            agreement_acknowledged: false,
+            actor: "test".into(),
+            signature_png: None,
+            signed_at: None,
+            loaner: false,
+        })
+        .await
+        .unwrap();
+        let ask = |id: &str| Attestation {
+            id: id.into(),
+            custody_id: "loan-att".into(),
+            token: format!("tok-{id}"),
+            requested_at: Utc::now(),
+            responded_at: None,
+            has_item: None,
+            condition: None,
+            note: None,
+            actor: "test".into(),
+        };
+        assert!(repo.create_attestation(&ask("a1")).await.unwrap());
+        assert!(
+            !repo.create_attestation(&ask("a2")).await.unwrap(),
+            "pending"
+        );
+        assert!(repo.close_custody("loan-att", None, "test").await.unwrap());
+        repo.respond_attestation(
+            "tok-a1",
+            true,
+            crate::models::attestation::AttestCondition::Good,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !repo.create_attestation(&ask("a3")).await.unwrap(),
+            "returned"
+        );
+        assert_eq!(repo.list_attestations().await.unwrap().len(), 1);
+    }
+
+    /// Stock movements are atomic against the shelf: issuing, adjusting and
+    /// deleting all check availability inside the transaction that writes,
+    /// and a holding is returned only through its own item.
+    #[tokio::test]
+    async fn item_stock_movements_never_overdraw_and_returns_stay_on_their_item() {
+        use crate::models::item::{Item, ItemHolding, ItemType, StockLevel};
+        use crate::models::user::User;
+        let repo = setup().await;
+        let user = User {
+            sourced_id: "u-stock".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: "stock".into(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "S".into(),
+            family_name: "T".into(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        };
+        repo.upsert_user(&user).await.unwrap();
+        for (id, kind) in [("chg", ItemType::Accessory), ("pen", ItemType::Consumable)] {
+            repo.create_item(&Item {
+                id: id.into(),
+                name: id.into(),
+                item_type: kind,
+                notes: None,
+                quantity_total: 3,
+                school_org_sourced_id: None,
+                unit_cost_cents: None,
+                low_stock_threshold: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        let holding = |id: &str, item: &str, quantity: i64| ItemHolding {
+            id: id.into(),
+            item_id: item.into(),
+            user_sourced_id: "u-stock".into(),
+            quantity,
+            issued_at: Utc::now(),
+            returned_at: None,
+            actor: "test".into(),
+        };
+
+        assert_eq!(
+            repo.create_holding(&holding("h1", "chg", 2)).await.unwrap(),
+            Some(StockLevel {
+                before: 3,
+                after: 1
+            })
+        );
+        // Two more than the one left: refused, nothing written.
+        assert_eq!(
+            repo.create_holding(&holding("h2", "chg", 2)).await.unwrap(),
+            None
+        );
+        assert_eq!(repo.issued_quantity("chg").await.unwrap(), 2);
+        assert_eq!(
+            repo.create_holding(&holding("h0", "chg", 0)).await.unwrap(),
+            None
+        );
+
+        // The total cannot drop below what is out with people.
+        assert_eq!(repo.adjust_item_total("chg", 1).await.unwrap(), None);
+        assert_eq!(
+            repo.adjust_item_total("chg", 5).await.unwrap(),
+            Some(StockLevel {
+                before: 1,
+                after: 3
+            })
+        );
+
+        // A holding returns only through its own item.
+        repo.create_holding(&holding("hp", "pen", 1)).await.unwrap();
+        assert!(!repo.return_holding("chg", "hp").await.unwrap());
+        assert_eq!(repo.issued_quantity("pen").await.unwrap(), 1);
+        assert!(repo.return_holding("chg", "h1").await.unwrap());
+        assert!(!repo.return_holding("chg", "h1").await.unwrap(), "once");
+
+        // Deleting is refused while stock is out, allowed once it is back.
+        assert!(!repo.delete_item("pen").await.unwrap());
+        assert!(repo.get_item("pen").await.unwrap().is_some());
+        assert!(repo.delete_item("chg").await.unwrap());
+        assert!(!repo.delete_item("missing").await.unwrap());
     }
 
     #[tokio::test]
@@ -7865,9 +9057,20 @@ mod tests {
         assert_eq!(outstanding_balance_cents(&charges), 8000);
 
         // Waive the $30 fine under a protection plan; the balance drops to $50.
-        repo.update_charge_status(&waivable, ChargeStatus::Waived, true)
+        assert!(repo
+            .update_charge_status(&waivable, ChargeStatus::Waived, true)
             .await
-            .unwrap();
+            .unwrap());
+        // Dispositions are final: a second tab's "mark settled" changes
+        // nothing, and nothing moves a charge back to assessed.
+        assert!(!repo
+            .update_charge_status(&waivable, ChargeStatus::SettledExternally, true)
+            .await
+            .unwrap());
+        assert!(!repo
+            .update_charge_status(&waivable, ChargeStatus::Assessed, true)
+            .await
+            .unwrap());
         let after = repo.list_charges_for_user("u-1").await.unwrap();
         assert_eq!(outstanding_balance_cents(&after), 5000);
         // The waiver recorded that insurance was applied.
@@ -8357,6 +9560,81 @@ mod tests {
         let all_filter = UserFilter::default();
         let all = repo.list_users(&all_filter).await.unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    /// Every role is stored and read back as itself. A role the mapping did
+    /// not name (OneRoster's `relative`, before it was added) came back from
+    /// the database as a student.
+    #[tokio::test]
+    async fn every_role_round_trips_through_the_roster() {
+        let repo = setup().await;
+        repo.upsert_org(&sample_org()).await.unwrap();
+        for (i, role) in RoleType::ALL.iter().enumerate() {
+            let mut user = sample_user();
+            user.sourced_id = format!("role-{i}");
+            user.username = format!("role{i}");
+            user.user_ids.clear();
+            user.email = None;
+            user.role = role.clone();
+            repo.upsert_user(&user).await.unwrap();
+            let fetched = repo.get_user(&user.sourced_id).await.unwrap().unwrap();
+            assert_eq!(&fetched.role, role);
+            let filtered = repo
+                .list_users(&UserFilter {
+                    role: Some(role.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(filtered.len(), 1, "{role:?}");
+        }
+    }
+
+    /// Regression: the console's SSO toggle read the whole partner row and
+    /// wrote it all back, so an edit saved between the read and the write
+    /// was reverted. The toggle now writes only the switch.
+    #[tokio::test]
+    async fn toggling_a_partner_keeps_an_edit_made_since_it_was_read() {
+        let repo = setup().await;
+        let partner = SsoPartner {
+            id: "p-1".into(),
+            name: "Canvas".into(),
+            logo_url: None,
+            protocol: SsoProtocol::Oidc,
+            enabled: true,
+            source: SsoPartnerSource::Database,
+            tenant_id: None,
+            roles: vec![],
+            audience: None,
+            saml_entity_id: None,
+            saml_acs_url: None,
+            oidc_client_id: Some("client".into()),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_uris: vec!["https://old.example/cb".into()],
+            launch_url: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        repo.upsert_sso_partner(&partner).await.unwrap();
+        let read_by_toggle = repo.get_sso_partner("p-1").await.unwrap().unwrap();
+
+        // Another tab saves an edit.
+        let mut edited = partner.clone();
+        edited.name = "Canvas LMS".into();
+        edited.oidc_redirect_uris = vec!["https://new.example/cb".into()];
+        repo.upsert_sso_partner(&edited).await.unwrap();
+
+        assert!(repo
+            .set_sso_partner_enabled(&read_by_toggle.id, !read_by_toggle.enabled)
+            .await
+            .unwrap());
+        let now = repo.get_sso_partner("p-1").await.unwrap().unwrap();
+        assert!(!now.enabled, "the toggle landed");
+        assert_eq!(now.name, "Canvas LMS", "the edit survived");
+        assert_eq!(now.oidc_redirect_uris, vec!["https://new.example/cb"]);
+        assert!(now.updated_at >= edited.updated_at);
+
+        assert!(!repo.set_sso_partner_enabled("nope", true).await.unwrap());
     }
 
     #[tokio::test]
@@ -10062,6 +11340,7 @@ mod tests {
             response_body: None,
             attempt_count: 0,
             next_retry_at: None,
+            payload: Some(r#"{"event_id":"evt-001"}"#.to_string()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -11940,6 +13219,117 @@ mod tests {
         );
     }
 
+    /// A site boundary over the event log reads every granted school at
+    /// once, takes the unassigned pool only when granted, and composes with
+    /// an operator's single-school pick by intersection.
+    #[tokio::test]
+    async fn events_can_be_scoped_to_several_schools_and_the_pool() {
+        let repo = asset_setup().await;
+        // org-001 is the district org; assets reference orgs, so it stands
+        // in for a second school here.
+        for (id, school) in [
+            ("ev-hs", Some("org-002")),
+            ("ev-dist", Some("org-001")),
+            ("ev-none", None),
+        ] {
+            let mut a = Asset::new(id);
+            a.school_org_sourced_id = school.map(str::to_string);
+            repo.create_asset(&a).await.unwrap();
+            repo.append_event(&NewAssetEvent::simple(
+                id,
+                "system:google-sync",
+                ActorKind::System,
+                AssetEventType::Imported,
+            ))
+            .await
+            .unwrap();
+        }
+        let ids = |filter: AssetEventFilter| {
+            let repo = &repo;
+            async move {
+                let mut ids: Vec<String> = repo
+                    .list_events(&filter, PageRequest::new(50, 0))
+                    .await
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .map(|e| e.asset_id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        let both = vec!["org-001".to_string(), "org-002".to_string()];
+
+        assert_eq!(
+            ids(AssetEventFilter {
+                school_org_sourced_ids: both.clone(),
+                ..Default::default()
+            })
+            .await,
+            ["ev-dist", "ev-hs"],
+            "every granted school, never the pool by default"
+        );
+        assert_eq!(
+            ids(AssetEventFilter {
+                school_org_sourced_ids: vec!["org-002".into()],
+                include_unscoped_school: true,
+                ..Default::default()
+            })
+            .await,
+            ["ev-hs", "ev-none"],
+            "the pool joins only with the grant"
+        );
+        assert_eq!(
+            ids(AssetEventFilter {
+                school_org_sourced_id: Some("org-001".into()),
+                school_org_sourced_ids: vec!["org-002".into()],
+                ..Default::default()
+            })
+            .await,
+            Vec::<String>::new(),
+            "a pick outside the boundary narrows to nothing, never widens"
+        );
+    }
+
+    /// `no_school` is exactly the devices with no school, and stays inside
+    /// a site boundary: the pool is visible only with its grant.
+    #[tokio::test]
+    async fn assets_can_be_filtered_to_no_school() {
+        let repo = asset_setup().await;
+        let mut at_school = Asset::new("ns-hs");
+        at_school.school_org_sourced_id = Some("org-002".into());
+        repo.create_asset(&at_school).await.unwrap();
+        repo.create_asset(&Asset::new("ns-none")).await.unwrap();
+
+        let none = AssetFilter {
+            no_school: true,
+            ..Default::default()
+        };
+        let page = repo
+            .list_assets(&none, PageRequest::new(50, 0))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, "ns-none");
+        assert_eq!(repo.count_assets(&none).await.unwrap(), 1);
+
+        let scoped = AssetFilter {
+            school_org_sourced_ids: vec!["org-002".into()],
+            ..none.clone()
+        };
+        assert_eq!(
+            repo.count_assets(&scoped).await.unwrap(),
+            0,
+            "no pool grant"
+        );
+        let pooled = AssetFilter {
+            include_unscoped_school: true,
+            ..scoped
+        };
+        assert_eq!(repo.count_assets(&pooled).await.unwrap(), 1, "pool granted");
+    }
+
     /// "Everything this administrator did" — the audit question the actor
     /// column exists to answer.
     #[tokio::test]
@@ -12243,6 +13633,87 @@ mod tests {
             .is_none());
     }
 
+    /// Regression (ChromeOsDeviceSync, AtMostOneRunning): device runs had no
+    /// claim, so two overlapping runs both walked the fleet and raced to
+    /// insert the same devices. A claim is refused while a live run exists,
+    /// and racing claims admit exactly one.
+    #[tokio::test]
+    async fn device_sync_claims_admit_one_run_at_a_time() {
+        let repo = setup().await;
+        let stale_before = Utc::now() - chrono::Duration::hours(1);
+        let claims = futures_util::future::join_all(
+            (0..4).map(|_| repo.claim_run(DeviceSyncMode::Full, false, stale_before)),
+        )
+        .await;
+        let won: Vec<DeviceSyncRun> = claims.into_iter().filter_map(|c| c.unwrap()).collect();
+        assert_eq!(won.len(), 1, "exactly one racing claim wins");
+        assert!(repo
+            .claim_run(DeviceSyncMode::Full, true, stale_before)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Once it ends, the next claim succeeds.
+        repo.finish_run(
+            won[0].id,
+            DeviceSyncRunStatus::Succeeded,
+            &DeviceSyncCounters::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let next = repo
+            .claim_run(DeviceSyncMode::Full, true, stale_before)
+            .await
+            .unwrap()
+            .expect("no run in flight");
+        assert!(next.is_running() && next.dry_run);
+        assert_eq!(repo.get_run(next.id).await.unwrap().unwrap(), next);
+    }
+
+    /// Regression (ChromeOsDeviceSync, StaleRunRecovered): a crashed run
+    /// stayed `running` forever. The next claim past the stale window marks
+    /// it failed as abandoned and starts; the dead engine's late finish
+    /// cannot reopen it.
+    #[tokio::test]
+    async fn a_stale_device_sync_run_is_abandoned_by_the_next_claim() {
+        let repo = setup().await;
+        let crashed = repo
+            .claim_run(DeviceSyncMode::Full, false, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        // A cutoff after its start: the crashed run is past the window.
+        let later = Utc::now() + chrono::Duration::seconds(1);
+        let fresh = repo
+            .claim_run(DeviceSyncMode::Full, false, later)
+            .await
+            .unwrap()
+            .expect("the stale run must not block the claim");
+        let abandoned = repo.get_run(crashed.id).await.unwrap().unwrap();
+        assert_eq!(abandoned.status, DeviceSyncRunStatus::Failed);
+        assert_eq!(
+            abandoned.error_message.as_deref(),
+            Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+        );
+        assert!(abandoned.completed_at.is_some());
+
+        repo.finish_run(
+            crashed.id,
+            DeviceSyncRunStatus::Succeeded,
+            &DeviceSyncCounters::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_run(crashed.id).await.unwrap().unwrap().status,
+            DeviceSyncRunStatus::Failed,
+            "a row ends once"
+        );
+        assert!(repo.get_run(fresh.id).await.unwrap().unwrap().is_running());
+    }
+
     #[tokio::test]
     async fn device_sync_run_lifecycle() {
         let repo = setup().await;
@@ -12375,7 +13846,14 @@ mod tests {
         repo.create_asset(&other).await.unwrap();
 
         let items = vec![
-            NewChangeSetItem::update_field("asset-1", "notes", None, Some("new".into())),
+            // The old value is what the asset holds: the commit's drift check
+            // refuses an item whose preview no longer matches the device.
+            NewChangeSetItem::update_field(
+                "asset-1",
+                "notes",
+                Some("cracked screen".into()),
+                Some("new".into()),
+            ),
             NewChangeSetItem::move_ou("asset-1", "gdev-1", Some("/a".into()), "/b"),
             NewChangeSetItem::update_field("asset-2", "location", None, Some("Room 3".into())),
         ];
@@ -12814,6 +14292,60 @@ mod tests {
         assert_eq!(repo.item_status_counts("cs-1").await.unwrap().pending, 3);
     }
 
+    /// Compare-and-set: a local item whose device changed after the preview
+    /// is refused inside the atom — no asset write, no event, item untouched —
+    /// so the edit made in the meantime is not silently overwritten.
+    #[tokio::test]
+    async fn mark_item_applied_refuses_a_device_that_changed_since_preview() {
+        let repo = asset_setup().await;
+        let ids = change_set_fixture(&repo).await;
+        // Someone else edits the notes after the preview was built.
+        repo.update_asset(
+            "asset-1",
+            &AssetPatch {
+                notes: Patch::Set("replaced battery".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let patch = AssetPatch {
+            notes: Patch::Set("new".into()),
+            ..Default::default()
+        };
+        let event = NewAssetEvent::field_changed(
+            "asset-1",
+            "user-001",
+            ActorKind::Admin,
+            "notes",
+            Some("cracked screen"),
+            Some("new"),
+        );
+        let err = repo
+            .mark_item_applied(ids[0], Some(&patch), &event)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed since preview"), "{err}");
+
+        let asset = repo.get_asset("asset-1").await.unwrap().unwrap();
+        assert_eq!(asset.notes.as_deref(), Some("replaced battery"));
+        let events = repo
+            .list_events(&AssetEventFilter::default(), PageRequest::new(50, 0))
+            .await
+            .unwrap();
+        assert_eq!(events.total, 0, "nothing was written");
+        let item = repo
+            .list_items("cs-1", None, PageRequest::new(50, 0))
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.id == ids[0])
+            .unwrap();
+        assert_eq!(item.status, ChangeSetItemStatus::Pending);
+    }
+
     #[tokio::test]
     async fn mark_item_applied_rejects_an_unknown_item() {
         let repo = asset_setup().await;
@@ -12917,12 +14449,20 @@ mod tests {
     async fn rearm_clears_error_and_applied_at_on_failed_items() {
         let repo = asset_setup().await;
         let ids = change_set_fixture(&repo).await;
+        // Re-arm is for a set whose commit ran (or was interrupted): claim
+        // it, record the outcomes, finish — then re-arm.
+        assert!(repo
+            .claim_for_commit("cs-1", "hash-1", 3)
+            .await
+            .unwrap()
+            .is_claimed());
         repo.mark_item_outcome(ids[0], ChangeSetItemStatus::Failed, Some("429"))
             .await
             .unwrap();
         repo.mark_item_outcome(ids[1], ChangeSetItemStatus::Indeterminate, Some("timeout"))
             .await
             .unwrap();
+        repo.finish_commit("cs-1").await.unwrap();
 
         assert_eq!(repo.rearm_failed_items("cs-1").await.unwrap(), 3);
         let items = repo

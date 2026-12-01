@@ -356,3 +356,26 @@ async fn the_api_offers_no_way_to_change_a_device() {
         );
     }
 }
+
+/// Regression (DeviceInventoryScope, ApiClientsSeeEverything): `limit=1000`
+/// is documented, but the repository caps one listing at 500, so the API
+/// answered with 500 rows — and a client that stops at its first short page
+/// never asked for the rest. The page is now served in full.
+#[tokio::test]
+async fn a_limit_above_one_listing_is_served_in_full() {
+    let f = fixture().await;
+    let total = chalk_core::models::page::MAX_PAGE_LIMIT as usize + 7;
+    for i in 0..total {
+        let mut a = chalk_core::models::asset::Asset::new(format!("bulk-{i:04}"));
+        a.asset_tag = Some(format!("T-{i:04}"));
+        a.school_org_sourced_id = Some("org-a".into());
+        f.repo.create_asset(&a).await.unwrap();
+    }
+    let (status, body) = call(f.state.clone(), "/devices?limit=1000", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["devices"].as_array().unwrap().len(), total);
+
+    // The window still honours its offset.
+    let (_, body) = call(f.state.clone(), "/devices?limit=1000&offset=500", None).await;
+    assert_eq!(body["devices"].as_array().unwrap().len(), 7);
+}

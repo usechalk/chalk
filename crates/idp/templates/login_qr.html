@@ -73,6 +73,11 @@
         <p>Scan your badge or enter the badge code below.</p>
         <form method="POST" action="/idp/login/qr">
             <input type="text" name="badge_token" placeholder="Badge Token" required>
+            {% match redirect %}
+                {% when Some with (target) %}
+                <input type="hidden" name="redirect" value="{{ target }}">
+                {% when None %}
+            {% endmatch %}
             <button type="submit">Sign In</button>
         </form>
         <a href="/idp/login">Back to Login</a>

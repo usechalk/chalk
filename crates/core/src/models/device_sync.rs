@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 
 use super::str_enum::str_enum;
 
+/// How long a device sync run may stay `running` before the next claim
+/// treats it as abandoned (its process died, or its final write failed) and
+/// marks it failed. A fleet walk of even a large district takes minutes; a
+/// run this old is not coming back, and until it is reaped it blocks every
+/// later run (only one may run at a time).
+pub const DEVICE_SYNC_STALE_AFTER_HOURS: i64 = 2;
+
+/// The cutoff a claim made at `now` abandons running rows older than.
+pub fn device_sync_stale_before(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::hours(DEVICE_SYNC_STALE_AFTER_HOURS)
+}
+
 str_enum! {
     /// Which Directory API collection a cursor tracks.
     pub enum DeviceSyncResource {
@@ -29,6 +41,19 @@ str_enum! {
         Error => "error",
     }
     with_default
+}
+
+impl DeviceSyncCursorStatus {
+    /// The status persisted after a page is ingested: `running` while Google
+    /// has handed back another page token, `idle` once the walk is complete.
+    /// (`error` is written only by a failure, never by a successful page.)
+    pub fn after_page(has_next_page: bool) -> Self {
+        if has_next_page {
+            Self::Running
+        } else {
+            Self::Idle
+        }
+    }
 }
 
 str_enum! {
@@ -141,10 +166,23 @@ pub struct DeviceSyncRun {
     pub error_message: Option<String>,
 }
 
+impl DeviceSyncRunStatus {
+    /// True for the states a run ends in. A run row moves `running → one of
+    /// these` exactly once and never moves again.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
+    /// The run-row state machine: only a running run may end.
+    pub fn can_transition_to(&self, to: Self) -> bool {
+        !self.is_terminal() && to.is_terminal()
+    }
+}
+
 impl DeviceSyncRun {
     /// True while the run has not reached a terminal state.
     pub fn is_running(&self) -> bool {
-        self.status == DeviceSyncRunStatus::Running
+        !self.status.is_terminal()
     }
 }
 
@@ -217,6 +255,42 @@ mod tests {
         assert_eq!(a.devices_seen, 7);
         assert_eq!(a.devices_created, 2);
         assert_eq!(a.api_calls, 2);
+    }
+
+    #[test]
+    fn a_page_leaves_the_cursor_running_until_the_last_one() {
+        assert_eq!(
+            DeviceSyncCursorStatus::after_page(true),
+            DeviceSyncCursorStatus::Running
+        );
+        assert_eq!(
+            DeviceSyncCursorStatus::after_page(false),
+            DeviceSyncCursorStatus::Idle
+        );
+    }
+
+    #[test]
+    fn a_run_row_ends_once() {
+        use DeviceSyncRunStatus::*;
+        assert!(!Running.is_terminal());
+        for end in [Succeeded, Failed, Cancelled] {
+            assert!(end.is_terminal());
+            assert!(Running.can_transition_to(end));
+            for next in DeviceSyncRunStatus::ALL {
+                assert!(!end.can_transition_to(*next), "{end:?} -> {next:?}");
+            }
+        }
+        assert!(!Running.can_transition_to(Running));
+    }
+
+    #[test]
+    fn the_stale_cutoff_is_the_window_before_now() {
+        let now = Utc::now();
+        let cutoff = device_sync_stale_before(now);
+        assert_eq!(
+            now - cutoff,
+            chrono::Duration::hours(DEVICE_SYNC_STALE_AFTER_HOURS)
+        );
     }
 
     #[test]

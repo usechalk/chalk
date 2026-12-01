@@ -193,6 +193,23 @@ impl ConsoleAuthz {
     }
 }
 
+/// Everything the request pipeline needs about one console account, read in
+/// a single statement (`PermissionSetRepository::get_console_access`).
+///
+/// One statement on purpose. The set assignment and the site grants used to
+/// be two reads, and an administrator's change landing between them produced
+/// a principal no administrator ever configured: the *old* set with the *new*
+/// grants, which can be wider than both (TLC found it; see
+/// `formal/tla/ConsoleAuthorization.tla`, `NoWidening`). The status and role
+/// ride along for the same reason: a disable must not be read from a
+/// different moment than the grants it disables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsoleAccess {
+    pub role: super::console_user::ConsoleRole,
+    pub status: super::console_user::ConsoleUserStatus,
+    pub authz: ConsoleAuthz,
+}
+
 /// The permissions a built-in role grants — computed, never stored.
 pub fn preset_for(role: super::console_user::ConsoleRole) -> Vec<Permission> {
     use super::console_user::ConsoleRole;

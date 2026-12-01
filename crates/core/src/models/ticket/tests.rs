@@ -333,3 +333,353 @@ fn ordinary_sorts_are_left_alone() {
     assert!(sql.starts_with("ORDER BY t.created_at "), "{sql}");
     assert!(!sql.contains("CASE"));
 }
+
+// ---------------------------------------------------------------------------
+// TicketLifecycle (formal/tla/TicketLifecycle.tla)
+// ---------------------------------------------------------------------------
+
+fn spec() -> chalk_formal::Spec {
+    chalk_formal::Spec::load("TicketLifecycle")
+}
+
+#[test]
+fn conforms_to_tla_ticket_lifecycle() {
+    let spec = spec();
+    let config = crate::config::HelpdeskConfig::default();
+    spec.assert_strings("Statuses", TicketStatus::ALL.iter().map(|s| s.as_str()));
+    spec.assert_predicate(
+        "ClockRuns",
+        TicketStatus::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.clock_runs(),
+    );
+    spec.assert_predicate(
+        "SettledStatuses",
+        TicketStatus::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.is_settled(),
+    );
+    spec.assert_mapping(
+        "WorkflowRank",
+        TicketStatus::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.workflow_rank(),
+    );
+    spec.assert_strings("Priorities", TicketPriority::ALL.iter().map(|p| p.as_str()));
+    spec.assert_mapping(
+        "SeverityRank",
+        TicketPriority::ALL.iter(),
+        |p| p.as_str(),
+        |p| p.severity_rank(),
+    );
+    spec.assert_mapping(
+        "ResponseHours",
+        TicketPriority::ALL.iter(),
+        |p| p.as_str(),
+        |p| config.response_hours(**p).unwrap_or(0),
+    );
+    spec.assert_mapping(
+        "ResolutionHours",
+        TicketPriority::ALL.iter(),
+        |p| p.as_str(),
+        |p| config.resolution_hours(**p).unwrap_or(0),
+    );
+    spec.assert_mapping(
+        "ResolvedAtOnEnter",
+        TicketStatus::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.resolved_at_on_enter().as_str(),
+    );
+    spec.assert_mapping(
+        "ClosedAtOnEnter",
+        TicketStatus::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.closed_at_on_enter().as_str(),
+    );
+    spec.assert_mapping(
+        "AfterRequesterReply",
+        TicketStatus::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.after_requester_reply().as_str(),
+    );
+    spec.assert_predicate(
+        "FirstResponseSources",
+        TicketSource::ALL.iter(),
+        |s| s.as_str(),
+        |s| s.may_carry_first_response(),
+    );
+}
+
+/// The spec's breach rule is the code's: only a running clock can run out.
+#[test]
+fn the_breach_rule_is_the_specs_clock_set() {
+    let clock = spec().strings("ClockRuns");
+    let past = Utc::now() - chrono::Duration::hours(1);
+    for status in TicketStatus::ALL {
+        let mut t = ticket();
+        t.status = *status;
+        t.sla_due_at = Some(past);
+        assert_eq!(t.is_breached(Utc::now()), clock.contains(status.as_str()));
+    }
+}
+
+fn apply(t: &mut Ticket, patch: &TicketPatch) {
+    use super::super::asset::Patch;
+    let stamp = |cur: &mut Option<DateTime<Utc>>, p: &Patch<DateTime<Utc>>| match p {
+        Patch::Set(v) => *cur = Some(*v),
+        Patch::Clear => *cur = None,
+        Patch::Unchanged => {}
+    };
+    if let Some(s) = patch.status {
+        t.status = s;
+    }
+    stamp(&mut t.resolved_at, &patch.resolved_at);
+    stamp(&mut t.closed_at, &patch.closed_at);
+    stamp(&mut t.first_response_at, &patch.first_response_at);
+}
+
+/// The spec's `StampsConsistent`, checked over every pair of statuses and
+/// every starting stamp combination the patch could meet.
+#[test]
+fn every_status_change_leaves_the_stamps_agreeing_with_the_status() {
+    let now = Utc::now();
+    for from in TicketStatus::ALL {
+        for to in TicketStatus::ALL {
+            for (resolved, closed) in [(false, false), (true, false), (true, true), (false, true)] {
+                let mut t = ticket();
+                t.status = *from;
+                t.resolved_at = resolved.then_some(now);
+                t.closed_at = closed.then_some(now);
+                // Only start from states the invariant already allows.
+                let consistent = |t: &Ticket| {
+                    (t.status != TicketStatus::Resolved || t.resolved_at.is_some())
+                        && (t.resolved_at.is_none() || t.status.is_settled())
+                        && (t.closed_at.is_some() == (t.status == TicketStatus::Closed))
+                };
+                if !consistent(&t) {
+                    continue;
+                }
+                apply(&mut t, &TicketPatch::status_change(*from, *to, now));
+                assert!(consistent(&t), "{from:?} -> {to:?} left {t:?}");
+            }
+        }
+    }
+}
+
+/// Regression: closed -> resolved kept `closed_at`, so a resolved ticket also
+/// claimed to be closed and any report reading the stamp counted it twice.
+#[test]
+fn reopening_a_closed_ticket_to_resolved_clears_closed_at() {
+    let now = Utc::now();
+    let patch = TicketPatch::status_change(TicketStatus::Closed, TicketStatus::Resolved, now);
+    assert_eq!(patch.closed_at, super::super::asset::Patch::Clear);
+    assert_eq!(patch.resolved_at, super::super::asset::Patch::Set(now));
+}
+
+/// Regression: re-submitting the status a ticket already has re-stamped
+/// `resolved_at`, moving "when was this fixed" to the latest button press.
+#[test]
+fn asking_for_the_current_status_writes_nothing() {
+    for status in TicketStatus::ALL {
+        let patch = TicketPatch::status_change(*status, *status, Utc::now());
+        assert!(patch.is_empty(), "{status:?} -> itself must be a no-op");
+    }
+    assert!(
+        !TicketPatch::status_change(TicketStatus::Open, TicketStatus::Closed, Utc::now())
+            .is_empty()
+    );
+}
+
+// ---- comment rules, against the spec's model of who wrote what ----------
+
+const REQ_ID: &str = "u-lisa";
+const REQ_EMAIL: &str = "lisa@example.edu";
+
+fn requester(email_only: bool) -> RequesterIdentity<'static> {
+    RequesterIdentity {
+        user_sourced_id: (!email_only).then_some(REQ_ID),
+        email: Some(REQ_EMAIL),
+    }
+}
+
+/// The spec's four comment kinds, as the handlers really build them.
+fn comment_of(kind: &str, authenticated: bool) -> NewTicketComment {
+    match kind {
+        "staff" => NewTicketComment::from_console("t-1", None, "on our way"),
+        "requester_portal" => NewTicketComment::reply("t-1", REQ_ID, "any update?")
+            .with_author_email(Some(REQ_EMAIL.into())),
+        "requester_email" | "third_party_email" => {
+            let (id, email) = if kind == "requester_email" {
+                (REQ_ID, REQ_EMAIL)
+            } else {
+                ("u-other", "colleague@example.edu")
+            };
+            NewTicketComment {
+                ticket_id: "t-1".into(),
+                author_user_sourced_id: authenticated.then(|| id.to_string()),
+                author_email: Some(email.into()),
+                body: "by mail".into(),
+                is_internal: false,
+                source: TicketSource::Email,
+                email_message_id: Some("m@x".into()),
+            }
+        }
+        other => panic!("unknown comment kind {other}"),
+    }
+}
+
+/// `Stamps` and `AuthoredByRequester` from the spec, for every kind, both
+/// requester shapes and both authentication outcomes: first response is
+/// exactly a staff comment, and only the requester's own replies reopen.
+#[test]
+fn comment_effects_match_the_spec_for_every_author() {
+    let spec = spec();
+    let sources = spec.strings("FirstResponseSources");
+    let after = spec.mapping("AfterRequesterReply");
+    let now = Utc::now();
+    for kind in [
+        "staff",
+        "requester_portal",
+        "requester_email",
+        "third_party_email",
+    ] {
+        for authenticated in [false, true] {
+            for email_only in [false, true] {
+                let c = comment_of(kind, authenticated);
+                let who = requester(email_only);
+                let by_requester = kind.starts_with("requester_");
+                assert_eq!(c.is_by_requester(&who), by_requester, "{kind}");
+                let expect_stamp = sources.contains(c.source.as_str()) && !by_requester;
+                assert_eq!(expect_stamp, kind == "staff", "the spec's own reading");
+                for status in TicketStatus::ALL {
+                    let patch = c.ticket_patch(&who, *status, false, now);
+                    assert_eq!(
+                        patch.first_response_at.is_unchanged(),
+                        !expect_stamp,
+                        "{kind} auth={authenticated} email_only={email_only}"
+                    );
+                    let target = match &after[status.as_str()] {
+                        chalk_formal::Value::Str(s) => TicketStatus::parse(s).unwrap(),
+                        v => panic!("AfterRequesterReply holds {v}"),
+                    };
+                    let moved_to = patch.status.unwrap_or(*status);
+                    let expected = if by_requester { target } else { *status };
+                    assert_eq!(moved_to, expected, "{kind} on {status:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Regression: the requester's own emailed follow-up ("any update?") on a
+/// mailed-in ticket stamped first response, clearing the breach badge for a
+/// ticket nobody had answered.
+#[test]
+fn the_requesters_emailed_follow_up_is_not_a_first_response() {
+    let c = comment_of("requester_email", false);
+    assert!(!c.is_first_response(&requester(true), false));
+    assert!(!c.is_first_response(&requester(false), false));
+}
+
+/// Regression: on Postgres a console reply (no roster author) to a ticket
+/// with no roster requester never stamped, because NULL IS DISTINCT FROM
+/// NULL is false. The rule is now one function both drivers call.
+#[test]
+fn a_console_reply_on_a_mailed_in_ticket_is_the_first_response() {
+    let c = comment_of("staff", false);
+    assert!(c.is_first_response(&requester(true), false));
+    assert!(
+        !c.is_first_response(&requester(true), true),
+        "only the first"
+    );
+    assert!(
+        !c.clone()
+            .internal()
+            .is_first_response(&requester(true), false),
+        "an internal note never counts"
+    );
+}
+
+/// Regression: "If it happens again, reply and it will come back to IT" —
+/// a requester's reply on a finished or waiting ticket now reopens it, and
+/// clears the stamps that described it as finished.
+#[test]
+fn a_requester_reply_brings_a_finished_ticket_back() {
+    let now = Utc::now();
+    let c = comment_of("requester_portal", false);
+    for status in [
+        TicketStatus::Resolved,
+        TicketStatus::Closed,
+        TicketStatus::Waiting,
+    ] {
+        let patch = c.ticket_patch(&requester(false), status, true, now);
+        assert_eq!(patch.status, Some(TicketStatus::Open), "{status:?}");
+        assert_eq!(patch.resolved_at, super::super::asset::Patch::Clear);
+        assert_eq!(patch.closed_at, super::super::asset::Patch::Clear);
+    }
+    for status in [TicketStatus::Open, TicketStatus::InProgress] {
+        assert!(c
+            .ticket_patch(&requester(false), status, true, now)
+            .is_empty());
+    }
+    // A colleague's mail does not reopen somebody else's ticket.
+    let other = comment_of("third_party_email", true);
+    assert!(other
+        .ticket_patch(&requester(false), TicketStatus::Resolved, true, now)
+        .is_empty());
+}
+
+#[test]
+fn a_stored_comment_is_matched_to_its_requester_by_either_identity() {
+    let c = TicketComment {
+        id: 1,
+        ticket_id: "t-1".into(),
+        author_user_sourced_id: None,
+        author_email: Some("LISA@example.edu ".into()),
+        body: "b".into(),
+        is_internal: false,
+        source: TicketSource::Email,
+        email_message_id: None,
+        created_at: Utc::now(),
+    };
+    assert!(c.is_by_requester(&requester(false)));
+    assert!(!c.is_by_requester(&RequesterIdentity::default()));
+}
+
+// ---- scope and ownership --------------------------------------------------
+
+/// `TicketScope::permits` is the listing SQL's boundary asked of one row.
+#[test]
+fn the_by_id_scope_check_agrees_with_the_listing_predicate() {
+    let scoped = TicketScope::Schools(vec!["org-a".into()]);
+    assert!(scoped.permits(Some("org-a")));
+    assert!(!scoped.permits(Some("org-b")));
+    assert!(!scoped.permits(None), "IN (...) never matches NULL");
+    assert!(!TicketScope::Schools(vec![]).permits(Some("org-a")));
+    assert!(TicketScope::Unrestricted.permits(None));
+    assert!(TicketScope::Unrestricted.permits(Some("org-b")));
+}
+
+#[test]
+fn a_requester_match_finds_tickets_by_roster_id_or_address() {
+    let me = RequesterMatch {
+        user_sourced_id: REQ_ID.into(),
+        email: Some(" Lisa@Example.edu".into()),
+    };
+    let mut by_id = ticket();
+    by_id.requester_user_sourced_id = Some(REQ_ID.into());
+    let mut by_mail = ticket();
+    by_mail.requester_email = Some(REQ_EMAIL.into());
+    let mut other = ticket();
+    other.requester_email = Some("someone@example.edu".into());
+    assert!(me.matches(&by_id));
+    assert!(me.matches(&by_mail));
+    assert!(!me.matches(&other));
+    assert_eq!(me.email_lowercase().as_deref(), Some(REQ_EMAIL));
+    let no_address = RequesterMatch {
+        user_sourced_id: REQ_ID.into(),
+        email: Some("  ".into()),
+    };
+    assert!(!no_address.matches(&by_mail));
+    assert_eq!(no_address.email_lowercase(), None);
+}

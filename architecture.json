@@ -1,0 +1,494 @@
+{
+  "$schema": "./architecture.schema.json",
+  "$comment": "Enforced by scripts/architecture-lint.sh. Crates and modules are derived from cargo metadata and each src tree, so a new crate or module fails CI until it is declared here with tags. Run `scripts/architecture-lint.sh --graph <crate>` to see the derived module graph.",
+  "version": 1,
+  "projects": {
+    "chalk-core": {
+      "root": "crates/core",
+      "description": "Domain core: OneRoster models, config, repository ports and their SQLite/Postgres implementations, SIS connectors, and the domain services every other crate builds on.",
+      "tags": ["layer:domain"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
+        "error": {"tags": ["tier:foundation"], "description": "ChalkError / Result for the whole crate."},
+        "crypto": {"tags": ["tier:foundation"], "description": "AES-256-GCM for secrets at rest."},
+        "totp": {"tags": ["tier:foundation"], "description": "RFC 6238 TOTP for console two-factor auth."},
+        "auth": {"tags": ["tier:foundation"], "description": "Argon2id password hashing helpers."},
+        "cookies": {"tags": ["tier:foundation"], "description": "The one Set-Cookie builder."},
+        "http": {"tags": ["tier:foundation"], "description": "Shared HTTP client utilities."},
+        "email": {"tags": ["tier:foundation"], "description": "Email address-shape helpers."},
+        "analytics": {"tags": ["tier:foundation"], "description": "Product-analytics seam (hosted-only)."},
+        "ldap": {"tags": ["tier:foundation"], "description": "LDAP server URI parsing/building."},
+        "mail": {
+          "tags": ["tier:foundation"],
+          "description": "Outbound mail seam (Notifier) and SMTP transport. A leaf: config embeds its SmtpConfig."
+        },
+        "models": {"tags": ["tier:types"], "description": "OneRoster and product data types."},
+        "webhooks::models": {"tags": ["tier:types"], "description": "Webhook endpoint/delivery data types."},
+        "config": {"tags": ["tier:types"], "description": "TOML configuration types and validation."},
+        "db::repository": {
+          "tags": ["tier:ports"],
+          "description": "Repository traits: the only persistence surface services may use."
+        },
+        "db": {
+          "tags": ["tier:persistence"],
+          "description": "Pool setup, SQLite/Postgres repository implementations, secret sealing."
+        },
+        "connectors": {
+          "tags": ["tier:connector"],
+          "description": "SIS connectors (PowerSchool, Infinite Campus, Skyward, OneRoster API/CSV)."
+        },
+        "oneroster_csv": {"tags": ["tier:connector"], "description": "OneRoster 1.1 CSV reader/writer."},
+        "migration": {"tags": ["tier:connector"], "description": "Clever/ClassLink migration importers."},
+        "asset_csv": {"tags": ["tier:connector"], "description": "The asset CSV column contract (export and import)."},
+        "change_plan": {"tags": ["tier:service"], "description": "Plan phase of diff-preview-then-commit."},
+        "change_commit": {"tags": ["tier:service"], "description": "Commit phase of diff-preview-then-commit."},
+        "remote_write": {"tags": ["tier:service"], "description": "RemoteWriter seam between commit and Google."},
+        "csv_import": {"tags": ["tier:service"], "description": "Planning a CSV import as a change set."},
+        "sync": {"tags": ["tier:service"], "description": "SIS sync orchestration."},
+        "jobs": {"tags": ["tier:service"], "description": "Background job runner (table-backed queue)."},
+        "ticket_service": {"tags": ["tier:service"], "description": "Raising tickets with uniform decisions."},
+        "inbound_email": {"tags": ["tier:service"], "description": "Email to ticket / reply."},
+        "attachments": {"tags": ["tier:service"], "description": "Ticket attachment storage."},
+        "passwords": {"tags": ["tier:service"], "description": "Default password generation from roster data."},
+        "webhooks": {
+          "tags": ["tier:service"],
+          "description": "Webhook delivery, scoping, signing and change-set payloads."
+        }
+      },
+      "moduleConstraints": [
+        {
+          "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
+          "bannedExternalImports": ["sqlx"],
+          "description": "Only the persistence tier (db) links sqlx; everything above it goes through db::repository."
+        },
+        {
+          "sourceTag": "tier:types",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types"],
+          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
+          "description": "Types are plain data: no database, network or runtime."
+        },
+        {
+          "sourceTag": "tier:ports",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports"],
+          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
+          "description": "Repository traits stay implementation-free."
+        },
+        {
+          "sourceTag": "tier:persistence",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:persistence"],
+          "bannedExternalImports": ["reqwest", "lettre"],
+          "description": "Persistence makes no network calls."
+        },
+        {
+          "sourceTag": "tier:connector",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:connector"],
+          "bannedExternalImports": ["sqlx", "lettre"]
+        },
+        {
+          "sourceTag": "tier:service",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:connector", "tier:service"],
+          "bannedExternalImports": ["sqlx", "lettre"],
+          "description": "Services reach storage through db::repository and mail through mail::Notifier."
+        }
+      ]
+    },
+    "chalk-console": {
+      "root": "crates/console",
+      "description": "Embedded HTMX admin console: a shell (auth, authz, csrf, nav, table, assets) and feature modules grouped by scope.",
+      "tags": ["layer:interface"],
+      "modules": {
+        "crate": {
+          "tags": ["tier:root"],
+          "description": "lib.rs: AppState, the router, and the legacy pages not yet split out (dashboard, sync, users, identity, Google sync, SSO partners, API tokens)."
+        },
+        "assets": {"tags": ["tier:shell"], "description": "Embedded static CSS/JS with content-hashed URLs."},
+        "auth": {
+          "tags": ["tier:shell"],
+          "description": "Authentication middleware, login/SSO/2FA handlers, sessions."
+        },
+        "authz": {"tags": ["tier:shell"], "description": "Route-level authorization table (GP-2)."},
+        "csrf": {"tags": ["tier:shell"], "description": "CSRF tokens and body limits."},
+        "nav": {"tags": ["tier:shell"], "description": "Shell navigation state."},
+        "table": {"tags": ["tier:shell"], "description": "Dense-data-table primitives."},
+        "api": {
+          "tags": ["tier:feature", "scope:api"],
+          "description": "Bearer-token REST API: OneRoster, devices, tickets."
+        },
+        "tickets": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Technician queue and ticket thread."},
+        "help": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Staff help portal."},
+        "ticket_files": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Ticket attachment upload/serve."},
+        "canned": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Canned responses."},
+        "csat": {"tags": ["tier:feature", "scope:helpdesk"], "description": "CSAT surveys."},
+        "kb": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Knowledge base."},
+        "routing": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Ticket routing rules."},
+        "inbound": {"tags": ["tier:feature", "scope:helpdesk"], "description": "Inbound-mail webhook endpoint."},
+        "devices": {"tags": ["tier:feature", "scope:fleet"], "description": "Device inventory table."},
+        "asset_edit": {"tags": ["tier:feature", "scope:fleet"], "description": "Create/edit a device by hand."},
+        "asset_import": {"tags": ["tier:feature", "scope:fleet"], "description": "Device CSV import."},
+        "history": {"tags": ["tier:feature", "scope:fleet"], "description": "Per-device action history."},
+        "unmatched": {"tags": ["tier:feature", "scope:fleet"], "description": "Unmatched-device queue."},
+        "physical": {"tags": ["tier:feature", "scope:fleet"], "description": "Physical inventory: scan, labels, audit."},
+        "reports": {"tags": ["tier:feature", "scope:fleet"], "description": "Device reports."},
+        "report_builder": {"tags": ["tier:feature", "scope:fleet"], "description": "Saved asset reports."},
+        "dashboard": {"tags": ["tier:feature", "scope:fleet"], "description": "Fleet dashboard and digest."},
+        "preview": {"tags": ["tier:feature", "scope:fleet"], "description": "Change-set diff preview and commit gate."},
+        "custody": {"tags": ["tier:feature", "scope:circulation"], "description": "Check-out / check-in desk."},
+        "fees": {"tags": ["tier:feature", "scope:circulation"], "description": "Repairs and charges ledger."},
+        "items": {"tags": ["tier:feature", "scope:circulation"], "description": "Quantity item classes."},
+        "attest": {"tags": ["tier:feature", "scope:circulation"], "description": "Custody self-attestation campaigns."},
+        "procurement": {"tags": ["tier:feature", "scope:circulation"], "description": "Purchase orders and funding sources."},
+        "connect": {"tags": ["tier:feature", "scope:sync"], "description": "Connect Google (first-run arc)."},
+        "sync_settings": {
+          "tags": ["tier:feature", "scope:sync"],
+          "description": "SIS / Google / AD / identity settings forms."
+        },
+        "sync_progress": {"tags": ["tier:feature", "scope:sync"], "description": "First-sync progress page."},
+        "account": {"tags": ["tier:feature", "scope:admin"], "description": "Own-account security (TOTP enrollment)."},
+        "permissions_ui": {"tags": ["tier:feature", "scope:admin"], "description": "Permission sets and per-account access."},
+        "webhooks": {"tags": ["tier:feature", "scope:admin"], "description": "Webhook admin pages."}
+      },
+      "moduleConstraints": [
+        {
+          "sourceTag": "tier:shell",
+          "onlyDependOnModulesWithTags": ["tier:shell"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"],
+          "description": "The shell never depends on a feature, nor on a provider crate."
+        },
+        {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:shell", "tier:feature"]},
+        {
+          "sourceTag": "scope:api",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:api"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {
+          "sourceTag": "scope:helpdesk",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:helpdesk"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {
+          "sourceTag": "scope:fleet",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:fleet"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {
+          "sourceTag": "scope:circulation",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:circulation"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {"sourceTag": "scope:sync", "onlyDependOnModulesWithTags": ["tier:shell", "scope:sync"]},
+        {
+          "sourceTag": "scope:admin",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:admin"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        }
+      ]
+    },
+    "chalk-idp": {
+      "root": "crates/idp",
+      "description": "Identity provider: SAML 2.0, OIDC, Clever/ClassLink-compatible SSO, badge and picture-password login, launch portal.",
+      "tags": ["layer:interface"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
+        "auth": {"tags": ["tier:foundation"], "description": "Password / QR badge / picture-password authentication."},
+        "certs": {"tags": ["tier:foundation"], "description": "Self-signed SAML signing certificates."},
+        "picture": {"tags": ["tier:foundation"], "description": "Picture-password grid and verification."},
+        "qr": {"tags": ["tier:foundation"], "description": "QR badge tokens and PNG generation."},
+        "saml": {
+          "tags": ["tier:foundation"],
+          "description": "SAML metadata/response XML, signing, AuthnRequest parsing."
+        },
+        "compat_common": {"tags": ["tier:shell"], "description": "HTTP helpers shared by the SSO endpoint modules."},
+        "routes": {"tags": ["tier:feature"], "description": "IdpState and the core IdP router (SAML SSO, login)."},
+        "portal": {"tags": ["tier:feature"], "description": "Student/teacher launch portal."},
+        "oidc": {"tags": ["tier:feature"], "description": "OIDC authorization-code provider."},
+        "clever_compat": {"tags": ["tier:feature"], "description": "Clever-compatible SSO endpoints."},
+        "classlink_compat": {"tags": ["tier:feature"], "description": "ClassLink-compatible OAuth2 endpoints."}
+      },
+      "moduleConstraints": [
+        {
+          "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
+          "bannedExternalImports": ["axum", "askama*", "tower", "tower-*"],
+          "description": "Protocol and credential logic stays framework-free."
+        },
+        {"sourceTag": "tier:shell", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:shell"]},
+        {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:shell"]}
+      ]
+    },
+    "chalk-google-sync": {
+      "root": "crates/google-sync",
+      "description": "Google Workspace provider: Admin Directory clients (users, OUs, ChromeOS) and the delta user-provisioning engine.",
+      "tags": ["layer:integration"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
+        "models": {"tags": ["tier:foundation"], "description": "Admin Directory API request/response structs."},
+        "username": {"tags": ["tier:foundation"], "description": "Username generation."},
+        "token": {"tags": ["tier:transport"], "description": "Service-account JWT to access-token provision."},
+        "auth": {"tags": ["tier:transport"], "description": "OAuth2 access-token snapshot."},
+        "backoff": {"tags": ["tier:transport"], "description": "Error classification, retry policy, rate limiting."},
+        "client": {"tags": ["tier:client"], "description": "Typed Admin Directory client (users, OUs)."},
+        "chromeos": {"tags": ["tier:client"], "description": "Read-only ChromeOS device client."},
+        "ou": {"tags": ["tier:engine"], "description": "OU management."},
+        "sync": {"tags": ["tier:engine"], "description": "Delta user-provisioning engine."}
+      },
+      "moduleConstraints": [
+        {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
+        {"sourceTag": "tier:transport", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:transport"]},
+        {
+          "sourceTag": "tier:client",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:transport", "tier:client"]
+        },
+        {
+          "sourceTag": "tier:engine",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client", "tier:engine"],
+          "bannedExternalImports": ["reqwest", "jsonwebtoken"],
+          "description": "Engines reach Google only through the clients."
+        }
+      ]
+    },
+    "chalk-ad-sync": {
+      "root": "crates/ad-sync",
+      "description": "Active Directory (LDAP) and Entra ID (Graph) user provisioning and OU management.",
+      "tags": ["layer:integration"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
+        "models": {"tags": ["tier:foundation"], "description": "LDAP operation DTOs."},
+        "ou": {"tags": ["tier:foundation"], "description": "OU path resolution."},
+        "password": {"tags": ["tier:foundation"], "description": "AD account password generation."},
+        "username": {"tags": ["tier:foundation"], "description": "AD username generation."},
+        "client": {"tags": ["tier:client"], "description": "LDAP client wrapper."},
+        "sync": {"tags": ["tier:engine"], "description": "AD delta sync engine."},
+        "entra": {"tags": ["tier:engine"], "description": "Entra ID provisioning over Microsoft Graph."}
+      },
+      "moduleConstraints": [
+        {
+          "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
+          "bannedExternalImports": ["ldap3"]
+        },
+        {"sourceTag": "tier:client", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client"]},
+        {
+          "sourceTag": "tier:engine",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client", "tier:engine"],
+          "bannedExternalImports": ["ldap3"]
+        }
+      ]
+    },
+    "chalk-devices": {
+      "root": "crates/devices",
+      "description": "Device fleet ingestion: ChromeOS sync, the generic MDM seam with Intune/Jamf connectors, and device-to-roster matching.",
+      "tags": ["layer:integration"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations and re-exports."},
+        "matching": {"tags": ["tier:foundation"], "description": "Device-to-roster matching ladder."},
+        "sync": {"tags": ["tier:engine"], "description": "ChromeOS fleet sync engine."},
+        "mdm": {"tags": ["tier:engine"], "description": "Generic MDM connector seam and sync engine."},
+        "intune": {"tags": ["tier:adapter"], "description": "Microsoft Intune connector."},
+        "jamf": {"tags": ["tier:adapter"], "description": "Jamf Pro connector."},
+        "writer": {"tags": ["tier:adapter"], "description": "RemoteWriter over the ChromeOS Directory API."}
+      },
+      "moduleConstraints": [
+        {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
+        {
+          "sourceTag": "tier:engine",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"],
+          "bannedExternalImports": ["reqwest"],
+          "description": "Engines make no HTTP calls; adapters do."
+        },
+        {"sourceTag": "tier:adapter", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]}
+      ]
+    },
+    "chalk-telemetry": {
+      "root": "crates/telemetry",
+      "description": "Opt-in anonymous telemetry: collection and reporting.",
+      "tags": ["layer:integration"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: re-exports and the is_enabled switch."},
+        "models": {"tags": ["tier:types"], "description": "Privacy-safe report structures."},
+        "collector": {"tags": ["tier:service"], "description": "Gathers anonymous usage data."},
+        "reporter": {"tags": ["tier:service"], "description": "Sends reports over HTTP."}
+      },
+      "moduleConstraints": [
+        {
+          "sourceTag": "tier:types",
+          "onlyDependOnModulesWithTags": ["tier:types"],
+          "bannedExternalImports": ["reqwest", "tokio"]
+        },
+        {"sourceTag": "tier:service", "onlyDependOnModulesWithTags": ["tier:types"]}
+      ]
+    },
+    "chalk-cli": {
+      "root": "crates/cli",
+      "description": "The `chalk` binary: argument parsing, subcommands, and the server/job-runner wiring.",
+      "tags": ["layer:app"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "main.rs: clap definitions and dispatch."},
+        "commands": {"tags": ["tier:feature"], "description": "One module per subcommand."},
+        "jobs": {"tags": ["tier:service"], "description": "Job handlers and the runner `chalk serve` spawns."}
+      },
+      "moduleConstraints": [
+        {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:service", "tier:feature"]},
+        {"sourceTag": "tier:service", "onlyDependOnModulesWithTags": ["tier:service"]}
+      ]
+    },
+    "chalk-agent": {
+      "root": "crates/agent",
+      "description": "AI sync-diagnostics and configuration-assistant trait boundary (static guidance today).",
+      "tags": ["layer:integration"],
+      "modules": {"crate": {"tags": ["tier:root"], "description": "Single-file crate."}}
+    },
+    "chalk-marketplace": {
+      "root": "crates/marketplace",
+      "description": "Marketplace integration placeholder (Phase 2).",
+      "tags": ["layer:integration"],
+      "modules": {"crate": {"tags": ["tier:root"], "description": "Single-file crate."}}
+    },
+    "chalk-formal": {
+      "root": "crates/formal",
+      "description": "Conformance glue between the TLA+ specs in formal/tla and the Rust code (Spec::load); a dev-dependency of every crate.",
+      "tags": ["layer:foundation", "type:test-util"],
+      "devDependencyOnly": true,
+      "modules": {"crate": {"tags": ["tier:root"], "description": "Single-file crate."}}
+    }
+  },
+  "depConstraints": [
+    {
+      "sourceTag": "layer:app",
+      "onlyDependOnLibsWithTags": ["layer:interface", "layer:integration", "layer:domain", "layer:foundation"]
+    },
+    {
+      "sourceTag": "layer:interface",
+      "onlyDependOnLibsWithTags": ["layer:integration", "layer:domain", "layer:foundation"],
+      "bannedExternalImports": ["sqlx", "clap", "tracing-subscriber"]
+    },
+    {
+      "sourceTag": "layer:integration",
+      "onlyDependOnLibsWithTags": ["layer:domain", "layer:foundation"],
+      "bannedExternalImports": ["axum", "askama*", "tower", "tower-*", "sqlx", "clap", "tracing-subscriber"]
+    },
+    {
+      "sourceTag": "layer:domain",
+      "onlyDependOnLibsWithTags": ["layer:foundation"],
+      "bannedExternalImports": ["axum", "askama*", "tower", "tower-*", "clap", "tracing-subscriber"]
+    },
+    {
+      "sourceTag": "layer:foundation",
+      "notDependOnLibsWithTags": ["*"],
+      "bannedExternalImports": ["*"],
+      "description": "No dependencies on purpose: chalk-formal is compiled into every test binary (see its Cargo.toml)."
+    }
+  ],
+  "moduleConstraints": [
+    {
+      "sourceTag": "*",
+      "notDependOnModulesWithTags": ["tier:root"],
+      "description": "The crate root (lib.rs / main.rs) is the composition root: it may name any module, and no module may depend on it."
+    }
+  ],
+  "exceptions": [
+    {
+      "from": [
+        "chalk-console::account",
+        "chalk-console::api",
+        "chalk-console::asset_edit",
+        "chalk-console::asset_import",
+        "chalk-console::attest",
+        "chalk-console::auth",
+        "chalk-console::authz",
+        "chalk-console::canned",
+        "chalk-console::connect",
+        "chalk-console::csat",
+        "chalk-console::csrf",
+        "chalk-console::custody",
+        "chalk-console::dashboard",
+        "chalk-console::devices",
+        "chalk-console::fees",
+        "chalk-console::help",
+        "chalk-console::history",
+        "chalk-console::inbound",
+        "chalk-console::items",
+        "chalk-console::kb",
+        "chalk-console::permissions_ui",
+        "chalk-console::physical",
+        "chalk-console::preview",
+        "chalk-console::procurement",
+        "chalk-console::report_builder",
+        "chalk-console::reports",
+        "chalk-console::routing",
+        "chalk-console::sync_progress",
+        "chalk-console::ticket_files",
+        "chalk-console::tickets",
+        "chalk-console::unmatched",
+        "chalk-console::webhooks"
+      ],
+      "to": "chalk-console::crate",
+      "reason": "AppState (with ConsoleSso and SsoInvalidator) is defined in lib.rs, the composition root, and templates/base.html reads crate::CONSOLE_VERSION, so every handler module depends on the root while the root names every module to route it: one cycle through all of chalk-console. Fix: move AppState, ConsoleSso, SsoInvalidator and CONSOLE_VERSION into a new shell module (src/state.rs, tier:shell) and `pub use` them from lib.rs; every edge listed here then goes stale at once."
+    },
+    {
+      "from": "chalk-console::sync_settings",
+      "to": "chalk-console::crate",
+      "reason": "Same AppState root cause, plus sync_settings::ad_sync_trigger calls crate::run_ad_sync_for_tenant, a sync runner that lives in lib.rs. Fix: the AppState move, and move run_ad_sync_for_tenant (with run_google_sync_for_tenant / run_admin_console_sync) into sync_settings or a console sync service module."
+    },
+    {
+      "from": "chalk-console::auth",
+      "to": "chalk-console::account",
+      "reason": "Sign-in spends a TOTP recovery code with account::without_recovery_code, while account uses auth::hash_token: the shell depends on a feature (and a cycle). Fix: recovery-code storage (recovery_digest, without_recovery_code) is credential logic; move it into auth, or into chalk-core next to totp, and let the account page call it."
+    },
+    {
+      "from": "chalk-console::history",
+      "to": "chalk-console::fees",
+      "reason": "history (scope:fleet) formats charge amounts with fees::format_cents (scope:circulation). Fix: move format_cents / parse_dollars_to_cents into a shell formatting module (e.g. src/format.rs, tier:shell)."
+    },
+    {
+      "from": "chalk-console::history",
+      "to": "chalk-console::tickets",
+      "reason": "history (scope:fleet) styles ticket status badges with tickets::status_class (scope:helpdesk). Fix: move status_class into the same shell formatting module."
+    },
+    {
+      "from": "chalk-console::fees",
+      "to": "chalk-console::items",
+      "reason": "fees calls items::alert_on_low_stock_crossing when a repair consumes stock, while items reaches into fees and custody for helpers: a second cycle inside scope:circulation. Fix: the low-stock rule is domain logic, not a page; move it into chalk-core beside the item repository so both pages call the domain."
+    },
+    {
+      "from": "chalk-console::tickets",
+      "to": "chalk-console::help",
+      "reason": "tickets borrows help::human_size (a byte-size formatter) while help uses tickets::status_class: a cycle inside scope:helpdesk. Fix: move human_size into the shell formatting module."
+    },
+    {
+      "from": "chalk-console::ticket_files",
+      "to": "chalk-console::help",
+      "reason": "ticket_files::may_see asks help::signed_in_user who the portal requester is, while help uses ticket_files to store uploads: a cycle inside scope:helpdesk. Fix: move signed_in_user (the portal-session lookup) into auth, next to the console session code."
+    },
+    {
+      "from": "chalk-core::oneroster_csv",
+      "to": "chalk-core::connectors",
+      "reason": "The OneRoster CSV codec reads into and writes from connectors::SyncPayload, while connectors::oneroster_csv uses the codec: a cycle inside tier:connector. Fix: SyncPayload is a plain data type; move it to models (e.g. models::sync) and both sides depend on tier:types instead of each other."
+    },
+    {
+      "from": "chalk-core::error",
+      "to": "extern:sqlx",
+      "reason": "ChalkError::Database / ::Migration wrap sqlx errors via #[from], so the foundation tier links sqlx. Fix (when splitting core): give persistence its own error type, or carry the sqlx error as a boxed source, and convert at the db boundary."
+    },
+    {
+      "from": "chalk-idp::portal",
+      "to": "chalk-idp::routes",
+      "reason": "IdpState (the IdP's shared handler state) is defined in routes.rs, so the portal endpoint module depends on the main router module. Fix: move IdpState into a shell module (src/state.rs, tier:shell), the same refactor as console's AppState."
+    },
+    {
+      "from": "chalk-idp::auth",
+      "to": "chalk-idp::compat_common",
+      "reason": "auth (framework-free credential logic) calls compat_common::is_login_eligible, a pure roster predicate that lives beside compat_common's axum request helpers. Fix: move is_login_eligible into auth, where the sign-in rules already are, and have compat_common call it."
+    },
+    {
+      "from": "chalk-cli::jobs",
+      "to": "chalk-cli::commands",
+      "reason": "The job runner reuses commands::devices::{build_engine, build_write_client, DeviceSyncRepos} to construct the device sync engine, while `chalk serve` (commands::serve) spawns the runner: a cycle. Fix: move those builders into a wiring module both depend on (e.g. src/wiring.rs, tier:service)."
+    },
+    {
+      "from": "chalk-devices",
+      "to": "chalk-google-sync",
+      "reason": "devices consumes google-sync's ChromeOsClient (with its token and backoff plumbing), so one integration depends on a sibling. Fix: extract the Google API client layer (chromeos, client, token, backoff, auth, models) into its own crate below both, or move chromeos into devices."
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 [package]
 name = "chalk-telemetry"
-version = "1.46.0"
+version = "1.47.0"
 edition = "2021"
 
 [dependencies]
@@ -13,5 +13,6 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }

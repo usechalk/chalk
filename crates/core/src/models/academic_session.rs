@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::{SessionType, Status};
+use super::common::{wire, SessionType, Status};
 
 /// OneRoster AcademicSession entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -17,10 +17,14 @@ pub struct AcademicSession {
     pub end_date: NaiveDate,
     #[serde(rename = "type")]
     pub session_type: SessionType,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_ref_id"
+    )]
     pub parent: Option<String>,
     pub school_year: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::ref_ids")]
     pub children: Vec<String>,
 }
 

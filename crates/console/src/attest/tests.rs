@@ -277,3 +277,104 @@ async fn an_unknown_token_ends_politely() {
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("no longer active"));
 }
+
+#[test]
+fn conforms_to_tla_attestation_campaign() {
+    use chalk_core::models::attestation::{AttestCondition, MAX_NOTE_CHARS};
+    let spec = chalk_formal::Spec::load("AttestationCampaign");
+    spec.assert_strings(
+        "Conditions",
+        AttestCondition::ALL.iter().map(|c| c.as_str()),
+    );
+    spec.assert_predicate(
+        "HaveAnswers",
+        ["yes", "no", "maybe", "Yes", ""],
+        |s| *s,
+        |s| parse_have(s).is_some(),
+    );
+    spec.assert_int("MaxNoteChars", i64::try_from(MAX_NOTE_CHARS).unwrap());
+}
+
+/// A building technician's campaign asks about their schools' loans only —
+/// the start and resend buttons used to email every holder in the district.
+#[tokio::test]
+async fn a_scoped_campaign_asks_only_about_its_own_schools() {
+    use chalk_core::models::asset::AssetPatch;
+    use chalk_core::models::console_user::Actor;
+    use chalk_core::models::site_scope::SiteScope;
+    let f = fixture().await;
+    // dev-1 (the fixture's loan) sits at org-b; the technician has org-a.
+    let at_b = AssetPatch {
+        school_org_sourced_id: chalk_core::models::asset::Patch::Set("org-b".into()),
+        ..Default::default()
+    };
+    // The device's school is a foreign key, so the schools must exist.
+    for org in ["org-a", "org-b"] {
+        use chalk_core::db::repository::OrgRepository;
+        f.repo
+            .upsert_org(&chalk_core::models::org::Org {
+                sourced_id: org.into(),
+                status: Status::Active,
+                date_last_modified: Utc::now(),
+                metadata: None,
+                name: org.into(),
+                org_type: chalk_core::models::common::OrgType::School,
+                identifier: None,
+                parent: None,
+                children: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    f.repo.update_asset("dev-1", &at_b).await.unwrap();
+
+    let mut tech = crate::authz::Principal::unrestricted(Actor::shared_admin());
+    tech.scope = SiteScope::Schools {
+        schools: vec!["org-a".into()],
+        include_unscoped: false,
+    };
+    let res = start_campaign(
+        State(f.state.clone()),
+        axum::Extension(Actor::shared_admin()),
+        axum::Extension(tech.clone()),
+    )
+    .await;
+    let location = res.headers()["location"].to_str().unwrap().to_string();
+    assert!(location.contains("notice=nothing"), "got {location}");
+    assert!(f.repo.list_attestations().await.unwrap().is_empty());
+    assert!(f.mailer.sent.lock().unwrap().is_empty(), "nobody emailed");
+
+    // The district's campaign does ask; the technician's reminder still
+    // emails nobody outside their schools.
+    start_campaign(
+        State(f.state.clone()),
+        axum::Extension(Actor::shared_admin()),
+        axum::Extension(crate::authz::Principal::unrestricted(Actor::shared_admin())),
+    )
+    .await;
+    let sent_by_district = f.mailer.sent.lock().unwrap().len();
+    assert_eq!(sent_by_district, 1);
+    resend_outstanding(State(f.state.clone()), axum::Extension(tech)).await;
+    assert_eq!(f.mailer.sent.lock().unwrap().len(), sent_by_district);
+}
+
+/// An ask is only ever about an open loan: once the device is back, the
+/// repository refuses to create one (a campaign's snapshot can be stale).
+#[tokio::test]
+async fn a_returned_loan_gets_no_ask() {
+    let f = fixture().await;
+    assert!(f.repo.close_custody("loan-1", None, "test").await.unwrap());
+    let ask = Attestation {
+        id: "a-1".into(),
+        custody_id: "loan-1".into(),
+        token: "tok-1".into(),
+        requested_at: Utc::now(),
+        responded_at: None,
+        has_item: None,
+        condition: None,
+        note: None,
+        actor: "test".into(),
+    };
+    assert!(!f.repo.create_attestation(&ask).await.unwrap());
+    assert!(f.repo.list_attestations().await.unwrap().is_empty());
+}

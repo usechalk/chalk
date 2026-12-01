@@ -688,3 +688,278 @@ async fn history_survives_a_device_the_inventory_can_no_longer_resolve() {
     assert_eq!(view.device_label, "a-1");
     assert!(!view.summary.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// MDM wording and the site boundary
+// ---------------------------------------------------------------------------
+
+/// Regression: an Intune or Jamf assignment used to read "Matched by the
+/// Google user set on the device", because the MDM engines reuse the rule
+/// string. The sentence names the console the event came from.
+#[test]
+fn an_mdm_match_names_its_console_not_google() {
+    let jamf = event(
+        AssetEventType::Assigned,
+        "system:mdm-sync",
+        serde_json::json!({"rule": "annotated_user", "source": "jamf",
+                           "matchedEmail": "devon.price@district.test"}),
+    );
+    let (summary, _) = describe(&jamf);
+    assert_eq!(summary, "Matched by the user Jamf reports for the device");
+    assert_eq!(describe_actor(&jamf), "MDM sync");
+
+    let google = event(
+        AssetEventType::Assigned,
+        "system:google-sync",
+        serde_json::json!({"rule": "annotated_user"}),
+    );
+    assert_eq!(
+        describe(&google).0,
+        "Matched by the Google user set on the device"
+    );
+
+    let imported = event(
+        AssetEventType::Imported,
+        "system:mdm-sync",
+        serde_json::json!({"source": "intune", "mergeRule": "serial_number"}),
+    );
+    assert_eq!(describe(&imported).0, "Imported from Microsoft Intune");
+}
+
+/// Every actor the log can name is also one its filter offers.
+#[test]
+fn the_actor_filter_offers_every_known_actor() {
+    for (actor, label) in KNOWN_ACTORS {
+        assert_eq!(
+            &describe_actor(&event(
+                AssetEventType::Imported,
+                actor,
+                serde_json::json!({})
+            )),
+            label
+        );
+    }
+    assert!(KNOWN_ACTORS.iter().any(|(a, _)| *a == "system:mdm-sync"));
+}
+
+fn principal(scope: chalk_core::models::site_scope::SiteScope) -> crate::authz::Principal {
+    let mut p = crate::authz::Principal::unrestricted(
+        chalk_core::models::console_user::Actor::shared_admin(),
+    );
+    p.scope = scope;
+    p
+}
+
+/// Regression (DeviceInventoryScope, NoCrossSiteRead then
+/// HistoryShowsWholeBoundary): the district history first had no site check,
+/// then read one granted school at a time and never the unassigned pool. A
+/// scoped principal now reads every granted school at once, the pool exactly
+/// with its grant, and a picked school only when it is theirs.
+#[test]
+fn a_scoped_history_covers_the_whole_grant_and_nothing_else() {
+    use chalk_core::models::site_scope::SiteScope;
+    let scoped = principal(SiteScope::Schools {
+        schools: vec!["org-a".into(), "org-c".into()],
+        include_unscoped: true,
+    });
+
+    let mut q = HistoryQuery::default();
+    let f = scoped_history_filter(&scoped, &mut q);
+    assert_eq!(f.school_org_sourced_ids, ["org-a", "org-c"], "every school");
+    assert!(f.include_unscoped_school, "and the pool, as granted");
+    assert_eq!(f.school_org_sourced_id, None, "no single school forced");
+
+    let mut q = HistoryQuery {
+        school: "org-c".into(),
+        ..Default::default()
+    };
+    let f = scoped_history_filter(&scoped, &mut q);
+    assert_eq!(q.school, "org-c", "a granted school is honoured");
+    assert_eq!(f.school_org_sourced_id.as_deref(), Some("org-c"));
+    assert_eq!(
+        f.school_org_sourced_ids,
+        ["org-a", "org-c"],
+        "inside the boundary"
+    );
+
+    let mut q = HistoryQuery {
+        school: "org-b".into(),
+        ..Default::default()
+    };
+    let f = scoped_history_filter(&scoped, &mut q);
+    assert_eq!(q.school, "", "an ungranted school is dropped, not obeyed");
+    assert_eq!(f.school_org_sourced_id, None);
+
+    let no_pool = principal(SiteScope::Schools {
+        schools: vec!["org-a".into()],
+        include_unscoped: false,
+    });
+    let f = scoped_history_filter(&no_pool, &mut HistoryQuery::default());
+    assert!(!f.include_unscoped_school, "the pool only with its grant");
+
+    let nobody = principal(SiteScope::Schools {
+        schools: vec![],
+        include_unscoped: false,
+    });
+    let f = scoped_history_filter(&nobody, &mut HistoryQuery::default());
+    assert!(
+        f.school_org_sourced_ids
+            .iter()
+            .all(|s| s.starts_with('\u{0}')),
+        "an empty grant sees nothing: {:?}",
+        f.school_org_sourced_ids
+    );
+
+    let district = principal(SiteScope::Unrestricted);
+    let mut q = HistoryQuery::default();
+    let f = scoped_history_filter(&district, &mut q);
+    assert!(
+        f.school_org_sourced_ids.is_empty(),
+        "the district is not narrowed"
+    );
+    assert_eq!(q.school, "");
+}
+
+/// End to end: a technician granted two schools and the pool reads all
+/// three in one log, and nothing from the school outside their grant.
+#[tokio::test]
+async fn a_scoped_history_lists_every_granted_school_and_the_pool() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    repo.upsert_org(&Org {
+        sourced_id: "org-c".into(),
+        status: Status::Active,
+        date_last_modified: Utc::now(),
+        metadata: None,
+        name: "Gamma Elementary".into(),
+        org_type: OrgType::School,
+        identifier: None,
+        parent: None,
+        children: vec![],
+    })
+    .await
+    .unwrap();
+    for (id, school) in [
+        ("hist-a", Some("org-a")),
+        ("hist-b", Some("org-b")),
+        ("hist-c", Some("org-c")),
+        ("hist-pool", None),
+    ] {
+        let mut a = Asset::new(id);
+        a.asset_tag = Some(format!("TAG-{id}"));
+        a.school_org_sourced_id = school.map(str::to_string);
+        repo.create_asset(&a).await.unwrap();
+        repo.append_event(&NewAssetEvent::simple(
+            id,
+            "system:google-sync",
+            ActorKind::System,
+            AssetEventType::Imported,
+        ))
+        .await
+        .unwrap();
+    }
+    let tech =
+        crate::physical::tests::scoped_session(&repo, "two-site", &["org-a", "org-c"], true).await;
+    let (status, _, body) =
+        crate::physical::tests::as_session(state, "GET", HISTORY_PATH, &tech, "").await;
+    assert_eq!(status, StatusCode::OK);
+    for seen in ["TAG-hist-a", "TAG-hist-c", "TAG-hist-pool"] {
+        assert!(body.contains(seen), "{seen} missing from the scoped log");
+    }
+    assert!(
+        !body.contains("TAG-hist-b"),
+        "another school's device leaked"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Desk notices
+// ---------------------------------------------------------------------------
+
+/// Every notice code a desk handler redirects to the device page with,
+/// read from the handlers' own source rather than from a list someone has
+/// to remember to extend: each `back(&id, "...")`, each `notice = "..."`,
+/// each `Err("...")` a parser hands to `back`, and the shared
+/// `WRONG_STATUS`.
+fn desk_notice_codes() -> std::collections::BTreeSet<String> {
+    let sources = [include_str!("../fees.rs"), include_str!("../custody.rs")];
+    let mut codes = std::collections::BTreeSet::new();
+    for src in sources {
+        for marker in ["back(&id, \"", "notice = \"", "Err(\""] {
+            for (at, _) in src.match_indices(marker) {
+                let rest = &src[at + marker.len()..];
+                if let Some(end) = rest.find('"') {
+                    let code = &rest[..end];
+                    if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    {
+                        codes.insert(code.to_string());
+                    }
+                }
+            }
+        }
+    }
+    codes.insert(crate::fees::WRONG_STATUS.to_string());
+    codes
+}
+
+/// Regression: `marked_lost`, `marked_lost_fee`, `marked_found` and
+/// `wrong_status` were redirected with but had no message, so the desk's
+/// answer to "Mark lost" was a page that said nothing.
+#[test]
+fn every_desk_notice_has_a_message() {
+    let codes = desk_notice_codes();
+    for expected in [
+        "marked_lost",
+        "marked_lost_fee",
+        "marked_found",
+        "wrong_status",
+    ] {
+        assert!(
+            codes.contains(expected),
+            "the scan missed {expected}: {codes:?}"
+        );
+    }
+    for code in &codes {
+        let q = DeviceNoticeQuery {
+            notice: code.clone(),
+        };
+        assert!(
+            !q.message(AssetStatus::Active).is_empty(),
+            "notice `{code}` is redirected with but renders nothing"
+        );
+    }
+    let junk = DeviceNoticeQuery {
+        notice: "<script>".into(),
+    };
+    assert!(
+        junk.message(AssetStatus::Active).is_empty(),
+        "unknown codes render nothing"
+    );
+}
+
+/// Regression: "Repair closed — the device is Active again" was shown even
+/// when the device had been retired or marked lost while in repair, which
+/// the close leaves exactly as it is.
+#[test]
+fn closing_a_repair_says_what_the_device_is_now() {
+    let closed = DeviceNoticeQuery {
+        notice: "repair_closed".into(),
+    };
+    assert!(closed.message(AssetStatus::Active).contains("Active again"));
+    let lost = closed.message(AssetStatus::Lost);
+    assert!(!lost.contains("Active again"), "{lost}");
+    assert!(lost.contains("Lost"), "{lost}");
+    let fee = DeviceNoticeQuery {
+        notice: "repair_closed_fee".into(),
+    };
+    assert!(fee.message(AssetStatus::Retired).contains("Retired"));
+}
+
+/// Regression: the shared table summary said "0 devices" on an empty event
+/// log. The log names its own rows.
+#[test]
+fn an_empty_log_is_summarised_in_events() {
+    assert_eq!(
+        HistoryQuery::default().to_nav(0).range_summary(),
+        "0 events"
+    );
+}

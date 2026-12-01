@@ -11,6 +11,31 @@ pub enum GoogleSyncStatus {
     Suspended,
 }
 
+impl GoogleSyncStatus {
+    pub const ALL: [GoogleSyncStatus; 4] =
+        [Self::Pending, Self::Synced, Self::Error, Self::Suspended];
+
+    /// The stored (and serialized) form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Synced => "synced",
+            Self::Error => "error",
+            Self::Suspended => "suspended",
+        }
+    }
+
+    /// Read a stored value. An unrecognised string reads as `Pending`, the
+    /// state that makes the next sync re-examine the user rather than trust
+    /// a value it cannot interpret.
+    pub fn from_db(s: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_str() == s)
+            .unwrap_or(Self::Pending)
+    }
+}
+
 /// Per-user Google Workspace sync state tracking.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GoogleSyncUserState {
@@ -47,6 +72,40 @@ pub enum GoogleSyncRunStatus {
     Running,
     Completed,
     Failed,
+}
+
+impl GoogleSyncRunStatus {
+    pub const ALL: [GoogleSyncRunStatus; 3] = [Self::Running, Self::Completed, Self::Failed];
+
+    /// The stored (and serialized) form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Read a stored value; an unrecognised string reads as `Running`.
+    pub fn from_db(s: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_str() == s)
+            .unwrap_or(Self::Running)
+    }
+
+    /// A run only ever leaves `Running`, once, for a terminal status.
+    pub fn can_transition_to(&self, to: &GoogleSyncRunStatus) -> bool {
+        matches!(
+            (self, to),
+            (Self::Running, Self::Completed) | (Self::Running, Self::Failed)
+        )
+    }
+
+    /// True once the run has finished, successfully or not.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
 }
 
 #[cfg(test)]
@@ -88,6 +147,43 @@ mod tests {
             serde_json::to_string(&GoogleSyncRunStatus::Failed).unwrap(),
             "\"failed\""
         );
+    }
+
+    #[test]
+    fn as_str_matches_serde_and_round_trips_through_from_db() {
+        for s in GoogleSyncStatus::ALL {
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+            assert_eq!(GoogleSyncStatus::from_db(s.as_str()), s);
+        }
+        for s in GoogleSyncRunStatus::ALL {
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+            assert_eq!(GoogleSyncRunStatus::from_db(s.as_str()), s);
+        }
+        assert_eq!(
+            GoogleSyncStatus::from_db("bogus"),
+            GoogleSyncStatus::Pending
+        );
+        assert_eq!(
+            GoogleSyncRunStatus::from_db("bogus"),
+            GoogleSyncRunStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_finished_run_never_changes_status_again() {
+        for from in GoogleSyncRunStatus::ALL {
+            for to in GoogleSyncRunStatus::ALL {
+                if from.is_terminal() {
+                    assert!(!from.can_transition_to(&to), "{from:?} -> {to:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -142,5 +238,33 @@ mod tests {
             error_message: None,
         };
         assert!(run.dry_run);
+    }
+
+    #[test]
+    fn conforms_to_tla_google_sync_run_guard() {
+        let spec = chalk_formal::Spec::load("GoogleSyncRunGuard");
+        let all = GoogleSyncRunStatus::ALL;
+        spec.assert_strings("RunStatuses", all.iter().map(GoogleSyncRunStatus::as_str));
+        spec.assert_predicate(
+            "TerminalStatuses",
+            all.clone(),
+            |s| s.as_str(),
+            GoogleSyncRunStatus::is_terminal,
+        );
+        spec.assert_relation(
+            "RunTransitions",
+            all,
+            |s| s.as_str(),
+            |from, to| from.can_transition_to(to),
+        );
+    }
+
+    #[test]
+    fn conforms_to_tla_google_user_sync_statuses() {
+        let spec = chalk_formal::Spec::load("GoogleUserSync");
+        spec.assert_strings(
+            "SyncStatuses",
+            GoogleSyncStatus::ALL.iter().map(GoogleSyncStatus::as_str),
+        );
     }
 }

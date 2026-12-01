@@ -703,3 +703,339 @@ async fn a_reversible_google_change_is_not_treated_as_destructive() {
     );
     assert_eq!(queued_commits(&f).await, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Regressions found while modelling formal/tla/ChangeSetLifecycle.tla and
+// formal/tla/ChangePlanPaging.tla
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_change_plan_paging() {
+    let spec = chalk_formal::Spec::load("ChangePlanPaging");
+    spec.assert_int("PageLimit", MAX_PAGE_LIMIT);
+    spec.assert_int("MaxPlanItems", PLAN_CEILING);
+}
+
+async fn item_ids(f: &Fx, id: &str) -> Vec<i64> {
+    f.repo
+        .list_items(id, None, PageRequest::new(50, 0))
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.id)
+        .collect()
+}
+
+/// The regression: exclude marked the posted item id without checking it
+/// belonged to the set in the URL, so a stale or crafted form could strike out
+/// an applied item of another, committed set — erasing what had happened.
+#[tokio::test]
+async fn excluding_an_item_of_another_set_changes_nothing() {
+    let f = fixture().await;
+    device(&f, "a").await;
+    device(&f, "b").await;
+    let done = planned(&f, "cs-done", vec![local_item("a", "active", "repair")]).await;
+    let open = planned(&f, "cs-open", vec![local_item("b", "active", "repair")]).await;
+    // Commit the first set for real, so its item is applied.
+    let sets: Arc<dyn ChangeSetRepository> = f.repo.clone();
+    chalk_core::change_commit::commit_change_set(&sets, &done, "hash", 1, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let applied = item_ids(&f, &done).await[0];
+
+    post(
+        f.state.clone(),
+        &format!("{PREVIEW_PATH}/{open}/exclude"),
+        &format!("item_id={applied}"),
+    )
+    .await;
+    let item = &f
+        .repo
+        .list_items(&done, None, PageRequest::new(5, 0))
+        .await
+        .unwrap()
+        .items[0];
+    assert_eq!(item.status, ChangeSetItemStatus::Applied);
+    assert!(item.applied_at.is_some(), "the audit truth survives");
+
+    // Its own item is still struck out normally.
+    let own = item_ids(&f, &open).await[0];
+    post(
+        f.state.clone(),
+        &format!("{PREVIEW_PATH}/{open}/exclude"),
+        &format!("item_id={own}"),
+    )
+    .await;
+    assert_eq!(f.repo.item_status_counts(&open).await.unwrap().skipped, 1);
+}
+
+/// A committed set whose items did not all land reads as partial — the
+/// derived status the CLI shows too — and a re-armed set cannot be discarded
+/// as though nothing happened.
+#[tokio::test]
+async fn a_partial_set_says_so_and_a_re_armed_set_is_not_discardable() {
+    let f = fixture().await;
+    device(&f, "a").await;
+    let id = planned(&f, "cs-p", vec![deprovision_item("a")]).await;
+    let sets: Arc<dyn ChangeSetRepository> = f.repo.clone();
+    // No writer: the Google item fails, so the set is committed but partial.
+    chalk_core::change_commit::commit_change_set(&sets, &id, "hash", 1, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, body) = get(f.state.clone(), &format!("{PREVIEW_PATH}/{id}")).await;
+    assert!(body.contains("This change set is partial."), "{body}");
+
+    sets.rearm_failed_items(&id).await.unwrap();
+    assert_eq!(
+        sets.get_change_set(&id).await.unwrap().unwrap().status,
+        ChangeSetStatus::Planned
+    );
+    post(f.state.clone(), &format!("{PREVIEW_PATH}/{id}/discard"), "").await;
+    assert_eq!(
+        sets.get_change_set(&id).await.unwrap().unwrap().status,
+        ChangeSetStatus::Planned,
+        "a set that was claimed once is never 'discarded, nothing changed'"
+    );
+}
+
+/// The regression: the preview counted destructive rows on its first page
+/// (250) and the commit handler on a request clamped to 500, so for a large
+/// deprovision the number shown was never the number demanded. Both count
+/// every row now.
+#[tokio::test]
+async fn the_confirmation_count_covers_every_page() {
+    let f = fixture().await;
+    let n = PREVIEW_PAGE_SIZE + MAX_PAGE_LIMIT + 1;
+    for i in 0..n {
+        device(&f, &format!("d{i:04}")).await;
+    }
+    let items: Vec<NewChangeSetItem> = (0..n)
+        .map(|i| deprovision_item(&format!("d{i:04}")))
+        .collect();
+    let id = planned(&f, "cs-big", items).await;
+
+    let (_, body) = get(f.state.clone(), &format!("{PREVIEW_PATH}/{id}")).await;
+    assert!(
+        body.contains(&format!("This releases {n} Chromebook")),
+        "the page states the whole count"
+    );
+    post(
+        f.state.clone(),
+        &format!("{PREVIEW_PATH}/{id}/commit"),
+        &format!("confirm={n}"),
+    )
+    .await;
+    assert_eq!(queued_commits(&f).await, 1, "the stated count is accepted");
+}
+
+// ---------------------------------------------------------------------------
+// The site boundary (ChangeSetLifecycle: NoCrossScopeChangeSet)
+// ---------------------------------------------------------------------------
+
+/// Devices at two schools, a technician granted the first, and the router
+/// they use, as `chalk serve` wires it.
+struct ScopedFx {
+    state: Arc<AppState>,
+    repo: Arc<SqliteRepository>,
+    tech: String,
+}
+
+async fn scoped_fixture() -> ScopedFx {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    for (id, school) in [("sa-1", "org-a"), ("sa-2", "org-a"), ("sb-1", "org-b")] {
+        let mut a = Asset::new(id);
+        a.asset_tag = Some(format!("CB-{id}"));
+        a.school_org_sourced_id = Some(school.into());
+        repo.create_asset(&a).await.unwrap();
+    }
+    let tech = crate::physical::tests::scoped_session(&repo, "alpha-tech", &["org-a"], false).await;
+    ScopedFx { state, repo, tech }
+}
+
+async fn scoped_jobs(repo: &SqliteRepository) -> usize {
+    repo.list_jobs(&JobFilter::default(), PageRequest::new(50, 0))
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .filter(|j| j.kind == JobKind::ChangeSetCommit)
+        .count()
+}
+
+/// Regression: `plan` built its selection without the principal's boundary,
+/// so a building technician's "every matching device" was the district. A
+/// scoped plan now covers only their schools, and records who proposed it.
+#[tokio::test]
+async fn a_scoped_plan_covers_only_the_planners_schools() {
+    let f = scoped_fixture().await;
+    let (status, location, _) = crate::physical::tests::as_session(
+        f.state.clone(),
+        "POST",
+        PREVIEW_PATH,
+        &f.tech,
+        "action=status&value=repair",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{location}");
+    let id = location
+        .strip_prefix(&format!("{PREVIEW_PATH}/"))
+        .expect("redirected to the preview");
+    let mut targets: Vec<String> = f
+        .repo
+        .list_items(id, None, PageRequest::new(50, 0))
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|i| i.asset_id)
+        .collect();
+    targets.sort();
+    assert_eq!(targets, ["sa-1", "sa-2"], "never the other school's device");
+    let set = f.repo.get_change_set(id).await.unwrap().unwrap();
+    assert_eq!(
+        set.created_by, "alpha-tech",
+        "the person, not console:admin"
+    );
+
+    // Their own plan is theirs to see and commit.
+    let (status, _, body) = crate::physical::tests::as_session(
+        f.state.clone(),
+        "GET",
+        &format!("{PREVIEW_PATH}/{id}"),
+        &f.tech,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("CB-sb-1"));
+    let (status, _, _) = crate::physical::tests::as_session(
+        f.state.clone(),
+        "POST",
+        &format!("{PREVIEW_PATH}/{id}/commit"),
+        &f.tech,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(scoped_jobs(&f.repo).await, 1);
+}
+
+/// Regression: `commit` never re-checked the boundary, so a scoped
+/// technician holding a district-wide set's id could apply it. Every by-id
+/// handler now answers not-found for a set reaching outside the caller's
+/// boundary — the same answer as for a set that does not exist — and changes
+/// nothing. The handlers are the spec's own list, so a handler the spec adds
+/// is a handler this test must drive.
+#[tokio::test]
+async fn a_scoped_principal_cannot_reach_a_district_wide_set() {
+    let f = scoped_fixture().await;
+    let set = ChangeSet::planned(
+        "cs-district",
+        ChangeSetKind::BulkEdit,
+        "console:admin",
+        "hash",
+        2,
+    );
+    f.repo
+        .create_change_set(
+            &set,
+            &[
+                local_item("sa-1", "active", "repair"),
+                local_item("sb-1", "active", "repair"),
+            ],
+        )
+        .await
+        .unwrap();
+    let id = "cs-district";
+    let item = f
+        .repo
+        .list_items(id, None, PageRequest::new(5, 0))
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+
+    let spec = chalk_formal::Spec::load("ChangeSetLifecycle");
+    let handlers = spec.strings("ByIdHandlers");
+    assert!(!handlers.is_empty());
+    for handler in &handlers {
+        let (method, uri, body) = match handler.as_str() {
+            "preview" => ("GET", format!("{PREVIEW_PATH}/{id}"), String::new()),
+            "exclude" => (
+                "POST",
+                format!("{PREVIEW_PATH}/{id}/exclude"),
+                format!("item_id={item}"),
+            ),
+            "commit" => ("POST", format!("{PREVIEW_PATH}/{id}/commit"), String::new()),
+            "discard" => (
+                "POST",
+                format!("{PREVIEW_PATH}/{id}/discard"),
+                String::new(),
+            ),
+            other => panic!("the spec names a by-id handler {other:?} this test does not drive"),
+        };
+        let (status, _, page) =
+            crate::physical::tests::as_session(f.state.clone(), method, &uri, &f.tech, &body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{handler}");
+        assert!(
+            !page.contains("CB-sb-1"),
+            "{handler} disclosed another school"
+        );
+        // Indistinguishable from a set that does not exist.
+        let (missing, _, _) = crate::physical::tests::as_session(
+            f.state.clone(),
+            method,
+            &uri.replace(id, "cs-nope"),
+            &f.tech,
+            &body,
+        )
+        .await;
+        assert_eq!(missing, status, "{handler}");
+    }
+    assert_eq!(scoped_jobs(&f.repo).await, 0, "nothing was queued");
+    let after = f.repo.get_change_set(id).await.unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        ChangeSetStatus::Planned,
+        "nothing was decided"
+    );
+    let progress = f.repo.item_status_counts(id).await.unwrap();
+    assert_eq!(progress.skipped, 0, "nothing was struck out");
+}
+
+/// The re-check is live: a set planned wholly inside the boundary, whose
+/// device then moves to another school (a roster sync), can no longer be
+/// committed by the scoped technician.
+#[tokio::test]
+async fn a_device_moved_out_of_scope_after_planning_blocks_the_commit() {
+    use chalk_core::models::asset::{AssetPatch, Patch};
+    let f = scoped_fixture().await;
+    let set = ChangeSet::planned("cs-own", ChangeSetKind::BulkEdit, "alpha-tech", "hash", 1);
+    f.repo
+        .create_change_set(&set, &[local_item("sa-1", "active", "repair")])
+        .await
+        .unwrap();
+    f.repo
+        .update_asset(
+            "sa-1",
+            &AssetPatch {
+                school_org_sourced_id: Patch::Set("org-b".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (status, _, _) = crate::physical::tests::as_session(
+        f.state.clone(),
+        "POST",
+        &format!("{PREVIEW_PATH}/cs-own/commit"),
+        &f.tech,
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(scoped_jobs(&f.repo).await, 0);
+}

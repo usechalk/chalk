@@ -19,8 +19,8 @@ WORKDIR /build
 COPY . .
 RUN --mount=type=cache,target=/build/target \
     --mount=type=cache,target=/usr/local/cargo/registry \
-    cargo build -p chalk-cli --release --locked && \
-    cp target/release/chalk /usr/local/bin/chalk
+    cargo build -p chalk-cli --profile dist --locked && \
+    cp target/dist/chalk /usr/local/bin/chalk
 
 FROM debian:bookworm-slim
 RUN apt-get update && \

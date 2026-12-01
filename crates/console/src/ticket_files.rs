@@ -200,32 +200,57 @@ pub async fn download(
 
 /// Whether the caller may see the ticket this file belongs to.
 ///
-/// An administrator session sees everything. Otherwise a portal session must
-/// belong to the requester — the same rule the thread uses, asked once.
+/// `/attachments/` is a public path (a requester follows the same link), so
+/// the route gate never runs here and this is the whole check. A console
+/// session must hold `tickets.view` AND have the ticket inside its site
+/// boundary — exactly what `/tickets/{id}` demands. It used to accept any
+/// live administrator session, so a site-scoped account, or one whose set
+/// withheld the help desk, could download any ticket's files by id
+/// (ConsoleAuthorization `PublicPathsAuthorizeThemselves`). Otherwise a
+/// portal session must belong to the requester — the same rule the thread
+/// uses, asked once.
 async fn may_see(state: &Arc<AppState>, headers: &HeaderMap, ticket_id: &str) -> bool {
-    if crate::auth::has_admin_session(state, headers).await {
-        return true;
-    }
-    let Some(user) = crate::help::signed_in_user(state, headers).await else {
-        return false;
-    };
     let Some(tickets) = state.tickets.as_ref() else {
         return false;
     };
     let Ok(Some(ticket)) = tickets.get_ticket(ticket_id).await else {
         return false;
     };
+    if let Some(principal) = crate::auth::admin_principal(state, headers).await {
+        if console_may_see(&principal, &ticket) {
+            return true;
+        }
+        // Not as an administrator; a person can hold a portal session too.
+    }
+    let Some(user) = crate::help::signed_in_user(state, headers).await else {
+        return false;
+    };
     owns(&ticket, &user)
 }
 
-/// The single definition of "this ticket is yours".
+/// The console side of [`may_see`]: the ticket page's permission and the
+/// queue's site boundary ([`TicketScope::permits`]), so a file is reachable
+/// exactly when its ticket is.
+///
+/// [`TicketScope::permits`]: chalk_core::models::ticket::TicketScope::permits
+pub(crate) fn console_may_see(
+    principal: &crate::authz::Principal,
+    ticket: &chalk_core::models::ticket::Ticket,
+) -> bool {
+    principal.allows(chalk_core::models::permission::Permission::TicketsView)
+        && principal
+            .scope
+            .to_ticket_scope()
+            .permits(ticket.school_org_sourced_id.as_deref())
+}
+
+/// The single definition of "this ticket is yours": the requester's roster
+/// id or address, the same [`RequesterMatch`] the portal's list pushes into
+/// SQL.
+///
+/// [`RequesterMatch`]: chalk_core::models::ticket::RequesterMatch
 pub fn owns(ticket: &chalk_core::models::ticket::Ticket, user: &User) -> bool {
-    let by_roster = ticket.requester_user_sourced_id.as_deref() == Some(&user.sourced_id);
-    let by_email = match (&ticket.requester_email, &user.email) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
-    };
-    by_roster || by_email
+    chalk_core::models::ticket::RequesterMatch::of(user).matches(ticket)
 }
 
 pub fn upload_refused(id: &str, base: &str, e: UploadError) -> Response {

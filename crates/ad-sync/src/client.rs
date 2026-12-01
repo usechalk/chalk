@@ -2,12 +2,14 @@
 
 use std::collections::HashSet;
 
+use async_trait::async_trait;
 use chalk_core::config::{AdConnectionConfig, AdSchemaFlavor};
 use chalk_core::error::{ChalkError, Result};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, LdapError, Mod, Scope, SearchEntry};
 use tracing::{debug, info};
 
 use crate::models::AdUserAttrs;
+use crate::ou::{ou_chain, rdn_value, split_rdn};
 
 /// Normal active account flag.
 const UAC_NORMAL_ACCOUNT: u32 = 512;
@@ -15,6 +17,43 @@ const UAC_NORMAL_ACCOUNT: u32 = 512;
 const UAC_DISABLED_ACCOUNT: u32 = 514;
 /// LDAP `noSuchObject` result code per RFC 4511 §4.1.9.
 const LDAP_RC_NO_SUCH_OBJECT: u32 = 32;
+/// LDAP `entryAlreadyExists` (RFC 4511 §4.1.9). AD also answers a duplicate
+/// sAMAccountName with it.
+const LDAP_RC_ENTRY_ALREADY_EXISTS: u32 = 68;
+
+/// What a create attempt came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created,
+    /// The DN or the sAMAccountName is already held, possibly by an account
+    /// Chalk does not manage: allocate the next name and try again.
+    NameTaken,
+}
+
+/// The directory operations the sync engine performs, every one addressed
+/// by DN. [`AdClient`] is the LDAP implementation; tests use an in-memory
+/// directory, which is what lets the engine's plans be exercised end to end.
+#[async_trait]
+pub trait Directory: Send + Sync {
+    /// The configured base DN everything lives under.
+    fn base_dn(&self) -> &str;
+    /// Make sure the OU exists, creating it and any missing parent OUs
+    /// below the base DN, outermost first.
+    async fn ensure_ou_exists(&self, ou_dn: &str) -> Result<()>;
+    async fn create_user(&self, user: &AdUserAttrs, password: &str) -> Result<CreateOutcome>;
+    /// Replace attribute values; an empty value list removes the attribute.
+    async fn modify_user(&self, dn: &str, mods: Vec<(String, Vec<String>)>) -> Result<()>;
+    async fn enable_user(&self, dn: &str) -> Result<()>;
+    async fn disable_user(&self, dn: &str) -> Result<()>;
+    /// Move the entry under `new_parent_dn`, keeping its RDN.
+    async fn move_user(&self, dn: &str, new_parent_dn: &str) -> Result<()>;
+    async fn delete_user(&self, dn: &str) -> Result<()>;
+    async fn group_exists(&self, dn: &str) -> Result<bool>;
+    async fn create_group(&self, dn: &str, name: &str) -> Result<()>;
+    async fn add_user_to_group(&self, group_dn: &str, user_dn: &str) -> Result<()>;
+    async fn remove_user_from_group(&self, group_dn: &str, user_dn: &str) -> Result<()>;
+    async fn list_group_members(&self, group_dn: &str) -> Result<Vec<String>>;
+}
 
 /// LDAP client for Active Directory operations.
 pub struct AdClient {
@@ -44,11 +83,6 @@ impl AdClient {
     pub fn with_schema(mut self, schema: AdSchemaFlavor) -> Self {
         self.schema = schema;
         self
-    }
-
-    /// Return the configured base DN.
-    pub fn base_dn(&self) -> &str {
-        &self.base_dn
     }
 
     async fn connect(&self) -> Result<Ldap> {
@@ -138,86 +172,57 @@ impl AdClient {
         Ok(users)
     }
 
+    /// Set userAccountControl on an account (AD only).
+    async fn set_account_control(&self, dn: &str, uac: u32) -> Result<()> {
+        self.modify_user(
+            dn,
+            vec![("userAccountControl".to_string(), vec![uac.to_string()])],
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl Directory for AdClient {
+    fn base_dn(&self) -> &str {
+        &self.base_dn
+    }
+
     /// Create a new user. Emits Active-Directory-shaped attributes by
     /// default; with `schema = OpenLdap` emits the universal
     /// `inetOrgPerson` shape instead and skips AD-only attrs
     /// (`sAMAccountName`, `userAccountControl`, `unicodePwd`).
-    pub async fn create_user(&self, user: &AdUserAttrs, password: &str) -> Result<()> {
+    async fn create_user(&self, user: &AdUserAttrs, password: &str) -> Result<CreateOutcome> {
+        let attrs = user_add_attributes(self.schema, user, password);
         let mut ldap = self.connect().await?;
-
-        let uac_str = user.user_account_control.to_string();
-        // The two password encodings live outside the match so the borrowed
-        // &str references stay valid for the lifetime of `attrs`.
-        let ad_password_bytes = encode_ad_password(password);
-        let ad_password_str = String::from_utf8_lossy(&ad_password_bytes).to_string();
-        let openldap_password_str = password.to_string();
-
-        let mut attrs: Vec<(&str, HashSet<&str>)> = match self.schema {
-            AdSchemaFlavor::ActiveDirectory => vec![
+        let added: Vec<(&[u8], HashSet<&[u8]>)> = attrs
+            .iter()
+            .map(|(name, values)| {
                 (
-                    "objectClass",
-                    HashSet::from(["top", "person", "organizationalPerson", "user"]),
-                ),
-                (
-                    "sAMAccountName",
-                    HashSet::from([user.sam_account_name.as_str()]),
-                ),
-                ("displayName", HashSet::from([user.display_name.as_str()])),
-                ("givenName", HashSet::from([user.given_name.as_str()])),
-                ("sn", HashSet::from([user.surname.as_str()])),
-                ("userAccountControl", HashSet::from([uac_str.as_str()])),
-                // AD requires the password in a specific UTF-16LE-quoted
-                // format. unicodePwd is only valid on the AD path.
-                ("unicodePwd", HashSet::from([ad_password_str.as_str()])),
-            ],
-            AdSchemaFlavor::OpenLdap => vec![
-                // OpenLDAP rejects AD's `user` objectClass. inetOrgPerson is
-                // the universal RFC 2798 shape every stock install ships
-                // with. `cn` is required by `person`; we surface displayName
-                // as cn. The DN's RDN should already be `uid=...` for the
-                // OpenLDAP path (see ou::user_dn).
-                (
-                    "objectClass",
-                    HashSet::from(["top", "person", "organizationalPerson", "inetOrgPerson"]),
-                ),
-                ("uid", HashSet::from([user.sam_account_name.as_str()])),
-                ("cn", HashSet::from([user.display_name.as_str()])),
-                ("givenName", HashSet::from([user.given_name.as_str()])),
-                ("sn", HashSet::from([user.surname.as_str()])),
-                // userPassword as cleartext lets the server hash via its
-                // password-policy overlay. {SHA}-prefixed values also work.
-                (
-                    "userPassword",
-                    HashSet::from([openldap_password_str.as_str()]),
-                ),
-            ],
-        };
-
-        // userPrincipalName is AD-specific (Microsoft Kerberos UPN); not in
-        // the stock OpenLDAP schema. mail is RFC-defined and works on both.
-        if let Some(ref upn) = user.upn {
-            if matches!(self.schema, AdSchemaFlavor::ActiveDirectory) {
-                attrs.push(("userPrincipalName", HashSet::from([upn.as_str()])));
-            }
-        }
-
-        if let Some(ref email) = user.email {
-            attrs.push(("mail", HashSet::from([email.as_str()])));
-        }
-
-        ldap.add(&user.dn, attrs)
+                    name.as_bytes(),
+                    values.iter().map(Vec::as_slice).collect::<HashSet<_>>(),
+                )
+            })
+            .collect();
+        let result = ldap
+            .add(&user.dn, added)
             .await
-            .map_err(|e| ChalkError::AdSync(format!("LDAP add user failed: {e}")))?
+            .map_err(|e| ChalkError::AdSync(format!("LDAP add user failed: {e}")))?;
+        if result.rc == LDAP_RC_ENTRY_ALREADY_EXISTS {
+            ldap.unbind().await.ok();
+            return Ok(CreateOutcome::NameTaken);
+        }
+        result
             .success()
             .map_err(|e| ChalkError::AdSync(format!("LDAP add user rejected: {e}")))?;
 
         info!(dn = %user.dn, sam = %user.sam_account_name, "AD user created");
         ldap.unbind().await.ok();
-        Ok(())
+        Ok(CreateOutcome::Created)
     }
 
     /// Modify attributes on an existing user.
-    pub async fn modify_user(&self, dn: &str, mods: Vec<(String, Vec<String>)>) -> Result<()> {
+    async fn modify_user(&self, dn: &str, mods: Vec<(String, Vec<String>)>) -> Result<()> {
         let mut ldap = self.connect().await?;
 
         let ldap_mods: Vec<Mod<String>> = mods
@@ -236,29 +241,29 @@ impl AdClient {
         Ok(())
     }
 
+    /// Re-enable a user by setting userAccountControl back to normal.
+    async fn enable_user(&self, dn: &str) -> Result<()> {
+        self.set_account_control(dn, UAC_NORMAL_ACCOUNT).await?;
+        info!(dn = %dn, "AD user enabled");
+        Ok(())
+    }
+
     /// Disable a user by setting userAccountControl to disabled.
-    pub async fn disable_user(&self, dn: &str) -> Result<()> {
-        self.modify_user(
-            dn,
-            vec![(
-                "userAccountControl".to_string(),
-                vec![UAC_DISABLED_ACCOUNT.to_string()],
-            )],
-        )
-        .await?;
+    async fn disable_user(&self, dn: &str) -> Result<()> {
+        self.set_account_control(dn, UAC_DISABLED_ACCOUNT).await?;
         info!(dn = %dn, "AD user disabled");
         Ok(())
     }
 
     /// Move a user to a different OU by performing an LDAP modifyDN.
-    pub async fn move_user(&self, old_dn: &str, new_parent_dn: &str) -> Result<()> {
+    async fn move_user(&self, old_dn: &str, new_parent_dn: &str) -> Result<()> {
+        // The RDN is everything up to the first UNESCAPED comma: a plain
+        // split(',') cut `CN=Doe\, John` down to `CN=Doe\`.
+        let (rdn, _) = split_rdn(old_dn);
+        if rdn.is_empty() {
+            return Err(ChalkError::AdSync(format!("invalid DN: {old_dn}")));
+        }
         let mut ldap = self.connect().await?;
-
-        // Extract the RDN (first component) from the old DN
-        let rdn = old_dn
-            .split(',')
-            .next()
-            .ok_or_else(|| ChalkError::AdSync(format!("invalid DN: {old_dn}")))?;
 
         ldap.modifydn(old_dn, rdn, true, Some(new_parent_dn))
             .await
@@ -272,7 +277,7 @@ impl AdClient {
     }
 
     /// Delete a user from AD.
-    pub async fn delete_user(&self, dn: &str) -> Result<()> {
+    async fn delete_user(&self, dn: &str) -> Result<()> {
         let mut ldap = self.connect().await?;
         ldap.delete(dn)
             .await
@@ -286,7 +291,7 @@ impl AdClient {
     }
 
     /// Check whether a group exists at the given DN.
-    pub async fn group_exists(&self, dn: &str) -> Result<bool> {
+    async fn group_exists(&self, dn: &str) -> Result<bool> {
         let mut ldap = self.connect().await?;
         let search_result = ldap
             .search(dn, Scope::Base, "(objectClass=group)", vec!["dn"])
@@ -300,7 +305,7 @@ impl AdClient {
     }
 
     /// Create a new security group in AD.
-    pub async fn create_group(&self, dn: &str, name: &str) -> Result<()> {
+    async fn create_group(&self, dn: &str, name: &str) -> Result<()> {
         let mut ldap = self.connect().await?;
         let attrs: Vec<(&str, HashSet<&str>)> = vec![
             ("objectClass", HashSet::from(["top", "group"])),
@@ -320,7 +325,7 @@ impl AdClient {
     }
 
     /// Add a user to a group by modifying the group's `member` attribute.
-    pub async fn add_user_to_group(&self, group_dn: &str, user_dn: &str) -> Result<()> {
+    async fn add_user_to_group(&self, group_dn: &str, user_dn: &str) -> Result<()> {
         let mut ldap = self.connect().await?;
         let mods = vec![Mod::Add(
             "member".to_string(),
@@ -337,7 +342,7 @@ impl AdClient {
     }
 
     /// Remove a user from a group by modifying the group's `member` attribute.
-    pub async fn remove_user_from_group(&self, group_dn: &str, user_dn: &str) -> Result<()> {
+    async fn remove_user_from_group(&self, group_dn: &str, user_dn: &str) -> Result<()> {
         let mut ldap = self.connect().await?;
         let mods = vec![Mod::Delete(
             "member".to_string(),
@@ -354,7 +359,7 @@ impl AdClient {
     }
 
     /// List all member DNs of a group.
-    pub async fn list_group_members(&self, group_dn: &str) -> Result<Vec<String>> {
+    async fn list_group_members(&self, group_dn: &str) -> Result<Vec<String>> {
         let mut ldap = self.connect().await?;
         let (results, _) = ldap
             .search(group_dn, Scope::Base, "(objectClass=group)", vec!["member"])
@@ -381,67 +386,143 @@ impl AdClient {
     /// (rc=32) when the OU isn't present; we catch that specifically and
     /// fall through to the create path. Any other LDAP error still
     /// propagates so we don't mask real failures.
-    pub async fn ensure_ou_exists(&self, ou_dn: &str) -> Result<()> {
+    ///
+    /// Every missing OU from just below the base DN down to `ou_dn` is
+    /// created, outermost first: creating `OU=09,OU=Lincoln HS,...` while
+    /// `OU=Lincoln HS` did not exist yet failed with noSuchObject, which on
+    /// a first sync with a nested template failed every user.
+    async fn ensure_ou_exists(&self, ou_dn: &str) -> Result<()> {
         let mut ldap = self.connect().await?;
-
-        let search_outcome = ldap
-            .search(
-                ou_dn,
-                Scope::Base,
-                "(objectClass=organizationalUnit)",
-                vec!["dn"],
-            )
-            .await
-            .map_err(|e| ChalkError::AdSync(format!("LDAP search OU failed: {e}")))?
-            .success();
-
-        match search_outcome {
-            Ok((results, _)) if !results.is_empty() => {
-                ldap.unbind().await.ok();
-                return Ok(());
-            }
-            Ok(_) => {
-                // Search succeeded but matched nothing (rare with Scope::Base —
-                // usually noSuchObject — but possible if the entry exists
-                // without the organizationalUnit objectClass). Fall through
-                // to create; an existing entry will fail the add with
-                // entryAlreadyExists, which we surface as an error.
-            }
-            Err(LdapError::LdapResult { result }) if result.rc == LDAP_RC_NO_SUCH_OBJECT => {
-                debug!(ou_dn = %ou_dn, "OU does not exist; creating");
-            }
-            Err(e) => {
-                return Err(ChalkError::AdSync(format!("LDAP search OU error: {e}")));
-            }
+        for dn in ou_chain(ou_dn, &self.base_dn) {
+            ensure_one_ou(&mut ldap, &dn).await?;
         }
-
-        // Extract the OU name from the DN. RDN is conventionally `OU=<name>`
-        // on AD and `ou=<name>` on OpenLDAP — accept either.
-        let ou_name = ou_dn
-            .split(',')
-            .next()
-            .map(|rdn| {
-                rdn.strip_prefix("OU=")
-                    .or_else(|| rdn.strip_prefix("ou="))
-                    .unwrap_or(rdn)
-            })
-            .unwrap_or("Unknown");
-
-        let attrs: Vec<(&str, HashSet<&str>)> = vec![
-            ("objectClass", HashSet::from(["top", "organizationalUnit"])),
-            ("ou", HashSet::from([ou_name])),
-        ];
-
-        ldap.add(ou_dn, attrs)
-            .await
-            .map_err(|e| ChalkError::AdSync(format!("LDAP create OU failed: {e}")))?
-            .success()
-            .map_err(|e| ChalkError::AdSync(format!("LDAP create OU rejected: {e}")))?;
-
-        info!(ou_dn = %ou_dn, "AD OU created");
         ldap.unbind().await.ok();
         Ok(())
     }
+}
+
+/// Check for one OU and create it when absent, on an open connection.
+async fn ensure_one_ou(ldap: &mut Ldap, ou_dn: &str) -> Result<()> {
+    let search_outcome = ldap
+        .search(
+            ou_dn,
+            Scope::Base,
+            "(objectClass=organizationalUnit)",
+            vec!["dn"],
+        )
+        .await
+        .map_err(|e| ChalkError::AdSync(format!("LDAP search OU failed: {e}")))?
+        .success();
+
+    match search_outcome {
+        Ok((results, _)) if !results.is_empty() => {
+            return Ok(());
+        }
+        Ok(_) => {
+            // Search succeeded but matched nothing (rare with Scope::Base —
+            // usually noSuchObject — but possible if the entry exists
+            // without the organizationalUnit objectClass). Fall through
+            // to create; an existing entry will fail the add with
+            // entryAlreadyExists, which we surface as an error.
+        }
+        Err(LdapError::LdapResult { result }) if result.rc == LDAP_RC_NO_SUCH_OBJECT => {
+            debug!(ou_dn = %ou_dn, "OU does not exist; creating");
+        }
+        Err(e) => {
+            return Err(ChalkError::AdSync(format!("LDAP search OU error: {e}")));
+        }
+    }
+
+    // The `ou` attribute must equal the RDN's value, unescaped:
+    // `OU=Lincoln\, HS` holds `ou: Lincoln, HS` (the escaped form made
+    // the add fail with a naming violation).
+    let ou_name = rdn_value(split_rdn(ou_dn).0);
+
+    let attrs: Vec<(&str, HashSet<&str>)> = vec![
+        ("objectClass", HashSet::from(["top", "organizationalUnit"])),
+        ("ou", HashSet::from([ou_name.as_str()])),
+    ];
+
+    ldap.add(ou_dn, attrs)
+        .await
+        .map_err(|e| ChalkError::AdSync(format!("LDAP create OU failed: {e}")))?
+        .success()
+        .map_err(|e| ChalkError::AdSync(format!("LDAP create OU rejected: {e}")))?;
+
+    info!(ou_dn = %ou_dn, "AD OU created");
+    Ok(())
+}
+
+/// The attributes of an LDAP add for a new user, as raw bytes. Emits
+/// Active-Directory-shaped attributes by default; with `schema = OpenLdap`
+/// emits the universal `inetOrgPerson` shape instead and skips AD-only
+/// attrs (`sAMAccountName`, `userAccountControl`, `unicodePwd`).
+///
+/// Bytes, not strings, because `unicodePwd` is UTF-16LE: it used to go
+/// through `String::from_utf8_lossy`, which kept ASCII intact but replaced
+/// the bytes of any non-ASCII character with U+FFFD, so an account created
+/// from a pattern like `{firstName}…` for "José" got a password nobody knew.
+fn user_add_attributes(
+    schema: AdSchemaFlavor,
+    user: &AdUserAttrs,
+    password: &str,
+) -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    let text = |v: &str| vec![v.as_bytes().to_vec()];
+    let mut attrs: Vec<(&'static str, Vec<Vec<u8>>)> = match schema {
+        AdSchemaFlavor::ActiveDirectory => vec![
+            (
+                "objectClass",
+                ["top", "person", "organizationalPerson", "user"]
+                    .iter()
+                    .map(|c| c.as_bytes().to_vec())
+                    .collect(),
+            ),
+            ("sAMAccountName", text(&user.sam_account_name)),
+            ("displayName", text(&user.display_name)),
+            ("givenName", text(&user.given_name)),
+            ("sn", text(&user.surname)),
+            (
+                "userAccountControl",
+                text(&user.user_account_control.to_string()),
+            ),
+            // AD requires the password in a specific UTF-16LE-quoted
+            // format. unicodePwd is only valid on the AD path.
+            ("unicodePwd", vec![encode_ad_password(password)]),
+        ],
+        AdSchemaFlavor::OpenLdap => vec![
+            // OpenLDAP rejects AD's `user` objectClass. inetOrgPerson is
+            // the universal RFC 2798 shape every stock install ships with.
+            // `cn` is required by `person`; we surface displayName as cn.
+            // The DN's RDN is already `uid=...` for the OpenLDAP path (see
+            // ou::user_dn_for).
+            (
+                "objectClass",
+                ["top", "person", "organizationalPerson", "inetOrgPerson"]
+                    .iter()
+                    .map(|c| c.as_bytes().to_vec())
+                    .collect(),
+            ),
+            ("uid", text(&user.sam_account_name)),
+            ("cn", text(&user.display_name)),
+            ("givenName", text(&user.given_name)),
+            ("sn", text(&user.surname)),
+            // userPassword as cleartext lets the server hash via its
+            // password-policy overlay. {SHA}-prefixed values also work.
+            ("userPassword", text(password)),
+        ],
+    };
+
+    // userPrincipalName is AD-specific (Microsoft Kerberos UPN); not in the
+    // stock OpenLDAP schema. mail is RFC-defined and works on both.
+    if let Some(ref upn) = user.upn {
+        if matches!(schema, AdSchemaFlavor::ActiveDirectory) {
+            attrs.push(("userPrincipalName", text(upn)));
+        }
+    }
+    if let Some(ref email) = user.email {
+        attrs.push(("mail", text(email)));
+    }
+    attrs
 }
 
 /// Encode a password in the format AD expects for unicodePwd: UTF-16LE of `"password"`.
@@ -471,13 +552,7 @@ fn optional_attr(entry: &SearchEntry, attr: &str) -> Option<String> {
 /// Extract the OU portion from a DN.
 /// E.g. `CN=John Doe,OU=Students,DC=example,DC=com` -> `OU=Students,DC=example,DC=com`
 fn extract_ou_from_dn(dn: &str) -> String {
-    let parts: Vec<&str> = dn.split(',').collect();
-    parts
-        .iter()
-        .skip(1) // Skip the CN= component
-        .copied()
-        .collect::<Vec<&str>>()
-        .join(",")
+    split_rdn(dn).1.to_string()
 }
 
 #[cfg(test)]
@@ -511,6 +586,63 @@ mod tests {
     fn extract_ou_from_simple_dn() {
         let ou = extract_ou_from_dn("CN=Admin,DC=example,DC=com");
         assert_eq!(ou, "DC=example,DC=com");
+    }
+
+    #[test]
+    fn extract_ou_from_dn_with_an_escaped_comma() {
+        assert_eq!(
+            extract_ou_from_dn("CN=Doe\\, John,OU=Students,DC=x"),
+            "OU=Students,DC=x"
+        );
+    }
+
+    fn attrs_for(name: &str) -> AdUserAttrs {
+        AdUserAttrs {
+            dn: format!("CN={name},OU=Students,DC=x"),
+            sam_account_name: "jnunez".into(),
+            upn: Some("jnunez@x".into()),
+            display_name: name.into(),
+            given_name: "José".into(),
+            surname: "Núñez".into(),
+            email: None,
+            ou: "OU=Students,DC=x".into(),
+            user_account_control: UAC_NORMAL_ACCOUNT,
+        }
+    }
+
+    /// Regression: unicodePwd went through `String::from_utf8_lossy`, which
+    /// mangled the UTF-16LE bytes of every non-ASCII character.
+    #[test]
+    fn a_non_ascii_password_reaches_ad_byte_exact() {
+        let attrs = user_add_attributes(
+            AdSchemaFlavor::ActiveDirectory,
+            &attrs_for("José Núñez"),
+            "Núñez2010!",
+        );
+        let (_, pwd) = attrs.iter().find(|(n, _)| *n == "unicodePwd").unwrap();
+        assert_eq!(pwd, &vec![encode_ad_password("Núñez2010!")]);
+        let decoded: Vec<u16> = pwd[0]
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&decoded).unwrap(), "\"Núñez2010!\"");
+        let (_, sn) = attrs.iter().find(|(n, _)| *n == "sn").unwrap();
+        assert_eq!(sn, &vec!["Núñez".as_bytes().to_vec()]);
+    }
+
+    #[test]
+    fn openldap_adds_carry_no_ad_only_attributes() {
+        let attrs = user_add_attributes(AdSchemaFlavor::OpenLdap, &attrs_for("Jo"), "pw");
+        let names: Vec<&str> = attrs.iter().map(|(n, _)| *n).collect();
+        for ad_only in [
+            "sAMAccountName",
+            "userAccountControl",
+            "unicodePwd",
+            "userPrincipalName",
+        ] {
+            assert!(!names.contains(&ad_only), "{ad_only}");
+        }
+        assert!(names.contains(&"uid") && names.contains(&"userPassword"));
     }
 
     #[test]

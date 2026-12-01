@@ -95,4 +95,20 @@ mod tests {
         }
         assert_eq!(ReportDimension::parse("password"), None);
     }
+
+    /// The closed set of GROUP BY columns, against formal/tla/ReportSharing.tla.
+    #[test]
+    fn conforms_to_tla_report_sharing() {
+        let spec = chalk_formal::Spec::load("ReportSharing");
+        spec.assert_strings(
+            "Dimensions",
+            ReportDimension::ALL.iter().map(|d| d.as_str()),
+        );
+        spec.assert_mapping(
+            "DimensionColumns",
+            ReportDimension::ALL.iter(),
+            |d| d.as_str(),
+            |d| d.sql_column(),
+        );
+    }
 }

@@ -489,6 +489,67 @@ mod tests {
     /// URLs must be routes this crate actually serves, and its accent must be
     /// the design system's (D17).
     #[test]
+    fn conforms_to_tla_static_asset_cache() {
+        let spec = chalk_formal::Spec::load("StaticAssetCache");
+        spec.assert_int("HashLen", i64::try_from(HASH_LEN).unwrap());
+        spec.assert_value("ImmutableCacheControl", CSS_CACHE_CONTROL);
+        spec.assert_strings(
+            "HashedRoutes",
+            [
+                TOKENS_CSS_PATH,
+                BASE_CSS_PATH,
+                COMPONENTS_CSS_PATH,
+                CONSOLE_CSS_PATH,
+                HELP_CSS_PATH,
+                TABLE_JS_PATH,
+                SIGNATURE_JS_PATH,
+                CAMERA_JS_PATH,
+            ],
+        );
+        spec.assert_strings("StableRoutes", [MANIFEST_PATH]);
+        // The hashed routes' hrefs really are hashed; the stable one is not.
+        for href in [
+            tokens_css_href(),
+            base_css_href(),
+            components_css_href(),
+            console_css_href(),
+            help_css_href(),
+            table_js_href(),
+            signature_js_href(),
+            camera_js_href(),
+        ] {
+            assert!(href.contains("?v="), "{href}");
+        }
+    }
+
+    /// The served headers are the ones the spec reasons about: immutable on
+    /// a hashed route, no-cache on the manifest.
+    #[tokio::test]
+    async fn the_served_cache_headers_match_the_contract() {
+        use tower::ServiceExt;
+        let spec = chalk_formal::Spec::load("StaticAssetCache");
+        let app: Router = router();
+        for (path, want) in [
+            (CONSOLE_CSS_PATH, spec.value("ImmutableCacheControl")),
+            (SIGNATURE_JS_PATH, spec.value("ImmutableCacheControl")),
+            (MANIFEST_PATH, spec.value("ManifestCacheControl")),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let got = res.headers()[header::CACHE_CONTROL].to_str().unwrap();
+            assert_eq!(chalk_formal::Value::from(got), want, "{path}");
+        }
+    }
+
+    #[test]
     fn manifest_parses_and_points_at_served_routes() {
         let m: serde_json::Value = serde_json::from_str(MANIFEST).expect("manifest is not JSON");
         assert_eq!(m["icons"][0]["src"], ICON_SVG_PATH);

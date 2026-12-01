@@ -1,0 +1,181 @@
+------------------------------ MODULE OneRosterCsvBundle ------------------------------
+(***************************************************************************)
+(* A OneRoster 1.1 CSV bundle: a directory of entity files plus an         *)
+(* optional manifest.csv, written by Chalk's exporter or by a vendor       *)
+(* (an SIS, Clever, ClassLink), and read back by Chalk's reader.           *)
+(*                                                                         *)
+(* Models: crates/core/src/oneroster_csv/writer.rs and manifest.rs (which  *)
+(* files are written, and the manifest entry each gets),                   *)
+(* crates/core/src/oneroster_csv/reader.rs (which files are read and in    *)
+(* which mode), crates/core/src/oneroster_csv/rows.rs (header forms, and   *)
+(* when a row may leave status / dateLastModified blank), and the paths    *)
+(* that read bundles: the oneroster_csv connector and `chalk import`.      *)
+(*                                                                         *)
+(* Abstractions: a file's content is "none", "stale" (left over from an    *)
+(* earlier write) or "fresh" (from the write being read back); each file   *)
+(* carries the header form it was written with and whether its rows leave  *)
+(* status / dateLastModified blank. Exactly one write happens before the   *)
+(* read, onto a directory that may already hold stale files and a stale    *)
+(* manifest.                                                               *)
+(*                                                                         *)
+(* Properties: a bundle written by Chalk reads back as exactly what was    *)
+(* written, whatever was in the directory before (no stale file is ever    *)
+(* read); every standard vendor bundle -- bulk with blank metadata, or     *)
+(* delta -- imports; a delta file missing its metadata, or a manifest mode *)
+(* that is not a mode, fails the import instead of being half-read.        *)
+(*                                                                         *)
+(* History: before the fix TLC found NoStaleRead violated -- export an     *)
+(* empty payload over an earlier export: the manifest listed no files, the *)
+(* reader read "no files listed" as "no manifest", and imported every      *)
+(* stale CSV in the directory. StandardBundlesImport failed on any vendor  *)
+(* header (orgSourcedIds) and on a blank bulk status; a typo'd mode was    *)
+(* read as absent and silently skipped the file.                           *)
+(***************************************************************************)
+\* @covers crates/core/src/oneroster_csv/manifest.rs
+\* @covers crates/core/src/oneroster_csv/reader.rs
+\* @covers crates/core/src/oneroster_csv/rows.rs
+\* @covers crates/core/src/oneroster_csv/writer.rs
+\* @covers crates/core/src/connectors/oneroster_csv/mod.rs
+\* @covers crates/cli/src/commands/import.rs
+EXTENDS Naturals, FiniteSets
+
+\* ---- Conformance definitions: literal, and read by the Rust test --------
+BundleFiles == {"orgs.csv", "academicSessions.csv", "users.csv", "courses.csv",
+                "classes.csv", "enrollments.csv", "demographics.csv"}
+\* Manifest processing modes, and the ones whose files are read.
+Modes == {"bulk", "delta", "absent"}
+ReadModes == {"bulk", "delta"}
+\* Modes whose rows must populate status and dateLastModified.
+MetaRequiredModes == {"delta"}
+\* A bundle with no manifest is read as if every present file were:
+NoManifestMode == "bulk"
+\* Header spellings the reader accepts, and the one the writer uses.
+HeaderForms == {"oneroster", "chalk"}
+WrittenHeaderForm == "oneroster"
+\* The mode Chalk's writer gives a file it writes / one it does not.
+WrittenMode == "bulk"
+UnwrittenMode == "absent"
+
+CONSTANTS Files      \* the subset of BundleFiles the model tracks
+
+ASSUME Files \subseteq BundleFiles
+
+Writers == {"none", "chalk", "vendorBulk", "vendorDelta", "vendorDeltaNoMeta", "vendorTypo"}
+
+VARIABLES
+    content,    \* [Files -> {"none", "stale", "fresh"}]
+    form,       \* [Files -> HeaderForms]
+    blankMeta,  \* [Files -> BOOLEAN]: rows leave status/dateLastModified blank
+    hasManifest, \* whether manifest.csv exists
+    manifest,   \* [Files -> Modes \cup {"bogus"}]: its entries, when it exists
+    writer,     \* who wrote the bundle being read
+    written,    \* the files that write produced
+    result,     \* "pending", "ok" or "error"
+    readSet     \* files the read returned records from
+
+vars == <<content, form, blankMeta, hasManifest, manifest, writer, written, result, readSet>>
+
+ManifestValues == [Files -> Modes \cup {"bogus"}]
+
+TypeOK ==
+    /\ content \in [Files -> {"none", "stale", "fresh"}]
+    /\ form \in [Files -> HeaderForms]
+    /\ blankMeta \in [Files -> BOOLEAN]
+    /\ hasManifest \in BOOLEAN /\ manifest \in ManifestValues
+    /\ writer \in Writers
+    /\ written \subseteq Files
+    /\ result \in {"pending", "ok", "error"}
+    /\ readSet \subseteq Files
+
+\* Any directory: stale files from earlier writes, any old manifest.
+Init ==
+    /\ content \in [Files -> {"none", "stale"}]
+    /\ form \in [Files -> HeaderForms]
+    /\ blankMeta \in [Files -> BOOLEAN]
+    /\ hasManifest \in BOOLEAN /\ manifest \in [Files -> Modes]
+    /\ writer = "none" /\ written = {}
+    /\ result = "pending" /\ readSet = {}
+
+\* write_oneroster_csv: a file per non-empty collection, then the manifest.
+ChalkWrite ==
+    /\ writer = "none"
+    /\ \E p \in SUBSET Files :
+        /\ written' = p
+        /\ content' = [f \in Files |-> IF f \in p THEN "fresh" ELSE content[f]]
+        /\ form' = [f \in Files |-> IF f \in p THEN WrittenHeaderForm ELSE form[f]]
+        /\ blankMeta' = [f \in Files |-> IF f \in p THEN FALSE ELSE blankMeta[f]]
+        /\ manifest' = [f \in Files |-> IF f \in p THEN WrittenMode ELSE UnwrittenMode]
+    /\ hasManifest' = TRUE
+    /\ writer' = "chalk"
+    /\ UNCHANGED <<result, readSet>>
+
+\* A vendor's standard bundle into an empty drop directory, with standard
+\* headers and a manifest naming every file it carries.
+VendorWrite(kind, mode, blank) ==
+    /\ writer = "none"
+    /\ \E p \in SUBSET Files :
+        /\ written' = p
+        /\ content' = [f \in Files |-> IF f \in p THEN "fresh" ELSE "none"]
+        /\ form' = [f \in Files |-> "oneroster"]
+        /\ blankMeta' = [f \in Files |-> f \in p /\ blank]
+        /\ manifest' = [f \in Files |-> IF f \in p THEN mode ELSE "absent"]
+    /\ hasManifest' = TRUE
+    /\ writer' = kind
+    /\ UNCHANGED <<result, readSet>>
+
+\* The mode a file is read in, or "skip".
+FileMode(f) ==
+    IF ~hasManifest
+      THEN IF content[f] # "none" THEN NoManifestMode ELSE "skip"
+      ELSE IF manifest[f] \in ReadModes THEN manifest[f] ELSE "skip"
+
+RowsConvert(f) == ~(FileMode(f) \in MetaRequiredModes /\ blankMeta[f])
+
+\* read_oneroster_csv.
+Read ==
+    /\ writer # "none" /\ result = "pending"
+    /\ LET toRead == {f \in Files : FileMode(f) # "skip"}
+           badMode == hasManifest /\ \E f \in Files : manifest[f] = "bogus"
+           ok == /\ ~badMode
+                 /\ \A f \in toRead : content[f] # "none"   \* listed but missing
+                 /\ \A f \in toRead : form[f] \in HeaderForms /\ RowsConvert(f)
+       IN IF ok THEN result' = "ok" /\ readSet' = toRead
+                ELSE result' = "error" /\ readSet' = {}
+    /\ UNCHANGED <<content, form, blankMeta, hasManifest, manifest, writer, written>>
+
+Done == result # "pending" /\ UNCHANGED vars
+
+Next ==
+    \/ ChalkWrite
+    \/ VendorWrite("vendorBulk", "bulk", TRUE)
+    \/ VendorWrite("vendorDelta", "delta", FALSE)
+    \/ VendorWrite("vendorDeltaNoMeta", "delta", TRUE)
+    \/ /\ VendorWrite("vendorTypo", "bulk", FALSE)
+       /\ written' # {}
+       /\ manifest' \in [Files -> Modes \cup {"bogus"}]
+       /\ \E f \in Files : manifest'[f] = "bogus"
+    \/ Read
+    \/ Done
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(Read) /\ WF_vars(ChalkWrite)
+
+\* ---- Properties -----------------------------------------------------------
+
+\* What Chalk wrote is what Chalk reads, whatever the directory held.
+RoundTrip == writer = "chalk" /\ result # "pending" => result = "ok" /\ readSet = written
+
+\* No file left over from an earlier write is ever imported.
+NoStaleRead == result = "ok" => \A f \in readSet : content[f] = "fresh"
+
+\* Standard vendor bundles import whole.
+StandardBundlesImport ==
+    writer \in {"vendorBulk", "vendorDelta"} /\ result # "pending" =>
+        result = "ok" /\ readSet = written
+
+\* Broken bundles fail loudly rather than importing part of themselves.
+BrokenBundlesRefused ==
+    writer = "vendorTypo" \/ (writer = "vendorDeltaNoMeta" /\ written # {}) =>
+        result # "ok"
+
+ReadHappens == <>(result # "pending")
+=============================================================================

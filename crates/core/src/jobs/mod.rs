@@ -24,6 +24,17 @@
 //! That indirection is what lets the console request a device sync while
 //! knowing nothing about `chalk-devices`.
 //!
+//! # Leases, and the sweep that reads them
+//!
+//! A claimed job is leased: `updated_at` is stamped by the claim and renewed
+//! by a heartbeat every [`DEFAULT_HEARTBEAT`] while the handler works. Every
+//! live worker sweeps periodically, failing `running` rows whose lease is
+//! older than [`DEFAULT_LIVENESS`] — rows whose worker died. Sweeping only at
+//! startup, against `started_at`, stranded a job claimed shortly before a
+//! restart (too fresh to sweep then, never looked at again), and would have
+//! failed a live job that simply ran longer than the window.
+//! `formal/tla/JobQueue.tla` models the protocol, crashes included.
+//!
 //! # Concurrency is one
 //!
 //! Deliberately, in v1. SQLite has a single writer anyway, and a single worker
@@ -34,7 +45,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
@@ -43,14 +54,23 @@ use crate::db::repository::JobRepository;
 use crate::error::Result;
 use crate::models::job::{Job, JobKind, JobStatus};
 
-/// How long a `running` job may go unfinished before startup recovery decides
-/// its worker is gone.
+/// How long a `running` job's lease may go unrenewed before the sweep
+/// decides its worker is gone.
 ///
-/// Generous on purpose: a full ChromeOS sync of a large district is minutes,
-/// and the cost of sweeping a live job is worse than the cost of leaving a
-/// dead one visible a little longer. This is only consulted at startup, when
-/// by definition no worker of ours is running.
+/// Generous on purpose: the cost of sweeping a live job is worse than the
+/// cost of leaving a dead one visible a little longer. A live worker renews
+/// every [`DEFAULT_HEARTBEAT`], so only a dead one ever lets it lapse.
 pub const DEFAULT_LIVENESS: Duration = Duration::minutes(30);
+
+/// How often a worker renews the lease of the job it is running. A third of
+/// the liveness window, so two missed beats in a row still do not get a live
+/// job swept.
+pub const DEFAULT_HEARTBEAT: Duration = Duration::minutes(10);
+
+/// How often the loop sweeps for lapsed leases. The sweep is one indexed
+/// `UPDATE`, so a minute is cheap — and it is what bounds how long a dead
+/// worker's job can block "is a sync already running?".
+pub const DEFAULT_SWEEP_INTERVAL: StdDuration = StdDuration::from_secs(60);
 
 /// How long the worker sleeps when it finds nothing to do.
 pub const DEFAULT_POLL_INTERVAL: StdDuration = StdDuration::from_secs(2);
@@ -97,6 +117,8 @@ pub struct JobRunner {
     repo: Arc<dyn JobRepository>,
     handlers: HashMap<JobKind, Arc<dyn JobHandler>>,
     liveness: Duration,
+    heartbeat: StdDuration,
+    sweep_interval: StdDuration,
     poll_interval: StdDuration,
     /// Delay applied when a failed job is returned to the queue. Fixed rather
     /// than exponential in v1: the retryable kinds are read-only syncs whose
@@ -111,6 +133,10 @@ impl JobRunner {
             repo,
             handlers: HashMap::new(),
             liveness: DEFAULT_LIVENESS,
+            heartbeat: DEFAULT_HEARTBEAT
+                .to_std()
+                .unwrap_or(StdDuration::from_secs(600)),
+            sweep_interval: DEFAULT_SWEEP_INTERVAL,
             poll_interval: DEFAULT_POLL_INTERVAL,
             retry_delay: Duration::seconds(30),
         }
@@ -139,6 +165,18 @@ impl JobRunner {
         self
     }
 
+    /// How often the running job's lease is renewed. Must stay well inside
+    /// the liveness window, or the sweep fails live jobs.
+    pub fn with_heartbeat(mut self, every: StdDuration) -> Self {
+        self.heartbeat = every;
+        self
+    }
+
+    pub fn with_sweep_interval(mut self, every: StdDuration) -> Self {
+        self.sweep_interval = every;
+        self
+    }
+
     /// Kinds with no registered handler.
     ///
     /// A job of an unregistered kind is not an error the worker can fix: it
@@ -152,7 +190,8 @@ impl JobRunner {
             .collect()
     }
 
-    /// Fail every job whose worker died. Call once, before the loop starts.
+    /// Fail every job whose worker died: its lease lapsed. The loop calls
+    /// this at startup and then every sweep interval.
     ///
     /// Returns how many were swept. See [`JobRepository::fail_abandoned`] for
     /// why these are failed rather than re-queued.
@@ -161,12 +200,39 @@ impl JobRunner {
         let swept = self.repo.fail_abandoned(cutoff).await?;
         if swept > 0 {
             tracing::warn!(
-                "failed {swept} job(s) left running by a previous process; they were not \
-                 re-queued, because a job that writes to Google may have applied part of \
-                 its work"
+                "failed {swept} job(s) whose worker stopped renewing the lease; they were \
+                 not re-queued, because a job that writes to Google may have applied part \
+                 of its work"
             );
         }
         Ok(swept)
+    }
+
+    /// Run the handler, renewing the job's lease every heartbeat until it
+    /// returns. The claim stamped the lease, so the first renewal is one
+    /// period in.
+    async fn run_leased(&self, handler: &dyn JobHandler, job: &Job) -> Result<()> {
+        let work = handler.run(job);
+        tokio::pin!(work);
+        let mut beat = tokio::time::interval(self.heartbeat.max(StdDuration::from_millis(1)));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        beat.tick().await;
+        loop {
+            tokio::select! {
+                outcome = &mut work => return outcome,
+                _ = beat.tick() => match self.repo.heartbeat(&job.id, Utc::now()).await {
+                    Ok(true) => {}
+                    // Swept or settled by someone else. The handler keeps
+                    // going — stopping a Google write halfway is worse — and
+                    // its own finish will change nothing.
+                    Ok(false) => tracing::warn!(
+                        "job {} is no longer running; its lease was lost mid-run",
+                        job.id
+                    ),
+                    Err(e) => tracing::warn!("could not renew the lease of job {}: {e}", job.id),
+                },
+            }
+        }
     }
 
     /// Claim and run at most one job.
@@ -205,7 +271,7 @@ impl JobRunner {
         // depends on the value *after* this attempt was spent.
         let claimed = self.repo.get_job(&job.id).await?.unwrap_or(job);
 
-        match handler.run(&claimed).await {
+        match self.run_leased(handler.as_ref(), &claimed).await {
             Ok(()) => {
                 self.repo
                     .finish(&claimed.id, JobStatus::Succeeded, None)
@@ -240,15 +306,29 @@ impl JobRunner {
         }
     }
 
-    /// Recover, then poll forever. Intended for `tokio::spawn`.
+    /// Poll forever, sweeping lapsed leases at startup and every sweep
+    /// interval after. Intended for `tokio::spawn`.
+    pub async fn run_forever(self) {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Poll until `stop` resolves, then return once the job in hand (if any)
+    /// has finished and been settled. No job is claimed after `stop` fires.
+    ///
+    /// This is the graceful stop `chalk serve` drains on shutdown. Before it,
+    /// the runner had no stop hook: shutdown cancelled it wherever it stood, a
+    /// job mid-run kept its lease, and the next start's sweep failed it,
+    /// although nothing had gone wrong with it. `stop` is only looked at
+    /// between ticks, never during one, so a handler is never cut off halfway
+    /// through a Google write.
     ///
     /// A failure inside one tick is logged and the loop continues: a worker
     /// that exits on the first database blip stops every scheduled sync in the
     /// install, which is a far worse outcome than a retried tick.
-    pub async fn run_forever(self) {
-        if let Err(e) = self.recover_abandoned().await {
-            tracing::error!("job recovery failed at startup: {e}");
-        }
+    pub async fn run_until<F>(self, stop: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
         for kind in self.unhandled_kinds() {
             tracing::warn!(
                 "no handler registered for job kind {} — jobs of that kind will fail",
@@ -256,7 +336,19 @@ impl JobRunner {
             );
         }
 
+        tokio::pin!(stop);
+        let mut last_sweep: Option<Instant> = None;
         loop {
+            // Between ticks only: a stop never interrupts the job in hand.
+            if stop_requested(stop.as_mut()).await {
+                return;
+            }
+            if sweep_due(last_sweep, Instant::now(), self.sweep_interval) {
+                if let Err(e) = self.recover_abandoned().await {
+                    tracing::error!("sweeping abandoned jobs failed: {e}");
+                }
+                last_sweep = Some(Instant::now());
+            }
             match self.tick().await {
                 // Work found: go straight round again rather than sleeping, so
                 // a backlog drains at the speed of the work and not of the
@@ -268,9 +360,30 @@ impl JobRunner {
                     tracing::error!("job worker tick failed: {e}");
                 }
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::select! {
+                () = &mut stop => return,
+                () = tokio::time::sleep(self.poll_interval) => {}
+            }
         }
     }
+}
+
+/// Whether `stop` has already resolved, without waiting for it.
+async fn stop_requested<F>(stop: std::pin::Pin<&mut F>) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = stop => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+/// Whether the loop should sweep now: always on its first pass (startup),
+/// then once every `every`.
+fn sweep_due(last: Option<Instant>, now: Instant, every: StdDuration) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) >= every)
 }
 
 #[cfg(test)]

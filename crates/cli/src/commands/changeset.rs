@@ -18,6 +18,13 @@
 //! to `planned`, then stops. The worker applies them. That keeps one path for
 //! every write, and one place where at-most-once is enforced.
 //!
+//! It refuses a set that has nothing to come back from (planned, discarded)
+//! and a commit that may still be running — `committing` inside the liveness
+//! window, or with its commit job still `running`. Re-arming under a live
+//! commit let a second worker apply the same items concurrently, and
+//! re-arming a discarded set queued a plan the operator had thrown away.
+//! The rule lives in `chalk_core::change_commit::rearm_for_retry`.
+//!
 //! **Indeterminate items are re-armed too, and that is a considered choice.**
 //! Their outcome is unknown, so retrying may repeat a write that already
 //! landed. Both operations Chalk performs are idempotent — moving a device to
@@ -32,10 +39,10 @@ use std::sync::Arc;
 use chalk_core::config::ChalkConfig;
 use chalk_core::db::DatabasePool;
 
+use chalk_core::change_commit::{rearm_for_retry, RearmRefusal, Rearmed};
 use chalk_core::db::repository::{ChangeSetRepository, JobRepository};
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::models::change_set::{ChangeSetFilter, ChangeSetStatus};
-use chalk_core::models::job::{JobKind, NewJob};
 use chalk_core::models::page::PageRequest;
 
 use super::common;
@@ -194,57 +201,68 @@ pub async fn show(config_path: &str, id: &str, limit: Option<i64>) -> anyhow::Re
 pub async fn retry_failed(config_path: &str, id: &str) -> anyhow::Result<()> {
     let repo = open(config_path).await?;
     let sets: Arc<dyn ChangeSetRepository> = repo.clone();
+    let jobs: Arc<dyn JobRepository> = repo.clone();
 
-    let Some(set) = sets.get_change_set(id).await? else {
-        anyhow::bail!("no change set {id}");
-    };
-    let before = sets.item_status_counts(id).await?;
-    if before.retryable() == 0 {
-        println!("Nothing to re-arm — no failed, unknown or pending items.");
-        return Ok(());
+    // Queued rather than applied here: one path for every write, and one
+    // place where at-most-once lives.
+    match rearm_for_retry(&sets, &jobs, id).await? {
+        Ok(done) => {
+            println!("{}", rearmed_message(id, &done));
+            Ok(())
+        }
+        Err(RearmRefusal::NothingToRetry) => {
+            println!("Nothing to re-arm — no failed, unknown or pending items.");
+            Ok(())
+        }
+        Err(refusal) => anyhow::bail!(refusal_message(id, &refusal)),
     }
+}
 
-    // Said before acting, not after. An item whose outcome is unknown may have
-    // already been applied, and the operator is the one deciding that a repeat
-    // is acceptable.
-    if before.indeterminate > 0 {
-        println!(
-            "{} item{} have an unknown outcome and may already have been applied \
+/// What a successful re-arm tells the operator. An item whose outcome is
+/// unknown may already have been applied, and the operator is the one who
+/// decided a repeat is acceptable, so that is said plainly.
+fn rearmed_message(id: &str, done: &Rearmed) -> String {
+    let mut out = String::new();
+    if done.indeterminate > 0 {
+        out.push_str(&format!(
+            "{} item{} had an unknown outcome and may already have been applied \
              in Google.\nBoth operations Chalk performs are idempotent — moving a \
              device to the org unit it\nalready occupies does nothing, and a \
              redundant status change returns 412, which\ncounts as already done — \
-             so re-arming them is safe.\n",
-            before.indeterminate,
-            if before.indeterminate == 1 { "" } else { "s" }
-        );
+             so re-arming them is safe.\n\n",
+            done.indeterminate,
+            if done.indeterminate == 1 { "" } else { "s" }
+        ));
     }
+    out.push_str(&format!(
+        "Re-armed {} item{} on change set {id}.\nQueued commit job {}.\n\n\
+         The worker applies it. If `chalk serve` is not running, nothing \
+         happens until it is.",
+        done.items,
+        if done.items == 1 { "" } else { "s" },
+        done.job_id
+    ));
+    out
+}
 
-    let rearmed = sets.rearm_failed_items(id).await?;
-    println!(
-        "Re-armed {rearmed} item{} on change set {}.",
-        if rearmed == 1 { "" } else { "s" },
-        set.id
-    );
-
-    // Queue the work rather than doing it here: one path for every write, and
-    // one place where at-most-once lives.
-    let job = repo
-        .enqueue(
-            &NewJob::now(JobKind::ChangeSetCommit).with_payload(serde_json::json!({
-                "changeSetId": set.id,
-                // Re-read after the re-arm: the hash and count that matter are
-                // the ones the worker will check, and re-arming changed them.
-                "planHash": set.plan_hash,
-                "expectedItemCount": sets.item_status_counts(id).await?.total(),
-            })),
-        )
-        .await?;
-    println!("Queued commit job {}.", job.id);
-    println!(
-        "\nThe worker applies it. If `chalk serve` is not running, nothing \
-         happens until it is."
-    );
-    Ok(())
+/// Why nothing was re-armed, in terms of what to do next.
+fn refusal_message(id: &str, refusal: &RearmRefusal) -> String {
+    match refusal {
+        RearmRefusal::NotFound => format!("no change set {id}"),
+        RearmRefusal::NothingToRetry => {
+            "nothing to re-arm — no failed, unknown or pending items".to_string()
+        }
+        RearmRefusal::NotRearmable { shown } => format!(
+            "change set {id} is {} — only a committed, partial or interrupted change \
+             set can be re-armed",
+            shown.as_str()
+        ),
+        RearmRefusal::CommitStillRunning { job_id } => format!(
+            "change set {id} still has a commit job running ({job_id}). If the server \
+             died mid-commit, that job is marked failed once its lease lapses \
+             (within 30 minutes) — re-arm after that."
+        ),
+    }
 }
 
 /// Cut a cell to `max` characters, marking that it was cut.

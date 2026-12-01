@@ -1,11 +1,16 @@
+use std::collections::HashMap;
+
 use tracing::warn;
 
+use crate::connectors::{normalize_each, RosterNormalizer, SyncPayload};
+use crate::error::{ChalkError, Result};
 use crate::models::{
     academic_session::AcademicSession, class::Class, common::Status, course::Course,
     demographics::Demographics, enrollment::Enrollment, org::Org, user::User,
 };
 
-/// Characters that Infinite Campus may include but are unsupported in downstream systems.
+/// Characters that Infinite Campus may include in identifiers but that are
+/// unsupported in downstream systems (URL paths, OU and file names).
 const UNSUPPORTED_CHARS: &[char] = &[
     '`', '\\', ':', '*', '?', '"', '<', '>', '|', '\'', '#', ',', '%', '&',
 ];
@@ -16,14 +21,22 @@ const ORG_FIELD_MAX_LEN: usize = 50;
 /// Normalizes data received from the Infinite Campus OneRoster API.
 ///
 /// Beyond standard whitespace trimming, this mapper:
-/// - Replaces unsupported characters with underscores
+/// - Replaces unsupported characters with underscores in identifiers: every
+///   sourcedId and every reference to one (through the same function, so
+///   references still resolve), usernames, and codes. Human-readable text
+///   (names, titles, email addresses) is only trimmed -- "O'Brien" and
+///   "St. Mary's" are not errors, and an email with an apostrophe rewritten
+///   to an underscore is somebody else's mailbox.
+/// - Refuses a payload in which two distinct sourcedIds of one collection
+///   sanitize to the same id, instead of silently merging the two records
 /// - Truncates org identifiers/codes at 50 characters
 /// - Logs warnings for records with `tobedeleted` status
 pub struct InfiniteCampusMapper;
 
 impl InfiniteCampusMapper {
     /// Replace unsupported characters with underscores and trim whitespace.
-    fn sanitize_string(s: &str) -> String {
+    /// The identifier rule: applied to sourcedIds, references and codes.
+    pub fn sanitize_string(s: &str) -> String {
         let sanitized: String = s
             .chars()
             .map(|c| {
@@ -35,6 +48,57 @@ impl InfiniteCampusMapper {
             })
             .collect();
         sanitized.trim().to_string()
+    }
+
+    /// Human-readable text is trimmed, never rewritten.
+    fn clean_text(s: &str) -> String {
+        s.trim().to_string()
+    }
+
+    /// Fail when two distinct sourcedIds in one collection sanitize to the
+    /// same id. Upserted by sourcedId, the second record would overwrite the
+    /// first and both records' references would land on one row.
+    pub fn check_id_collisions<'a>(
+        entity_type: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let mut seen: HashMap<String, &str> = HashMap::new();
+        for raw in ids {
+            let raw = raw.trim();
+            let id = Self::sanitize_string(raw);
+            match seen.get(&id) {
+                Some(previous) if *previous != raw => {
+                    return Err(ChalkError::Sync(format!(
+                        "Infinite Campus {entity_type} sourcedIds {previous:?} and {raw:?} \
+                         both normalize to {id:?}; refusing to merge two records"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(id, raw);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_payload_collisions(raw: &SyncPayload) -> Result<()> {
+        Self::check_id_collisions("org", raw.orgs.iter().map(|r| r.sourced_id.as_str()))?;
+        Self::check_id_collisions(
+            "academicSession",
+            raw.academic_sessions.iter().map(|r| r.sourced_id.as_str()),
+        )?;
+        Self::check_id_collisions("user", raw.users.iter().map(|r| r.sourced_id.as_str()))?;
+        Self::check_id_collisions("course", raw.courses.iter().map(|r| r.sourced_id.as_str()))?;
+        Self::check_id_collisions("class", raw.classes.iter().map(|r| r.sourced_id.as_str()))?;
+        Self::check_id_collisions(
+            "enrollment",
+            raw.enrollments.iter().map(|r| r.sourced_id.as_str()),
+        )?;
+        Self::check_id_collisions(
+            "demographics",
+            raw.demographics.iter().map(|r| r.sourced_id.as_str()),
+        )
     }
 
     /// Truncate a string to a maximum byte length, respecting char boundaries.
@@ -60,14 +124,10 @@ impl InfiniteCampusMapper {
         }
     }
 
-    pub fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org> {
-        orgs.into_iter().map(Self::normalize_org).collect()
-    }
-
     fn normalize_org(mut org: Org) -> Org {
         Self::warn_if_pending_delete("org", &org.sourced_id, &org.status);
         org.sourced_id = Self::sanitize_string(&org.sourced_id);
-        org.name = Self::sanitize_string(&org.name);
+        org.name = Self::clean_text(&org.name);
         if let Some(ref mut id) = org.identifier {
             *id = Self::truncate_to(&Self::sanitize_string(id), ORG_FIELD_MAX_LEN);
         }
@@ -82,17 +142,10 @@ impl InfiniteCampusMapper {
         org
     }
 
-    pub fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession> {
-        sessions
-            .into_iter()
-            .map(Self::normalize_academic_session)
-            .collect()
-    }
-
     fn normalize_academic_session(mut session: AcademicSession) -> AcademicSession {
         Self::warn_if_pending_delete("academic_session", &session.sourced_id, &session.status);
         session.sourced_id = Self::sanitize_string(&session.sourced_id);
-        session.title = Self::sanitize_string(&session.title);
+        session.title = Self::clean_text(&session.title);
         session.school_year = Self::sanitize_string(&session.school_year);
         if let Some(ref mut parent) = session.parent {
             *parent = Self::sanitize_string(parent);
@@ -105,21 +158,17 @@ impl InfiniteCampusMapper {
         session
     }
 
-    pub fn normalize_users(users: Vec<User>) -> Vec<User> {
-        users.into_iter().map(Self::normalize_user).collect()
-    }
-
     fn normalize_user(mut user: User) -> User {
         Self::warn_if_pending_delete("user", &user.sourced_id, &user.status);
         user.sourced_id = Self::sanitize_string(&user.sourced_id);
         user.username = Self::sanitize_string(&user.username);
-        user.given_name = Self::sanitize_string(&user.given_name);
-        user.family_name = Self::sanitize_string(&user.family_name);
+        user.given_name = Self::clean_text(&user.given_name);
+        user.family_name = Self::clean_text(&user.family_name);
         if let Some(ref mut mn) = user.middle_name {
-            *mn = Self::sanitize_string(mn);
+            *mn = Self::clean_text(mn);
         }
         if let Some(ref mut email) = user.email {
-            *email = Self::sanitize_string(email);
+            *email = Self::clean_text(email);
         }
         user.orgs = user
             .orgs
@@ -134,14 +183,10 @@ impl InfiniteCampusMapper {
         user
     }
 
-    pub fn normalize_courses(courses: Vec<Course>) -> Vec<Course> {
-        courses.into_iter().map(Self::normalize_course).collect()
-    }
-
     fn normalize_course(mut course: Course) -> Course {
         Self::warn_if_pending_delete("course", &course.sourced_id, &course.status);
         course.sourced_id = Self::sanitize_string(&course.sourced_id);
-        course.title = Self::sanitize_string(&course.title);
+        course.title = Self::clean_text(&course.title);
         course.org = Self::sanitize_string(&course.org);
         if let Some(ref mut code) = course.course_code {
             *code = Self::sanitize_string(code);
@@ -149,14 +194,10 @@ impl InfiniteCampusMapper {
         course
     }
 
-    pub fn normalize_classes(classes: Vec<Class>) -> Vec<Class> {
-        classes.into_iter().map(Self::normalize_class).collect()
-    }
-
     fn normalize_class(mut class: Class) -> Class {
         Self::warn_if_pending_delete("class", &class.sourced_id, &class.status);
         class.sourced_id = Self::sanitize_string(&class.sourced_id);
-        class.title = Self::sanitize_string(&class.title);
+        class.title = Self::clean_text(&class.title);
         class.course = Self::sanitize_string(&class.course);
         class.school = Self::sanitize_string(&class.school);
         if let Some(ref mut code) = class.class_code {
@@ -170,13 +211,6 @@ impl InfiniteCampusMapper {
         class
     }
 
-    pub fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment> {
-        enrollments
-            .into_iter()
-            .map(Self::normalize_enrollment)
-            .collect()
-    }
-
     fn normalize_enrollment(mut enrollment: Enrollment) -> Enrollment {
         Self::warn_if_pending_delete("enrollment", &enrollment.sourced_id, &enrollment.status);
         enrollment.sourced_id = Self::sanitize_string(&enrollment.sourced_id);
@@ -184,13 +218,6 @@ impl InfiniteCampusMapper {
         enrollment.class = Self::sanitize_string(&enrollment.class);
         enrollment.school = Self::sanitize_string(&enrollment.school);
         enrollment
-    }
-
-    pub fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics> {
-        demographics
-            .into_iter()
-            .map(Self::normalize_demographic)
-            .collect()
     }
 
     fn normalize_demographic(mut demo: Demographics) -> Demographics {
@@ -203,9 +230,53 @@ impl InfiniteCampusMapper {
             *state = Self::sanitize_string(state);
         }
         if let Some(ref mut city) = demo.city_of_birth {
-            *city = Self::sanitize_string(city);
+            *city = Self::clean_text(city);
         }
         demo
+    }
+}
+
+impl RosterNormalizer for InfiniteCampusMapper {
+    fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org> {
+        orgs.into_iter().map(Self::normalize_org).collect()
+    }
+
+    fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession> {
+        sessions
+            .into_iter()
+            .map(Self::normalize_academic_session)
+            .collect()
+    }
+
+    fn normalize_users(users: Vec<User>) -> Vec<User> {
+        users.into_iter().map(Self::normalize_user).collect()
+    }
+
+    fn normalize_courses(courses: Vec<Course>) -> Vec<Course> {
+        courses.into_iter().map(Self::normalize_course).collect()
+    }
+
+    fn normalize_classes(classes: Vec<Class>) -> Vec<Class> {
+        classes.into_iter().map(Self::normalize_class).collect()
+    }
+
+    fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment> {
+        enrollments
+            .into_iter()
+            .map(Self::normalize_enrollment)
+            .collect()
+    }
+
+    fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics> {
+        demographics
+            .into_iter()
+            .map(Self::normalize_demographic)
+            .collect()
+    }
+
+    fn normalize(raw: SyncPayload) -> Result<SyncPayload> {
+        Self::check_payload_collisions(&raw)?;
+        Ok(normalize_each::<Self>(raw))
     }
 }
 
@@ -286,7 +357,7 @@ mod tests {
 
         let normalized = InfiniteCampusMapper::normalize_orgs(vec![org]);
         assert_eq!(normalized[0].sourced_id, "org_001");
-        assert_eq!(normalized[0].name, "Test_District");
+        assert_eq!(normalized[0].name, "Test:District");
         assert_eq!(
             normalized[0].identifier.as_ref().unwrap().len(),
             ORG_FIELD_MAX_LEN
@@ -321,9 +392,9 @@ mod tests {
         let normalized = InfiniteCampusMapper::normalize_users(vec![user]);
         assert_eq!(normalized[0].sourced_id, "user_001");
         assert_eq!(normalized[0].username, "j_doe");
-        assert_eq!(normalized[0].given_name, "John_");
+        assert_eq!(normalized[0].given_name, "John*");
         assert_eq!(normalized[0].family_name, "Doe");
-        assert_eq!(normalized[0].middle_name.as_deref(), Some("M_"));
+        assert_eq!(normalized[0].middle_name.as_deref(), Some("M&"));
         assert_eq!(normalized[0].email.as_deref(), Some("jdoe@example.com"));
         assert_eq!(normalized[0].agents[0], "agent_001");
         assert_eq!(normalized[0].orgs[0], "org_001");
@@ -347,7 +418,7 @@ mod tests {
 
         let normalized = InfiniteCampusMapper::normalize_academic_sessions(vec![session]);
         assert_eq!(normalized[0].sourced_id, "term_001");
-        assert_eq!(normalized[0].title, "Fall_2025");
+        assert_eq!(normalized[0].title, "Fall:2025");
         assert_eq!(normalized[0].school_year, "2025");
         assert_eq!(normalized[0].parent.as_deref(), Some("sy_2025"));
     }
@@ -369,7 +440,7 @@ mod tests {
 
         let normalized = InfiniteCampusMapper::normalize_courses(vec![course]);
         assert_eq!(normalized[0].sourced_id, "course_001");
-        assert_eq!(normalized[0].title, "Algebra_I");
+        assert_eq!(normalized[0].title, "Algebra:I");
         assert_eq!(normalized[0].course_code.as_deref(), Some("ALG_1"));
         assert_eq!(normalized[0].org, "org_001");
     }
@@ -395,7 +466,7 @@ mod tests {
 
         let normalized = InfiniteCampusMapper::normalize_classes(vec![class]);
         assert_eq!(normalized[0].sourced_id, "class_001");
-        assert_eq!(normalized[0].title, "Algebra_I - P1");
+        assert_eq!(normalized[0].title, "Algebra:I - P1");
         assert_eq!(normalized[0].class_code.as_deref(), Some("ALG_1-P1"));
         assert_eq!(normalized[0].course, "course_001");
         assert_eq!(normalized[0].school, "org_002");
@@ -454,7 +525,7 @@ mod tests {
             normalized[0].state_of_birth_abbreviation.as_deref(),
             Some("IL")
         );
-        assert_eq!(normalized[0].city_of_birth.as_deref(), Some("Spring_field"));
+        assert_eq!(normalized[0].city_of_birth.as_deref(), Some("Spring:field"));
     }
 
     #[test]
@@ -506,5 +577,40 @@ mod tests {
         assert_eq!(normalized.len(), 1);
         assert_eq!(normalized[0].status, Status::ToBeDeleted);
         assert_eq!(normalized[0].sourced_id, "org-deleted");
+    }
+
+    /// Regression: names, titles and email addresses were run through the
+    /// identifier sanitizer, so "O'Brien" became "O_Brien" and
+    /// "o'brien@school.org" became somebody else's mailbox.
+    #[test]
+    fn human_readable_text_is_trimmed_not_rewritten() {
+        let user = User {
+            sourced_id: "u'1".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+            metadata: None,
+            username: "o'brien".to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: " Siobhán ".to_string(),
+            family_name: "O'Brien".to_string(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: Some(" o'brien@school.org ".to_string()),
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["St. Mary's".to_string()],
+            grades: vec![],
+        };
+        let out = &InfiniteCampusMapper::normalize_users(vec![user])[0];
+        assert_eq!(out.family_name, "O'Brien");
+        assert_eq!(out.given_name, "Siobhán");
+        assert_eq!(out.email.as_deref(), Some("o'brien@school.org"));
+        // Identifiers and references still go through the sanitizer, together.
+        assert_eq!(out.sourced_id, "u_1");
+        assert_eq!(out.username, "o_brien");
+        assert_eq!(out.orgs, vec!["St. Mary_s"]);
     }
 }

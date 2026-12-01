@@ -14,6 +14,17 @@
 //! its history disagrees, and a process killed mid-commit leaves per-item truth
 //! rather than a set anyone has to guess about.
 //!
+//! # A re-arm is guarded, never blind
+//!
+//! [`rearm_for_retry`] is the only way back from a commit: a finished set, or
+//! a `committing` one that is interrupted *and* has no commit job still
+//! running. Re-arming a set whose commit loop is alive would let a second
+//! worker claim it and apply the same items concurrently. A re-armed set can
+//! no longer be discarded: part of it has landed.
+//!
+//! `formal/tla/ChangeSetLifecycle.tla` models all of this — two console tabs,
+//! two workers, a crash, a deleted device, and the re-arm.
+//!
 //! # Google items are refused, not skipped quietly
 //!
 //! Write-back does not exist yet. An item targeting Google is left `pending`
@@ -25,18 +36,72 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::db::repository::ChangeSetRepository;
-use crate::error::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::db::repository::{ChangeSetRepository, JobRepository};
+use crate::error::{ChalkError, Result};
 use crate::models::asset::{ActorKind, AssetPatch, AssetStatus, MatchState, NewAssetEvent, Patch};
 use crate::models::change_set::{
-    ChangeSetItem, ChangeSetItemStatus, ChangeSetOp, CommitClaim, RemoteTarget,
+    ChangeSet, ChangeSetDisplayStatus, ChangeSetItem, ChangeSetItemStatus, ChangeSetOp,
+    ChangeSetStatus, CommitClaim, RemoteTarget,
 };
 use crate::models::device_action::ChangeStatusAction;
+use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
 use crate::models::page::PageRequest;
 use crate::remote_write::{RemoteResult, RemoteWriter, UnavailableWriter};
 
 /// How many items one commit pass reads at a time.
 const BATCH: i64 = 500;
+
+/// What a `change_set_commit` job carries: the set, and the hash and count the
+/// operator's preview was built from, so the worker's claim can refuse a plan
+/// that drifted. One type for every producer (the console's commit button,
+/// the CLI re-arm) and the consumer (the worker's handler).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitJobPayload {
+    pub change_set_id: String,
+    pub plan_hash: String,
+    pub expected_item_count: i64,
+}
+
+impl CommitJobPayload {
+    /// The payload approving `set` exactly as it is stored now.
+    pub fn for_set(set: &ChangeSet) -> Self {
+        Self {
+            change_set_id: set.id.clone(),
+            plan_hash: set.plan_hash.clone(),
+            expected_item_count: set.expected_item_count,
+        }
+    }
+
+    /// The job to enqueue.
+    pub fn job(&self) -> NewJob {
+        NewJob::now(JobKind::ChangeSetCommit).with_payload(serde_json::json!(self))
+    }
+
+    /// Read a commit job's payload, or say which part is missing.
+    pub fn from_job(job: &Job) -> Result<Self> {
+        serde_json::from_value(job.payload.clone()).map_err(|e| {
+            ChalkError::Sync(format!(
+                "commit job {} has a malformed payload: {e}",
+                job.id
+            ))
+        })
+    }
+}
+
+/// The item status a per-device answer from Google records. `None` is Google
+/// saying nothing about the device: never consent for a write, so it is
+/// indeterminate, the same as a timeout. `Failed` is the only answer that
+/// proves the device did not change.
+pub fn outcome_status(answer: Option<&RemoteResult>) -> ChangeSetItemStatus {
+    match answer {
+        Some(RemoteResult::Applied) => ChangeSetItemStatus::Applied,
+        Some(RemoteResult::Failed { .. }) => ChangeSetItemStatus::Failed,
+        Some(RemoteResult::Indeterminate { .. }) | None => ChangeSetItemStatus::Indeterminate,
+    }
+}
 
 /// What a commit did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -184,6 +249,129 @@ pub async fn commit_change_set_with(
     Ok(Ok(outcome))
 }
 
+/// A re-arm that went through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rearmed {
+    /// Items moved back to `pending`.
+    pub items: i64,
+    /// Of those, how many had an unknown outcome and may already have landed.
+    pub indeterminate: i64,
+    /// The commit job queued to apply them.
+    pub job_id: String,
+}
+
+/// Why a re-arm was refused. Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RearmRefusal {
+    NotFound,
+    /// No failed, unknown or never-attempted item.
+    NothingToRetry,
+    /// Planned or discarded (nothing to come back from), or `committing`
+    /// inside the liveness window.
+    NotRearmable {
+        shown: ChangeSetDisplayStatus,
+    },
+    /// A commit job for this set is still `running`. If its worker died, the
+    /// job queue fails it once its lease lapses, and the re-arm is then
+    /// allowed.
+    CommitStillRunning {
+        job_id: String,
+    },
+}
+
+/// `chalk devices changeset retry-failed`: move the failed, unknown and
+/// never-attempted items of a finished (or interrupted) commit back to
+/// `pending`, return the set to `planned`, and queue a commit job for them.
+///
+/// The guard is the point. A set whose stored status cannot become `planned`
+/// is refused; a `committing` set must be interrupted (its claim older than
+/// the liveness window) **and** have no commit job still running — re-arming
+/// under a live commit loop lets a second worker claim the set and apply the
+/// same items concurrently. The repository's own conditional `UPDATE` checks
+/// the status and window again, atomically.
+pub async fn rearm_for_retry(
+    sets: &Arc<dyn ChangeSetRepository>,
+    jobs: &Arc<dyn JobRepository>,
+    change_set_id: &str,
+) -> Result<std::result::Result<Rearmed, RearmRefusal>> {
+    let Some(set) = sets.get_change_set(change_set_id).await? else {
+        return Ok(Err(RearmRefusal::NotFound));
+    };
+    let before = sets.item_status_counts(change_set_id).await?;
+    if before.retryable() == 0 {
+        return Ok(Err(RearmRefusal::NothingToRetry));
+    }
+    let now = chrono::Utc::now();
+    let interrupted_or_finished = match set.status {
+        ChangeSetStatus::Committing => set.is_interrupted(now),
+        status => status.can_transition_to(ChangeSetStatus::Planned),
+    };
+    if !interrupted_or_finished {
+        return Ok(Err(RearmRefusal::NotRearmable {
+            shown: before.display_status(&set, now),
+        }));
+    }
+    if set.status == ChangeSetStatus::Committing {
+        if let Some(job_id) = running_commit_job(jobs, change_set_id).await? {
+            return Ok(Err(RearmRefusal::CommitStillRunning { job_id }));
+        }
+    }
+
+    let items = sets.rearm_failed_items(change_set_id).await?;
+    let after = sets
+        .get_change_set(change_set_id)
+        .await?
+        .ok_or_else(|| ChalkError::Sync(format!("change set {change_set_id} vanished")))?;
+    if after.status != ChangeSetStatus::Planned {
+        // The repository's guard refused: something moved the set between
+        // the read above and the write.
+        let shown = sets
+            .item_status_counts(change_set_id)
+            .await?
+            .display_status(&after, chrono::Utc::now());
+        return Ok(Err(RearmRefusal::NotRearmable { shown }));
+    }
+
+    // The hash and count are unchanged by a re-arm (items are re-armed, not
+    // added), so the payload approves exactly the plan that was approved.
+    let job = jobs
+        .enqueue(&CommitJobPayload::for_set(&after).job())
+        .await?;
+    Ok(Ok(Rearmed {
+        items,
+        indeterminate: before.indeterminate,
+        job_id: job.id,
+    }))
+}
+
+/// The id of a `running` commit job for this set, if there is one.
+async fn running_commit_job(
+    jobs: &Arc<dyn JobRepository>,
+    change_set_id: &str,
+) -> Result<Option<String>> {
+    let filter = JobFilter {
+        kind: Some(JobKind::ChangeSetCommit),
+        status: Some(JobStatus::Running),
+    };
+    let mut offset = 0i64;
+    loop {
+        let page = jobs
+            .list_jobs(&filter, PageRequest::new(BATCH, offset))
+            .await?;
+        if let Some(job) = page
+            .items
+            .iter()
+            .find(|j| CommitJobPayload::from_job(j).is_ok_and(|p| p.change_set_id == change_set_id))
+        {
+            return Ok(Some(job.id.clone()));
+        }
+        if page.items.len() < BATCH as usize {
+            return Ok(None);
+        }
+        offset += page.items.len() as i64;
+    }
+}
+
 /// Apply every Google-targeted item, grouped so each operation goes out once.
 ///
 /// Items with no `google_device_id` are failed rather than sent: Google is
@@ -284,8 +472,15 @@ async fn apply_remote(
 
         for item in &group {
             let device = item.google_device_id.as_deref().unwrap_or_default();
-            match by_device.get(device) {
-                Some(RemoteResult::Applied) => {
+            let answer = by_device.get(device).copied();
+            let detail = match answer {
+                Some(RemoteResult::Failed { message }) => message.as_str(),
+                Some(RemoteResult::Indeterminate { detail }) => detail.as_str(),
+                Some(RemoteResult::Applied) => "",
+                None => "Google returned no outcome for this device",
+            };
+            match outcome_status(answer) {
+                ChangeSetItemStatus::Applied => {
                     let event = remote_event(item, actor, kind);
                     match remote_patch(item) {
                         Ok(patch) => {
@@ -307,27 +502,14 @@ async fn apply_remote(
                         }
                     }
                 }
-                Some(RemoteResult::Failed { message }) => {
-                    sets.mark_item_outcome(item.id, ChangeSetItemStatus::Failed, Some(message))
+                ChangeSetItemStatus::Failed => {
+                    sets.mark_item_outcome(item.id, ChangeSetItemStatus::Failed, Some(detail))
                         .await?;
                     outcome.failed += 1;
                 }
-                Some(RemoteResult::Indeterminate { detail }) => {
-                    sets.mark_item_outcome(
-                        item.id,
-                        ChangeSetItemStatus::Indeterminate,
-                        Some(detail),
-                    )
-                    .await?;
-                    outcome.indeterminate += 1;
-                }
-                None => {
-                    sets.mark_item_outcome(
-                        item.id,
-                        ChangeSetItemStatus::Indeterminate,
-                        Some("Google returned no outcome for this device"),
-                    )
-                    .await?;
+                status => {
+                    sets.mark_item_outcome(item.id, status, Some(detail))
+                        .await?;
                     outcome.indeterminate += 1;
                 }
             }
@@ -461,8 +643,15 @@ async fn apply_one(
         return Ok(ItemResult::Applied);
     }
 
+    // The device was deleted after planning (`asset_id` is ON DELETE SET
+    // NULL). Failed with a reason: leaving it `pending` made a finished
+    // commit read as `partial` forever while the outcome counted it skipped,
+    // and `skipped` is reserved for a person saying no.
     let Some(asset_id) = item.asset_id.as_deref() else {
-        return Ok(ItemResult::Skipped);
+        return Err(ChalkError::Sync(format!(
+            "the device {} was deleted after this change was planned",
+            item.target_ref.as_deref().unwrap_or("this item named")
+        )));
     };
 
     let patch = patch_for(item)?;
@@ -549,6 +738,16 @@ fn patch_for(item: &ChangeSetItem) -> Result<AssetPatch> {
             },
             Some("funding_source") => AssetPatch {
                 funding_source: text(new),
+                ..Default::default()
+            },
+            // The CSV import plans these two; without a rule here every such
+            // item failed at commit with "no commit rule for field".
+            Some("vendor") => AssetPatch {
+                vendor: text(new),
+                ..Default::default()
+            },
+            Some("po_number") => AssetPatch {
+                po_number: text(new),
                 ..Default::default()
             },
             Some("notes") => AssetPatch {

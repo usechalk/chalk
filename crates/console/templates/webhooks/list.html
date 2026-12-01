@@ -65,7 +65,7 @@
                 <td>{{ w.created_at }}</td>
                 <td>
                     <a href="/webhooks/{{ w.id }}">View</a>
-                    {% if !w.is_toml %}
+                    {% if w.is_editable %}
                     &nbsp;|&nbsp;<a href="/webhooks/{{ w.id }}/edit">Edit</a>
                     {% endif %}
                 </td>

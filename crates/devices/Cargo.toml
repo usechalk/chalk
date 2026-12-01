@@ -1,6 +1,6 @@
 [package]
 name = "chalk-devices"
-version = "1.46.0"
+version = "1.47.0"
 edition = "2021"
 
 [dependencies]
@@ -16,5 +16,6 @@ async-trait = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 wiremock = { workspace = true }

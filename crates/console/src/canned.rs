@@ -48,6 +48,23 @@ struct Flash {
     message: String,
 }
 
+/// The only messages this page's own redirects carry.
+const OK_MESSAGES: &[&str] = &["Saved.", "Deleted."];
+const ERR_MESSAGES: &[&str] = &[
+    "A title and a body are both required.",
+    "That could not be saved.",
+    "That could not be deleted.",
+];
+
+/// Keep a flash from the query string only if it is one the page's own
+/// redirects produce. Rendering whatever `?ok=` said let a crafted link put
+/// arbitrary words ("your session expired, call …") on an authenticated
+/// console page — the ticket pages use closed notice codes for exactly this
+/// reason, and the settings pages now hold to the same rule.
+pub(crate) fn known_message(raw: Option<String>, known: &[&str]) -> Option<String> {
+    raw.filter(|m| known.contains(&m.as_str()))
+}
+
 #[derive(Template, askama_web::WebTemplate)]
 #[template(path = "settings/canned_responses.html")]
 struct CannedTemplate {
@@ -82,14 +99,13 @@ pub async fn page(
     if state.canned_responses.is_none() {
         return not_available();
     }
-    let flash = flash_q
-        .ok
+    let flash = crate::canned::known_message(flash_q.ok, OK_MESSAGES)
         .map(|m| Flash {
             kind: "success".to_string(),
             message: m,
         })
         .or_else(|| {
-            flash_q.err.map(|m| Flash {
+            crate::canned::known_message(flash_q.err, ERR_MESSAGES).map(|m| Flash {
                 kind: "warning".to_string(),
                 message: m,
             })

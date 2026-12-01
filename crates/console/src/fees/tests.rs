@@ -374,3 +374,230 @@ async fn an_assessed_fee_notifies_the_family() {
     assert!(sent[0].body.contains("$25.00"));
     assert!(sent[0].body.contains("missing keys"));
 }
+
+#[test]
+fn conforms_to_tla_charge_ledger() {
+    use chalk_core::models::charge::ChargeStatus;
+    let spec = chalk_formal::Spec::load("ChargeLedger");
+    spec.assert_strings("Statuses", ChargeStatus::ALL.iter().map(|s| s.as_str()));
+    spec.assert_predicate(
+        "Outstanding",
+        ChargeStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| s.is_outstanding(),
+    );
+    spec.assert_relation(
+        "Transitions",
+        ChargeStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |from, to| from.can_transition_to(*to),
+    );
+    let typed: Vec<String> = spec.mapping("ParseDollars").into_keys().collect();
+    spec.assert_mapping(
+        "ParseDollars",
+        typed,
+        |s| s.clone(),
+        |s| parse_dollars_to_cents(s).unwrap_or(-1),
+    );
+}
+
+/// `i64::from_str` accepts a sign, so the old parser read "-0.50" as fifty
+/// cents, "1.-5" as ninety-five and overflowed on a long number.
+#[test]
+fn signed_or_oversized_money_is_refused_and_negatives_render_negative() {
+    for junk in [
+        "-0.50",
+        "-5",
+        "1.-5",
+        "+5",
+        "1.+5",
+        ".50",
+        "5.",
+        "99999999999999999999",
+    ] {
+        assert_eq!(parse_dollars_to_cents(junk), None, "{junk:?}");
+    }
+    assert_eq!(parse_dollars_to_cents("0"), Some(0));
+    assert_eq!(format_cents(-50), "-$0.50");
+    assert_eq!(format_cents(-12999), "-$129.99");
+    assert_eq!(format_cents(0), "$0.00");
+}
+
+async fn set_status(f: &Fx, status: AssetStatus) {
+    use chalk_core::models::asset::AssetPatch;
+    let patch = AssetPatch {
+        status: Some(status),
+        ..Default::default()
+    };
+    assert!(f.repo.update_asset("dev-1", &patch).await.unwrap());
+}
+
+async fn status_of(f: &Fx) -> AssetStatus {
+    f.repo.get_asset("dev-1").await.unwrap().unwrap().status
+}
+
+/// "Mark found" sits on every device page. It must only bring back a device
+/// that was lost — on a retired one it used to put it back into service.
+#[tokio::test]
+async fn mark_found_on_a_retired_device_changes_nothing() {
+    let f = fixture().await;
+    set_status(&f, AssetStatus::Retired).await;
+    let (_, location) = post(f.state.clone(), "/devices/dev-1/found", "").await;
+    assert!(location.contains("notice=wrong_status"), "got {location}");
+    assert_eq!(status_of(&f).await, AssetStatus::Retired);
+}
+
+/// A double-click on "Mark lost" with a replacement cost assessed the family
+/// twice. Only the request that moves the device to Lost assesses.
+#[tokio::test]
+async fn marking_lost_twice_assesses_one_replacement_fee() {
+    let f = fixture().await;
+    let body = "police_report=26-1&replacement=299.00";
+    let (_, first) = post(f.state.clone(), "/devices/dev-1/lost", body).await;
+    assert!(first.contains("notice=marked_lost_fee"), "got {first}");
+    let (_, second) = post(f.state.clone(), "/devices/dev-1/lost", body).await;
+    assert!(second.contains("notice=wrong_status"), "got {second}");
+    let charges = f.repo.list_charges_for_user("u-maya").await.unwrap();
+    assert_eq!(charges.len(), 1, "one loss, one fee");
+    let notes = f.repo.get_asset("dev-1").await.unwrap().unwrap().notes;
+    assert_eq!(
+        notes.as_deref(),
+        Some("Lost/stolen — police report 26-1"),
+        "the report is recorded once"
+    );
+}
+
+/// Two tabs: one settles, the stale other waives. The first answer stands.
+#[tokio::test]
+async fn a_stale_tab_cannot_waive_a_settled_charge() {
+    let f = fixture().await;
+    post(
+        f.state.clone(),
+        "/devices/dev-1/charges",
+        "kind=damage_fine&amount=40.00",
+    )
+    .await;
+    let id = f.repo.list_charges_for_user("u-maya").await.unwrap()[0]
+        .id
+        .clone();
+    post(
+        f.state.clone(),
+        &format!("/charges/{id}/settle"),
+        "user=u-maya",
+    )
+    .await;
+    let (_, location) = post(
+        f.state.clone(),
+        &format!("/charges/{id}/waive"),
+        "user=u-maya",
+    )
+    .await;
+    assert!(location.contains("/users/u-maya"), "got {location}");
+    let charge = f.repo.get_charge(&id).await.unwrap().unwrap();
+    assert_eq!(
+        charge.status,
+        chalk_core::models::charge::ChargeStatus::SettledExternally
+    );
+}
+
+/// The landing redirect carries the user id as one path segment, encoded.
+#[tokio::test]
+async fn the_disposition_redirect_encodes_the_user() {
+    let f = fixture().await;
+    let (_, location) = post(
+        f.state.clone(),
+        "/charges/no-such-charge/waive",
+        "user=a%2Fb%3Fc",
+    )
+    .await;
+    assert_eq!(location, "/", "an unknown charge lands home");
+    post(
+        f.state.clone(),
+        "/devices/dev-1/charges",
+        "kind=other&amount=1.00",
+    )
+    .await;
+    let id = f.repo.list_charges_for_user("u-maya").await.unwrap()[0]
+        .id
+        .clone();
+    let (_, location) = post(
+        f.state.clone(),
+        &format!("/charges/{id}/waive"),
+        "user=a%2Fb%3Fc",
+    )
+    .await;
+    assert_eq!(location, "/users/a%2Fb%3Fc");
+}
+
+/// A device retired while it was at the vendor stays retired when the repair
+/// record is closed; closing used to set it Active unconditionally.
+#[tokio::test]
+async fn closing_a_repair_does_not_reactivate_a_retired_device() {
+    let f = fixture().await;
+    post(
+        f.state.clone(),
+        "/devices/dev-1/repairs",
+        "description=beyond+repair",
+    )
+    .await;
+    set_status(&f, AssetStatus::Retired).await;
+    let (_, location) = post(f.state.clone(), "/devices/dev-1/repairs/close", "").await;
+    assert!(location.contains("notice=repair_closed"), "got {location}");
+    assert!(f
+        .repo
+        .open_repair_for_asset("dev-1")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(status_of(&f).await, AssetStatus::Retired);
+}
+
+/// Opening a repair on a lost (or retired) device would pull it back into
+/// service; it is refused and no record is opened.
+#[tokio::test]
+async fn opening_a_repair_on_a_lost_device_is_refused() {
+    let f = fixture().await;
+    set_status(&f, AssetStatus::Lost).await;
+    let (_, location) = post(
+        f.state.clone(),
+        "/devices/dev-1/repairs",
+        "description=cracked",
+    )
+    .await;
+    assert!(location.contains("notice=wrong_status"), "got {location}");
+    assert!(f
+        .repo
+        .open_repair_for_asset("dev-1")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(status_of(&f).await, AssetStatus::Lost);
+}
+
+/// The repository refuses a second open repair atomically — the path a
+/// double-clicked "Open repair" takes once both requests passed the check.
+#[tokio::test]
+async fn a_second_open_repair_is_refused_by_the_repository() {
+    let f = fixture().await;
+    let record = |id: &str| RepairRecord {
+        id: id.into(),
+        asset_id: "dev-1".into(),
+        ticket_id: None,
+        description: "hinge".into(),
+        vendor: None,
+        opened_at: Utc::now(),
+        closed_at: None,
+        cost_cents: None,
+        actor: "test".into(),
+    };
+    assert!(f.repo.create_repair(&record("r1")).await.unwrap());
+    assert!(!f.repo.create_repair(&record("r2")).await.unwrap());
+    assert_eq!(
+        f.repo
+            .repair_history_for_asset("dev-1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

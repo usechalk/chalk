@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::{EnrollmentRole, Status};
+use super::common::{wire, EnrollmentRole, Status};
 
 /// OneRoster Enrollment entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -12,11 +12,18 @@ pub struct Enrollment {
     pub date_last_modified: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
+    #[serde(deserialize_with = "wire::ref_id")]
     pub user: String,
+    #[serde(deserialize_with = "wire::ref_id")]
     pub class: String,
+    #[serde(deserialize_with = "wire::ref_id")]
     pub school: String,
     pub role: EnrollmentRole,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub primary: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub begin_date: Option<NaiveDate>,

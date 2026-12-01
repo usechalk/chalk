@@ -29,6 +29,9 @@ cargo clippy --all -- -D warnings
 | `chalk-console` | HTMX admin web UI |
 | `chalk-idp` | Identity provider (SAML, QR badges, picture passwords) |
 | `chalk-google-sync` | Google Workspace user provisioning |
+| `chalk-ad-sync` | Active Directory and Entra ID provisioning |
+| `chalk-devices` | MDM device sync (Intune, Jamf) and the matching ladder |
+| `chalk-formal` | Test-only glue between the TLA+ specs and the code |
 | `chalk-agent` | AI diagnostic agent |
 | `chalk-marketplace` | Vendor integrations (planned) |
 | `chalk-telemetry` | Anonymous usage telemetry |
@@ -58,6 +61,14 @@ This CLA allows AdminRemix LLC to sustain the project by operating a hosted vers
 - Run `cargo fmt` before committing
 - No `Any` types — use concrete types
 - Unit tests required for new code
+- A TLA+ spec is required for new or changed behaviour. Every shipped source
+  file is modelled in `formal/tla/` and CI model-checks them all; see
+  [formal/README.md](formal/README.md). Run
+  `scripts/formal-coverage-lint.sh && scripts/tla-check.sh` (needs Java 11+)
+  before submitting.
+- New crates and modules are declared in `architecture.json` with their
+  layer/tier tags; `scripts/architecture-lint.sh` enforces the dependency
+  rules between them.
 - Follow existing patterns in the codebase
 
 ## Claude Code skills

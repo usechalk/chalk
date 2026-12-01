@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::{ClassType, Status};
+use super::common::{wire, ClassType, Status};
 
 /// OneRoster Class entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -22,8 +22,11 @@ pub struct Class {
     pub grades: Vec<String>,
     #[serde(default)]
     pub subjects: Vec<String>,
+    #[serde(deserialize_with = "wire::ref_id")]
     pub course: String,
+    #[serde(deserialize_with = "wire::ref_id")]
     pub school: String,
+    #[serde(deserialize_with = "wire::ref_ids")]
     pub terms: Vec<String>,
     #[serde(default)]
     pub periods: Vec<String>,

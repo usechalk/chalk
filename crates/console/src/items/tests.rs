@@ -243,3 +243,124 @@ async fn a_junk_inputs_refuse_in_words() {
     .await;
     assert!(loc.contains("notice=bad_input"));
 }
+
+#[test]
+fn conforms_to_tla_stock_ledger() {
+    use chalk_core::models::item::StockLevel;
+    let spec = chalk_formal::Spec::load("StockLedger");
+    spec.assert_strings("ItemTypes", ItemType::ALL.iter().map(|t| t.as_str()));
+    spec.assert_predicate(
+        "Returnable",
+        ItemType::ALL,
+        |t| t.as_str(),
+        |t| t.is_returnable(),
+    );
+    let threshold = spec.int("Threshold");
+    let mut crossings = std::collections::BTreeSet::new();
+    for before in 0..=3 {
+        for after in 0..=3 {
+            if (StockLevel { before, after }).crossed_low(Some(threshold)) {
+                crossings.insert(chalk_formal::Value::Tuple(vec![
+                    chalk_formal::Value::Int(before),
+                    chalk_formal::Value::Int(after),
+                ]));
+            }
+        }
+    }
+    spec.assert_value("CrossesLow", chalk_formal::Value::Set(crossings));
+}
+
+async fn make_item(f: &Fx, body: &str) -> String {
+    post(f.state.clone(), "/items", body).await;
+    let name = body
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("name="))
+        .unwrap()
+        .to_string();
+    f.repo
+        .list_all_items()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == name)
+        .unwrap()
+        .id
+}
+
+/// The return URL names an item and a holding; the holding must belong to
+/// that item. Posting a consumable's holding under an accessory's URL used to
+/// "return" consumed stock to the shelf.
+#[tokio::test]
+async fn a_consumable_holding_cannot_be_returned_through_an_accessory_url() {
+    let f = fixture().await;
+    let charger = make_item(&f, "name=Charger&item_type=accessory&quantity=5").await;
+    let stylus = make_item(&f, "name=Stylus&item_type=consumable&quantity=5").await;
+    post(
+        f.state.clone(),
+        &format!("/items/{stylus}/issue"),
+        "user=u-maya&quantity=2",
+    )
+    .await;
+    let holding = f.repo.list_holdings_for_item(&stylus).await.unwrap()[0]
+        .id
+        .clone();
+    let (_, loc) = post(
+        f.state.clone(),
+        &format!("/items/{charger}/holdings/{holding}/return"),
+        "",
+    )
+    .await;
+    assert!(loc.contains("notice=failed"), "got {loc}");
+    assert_eq!(f.repo.issued_quantity(&stylus).await.unwrap(), 2);
+    assert!(f.repo.list_holdings_for_item(&stylus).await.unwrap()[0].open());
+}
+
+#[derive(Default)]
+struct SpyMailer {
+    sent: std::sync::Mutex<Vec<chalk_core::mail::EmailMessage>>,
+}
+
+#[async_trait::async_trait]
+impl chalk_core::mail::Notifier for SpyMailer {
+    async fn send_email(&self, message: &chalk_core::mail::EmailMessage) -> anyhow::Result<()> {
+        self.sent.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+}
+
+/// Issuing is the commonest way stock drops, and it never sent the low-stock
+/// email (only repair parts did). Now any movement that crosses the
+/// threshold sends exactly one, and staying low sends none.
+#[tokio::test]
+async fn issuing_across_the_threshold_sends_one_low_stock_email() {
+    let f = fixture().await;
+    let mut config = ChalkConfig::generate_default();
+    config.chalk.alerts_email = Some("it@district.test".into());
+    let mailer = Arc::new(SpyMailer::default());
+    let items: Arc<dyn ItemRepository> = f.repo.clone();
+    let chalk_repo: Arc<dyn ChalkRepository> = f.repo.clone();
+    let state = Arc::new(
+        AppState::new(chalk_repo, config)
+            .with_items(items)
+            .with_mailer(mailer.clone()),
+    );
+    post(
+        state.clone(),
+        "/items",
+        "name=Charger&item_type=accessory&quantity=4&low_stock=2",
+    )
+    .await;
+    let id = f.repo.list_all_items().await.unwrap()[0].id.clone();
+    let issue = |q: &'static str| {
+        let state = state.clone();
+        let uri = format!("/items/{id}/issue");
+        async move { post(state, &uri, &format!("user=u-maya&quantity={q}")).await }
+    };
+    issue("1").await; // 4 -> 3: above the threshold
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    issue("1").await; // 3 -> 2: the crossing
+    issue("1").await; // 2 -> 1: already low
+    let sent = mailer.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one email per crossing");
+    assert!(sent[0].subject.contains("Low stock: Charger"));
+}

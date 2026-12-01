@@ -506,3 +506,69 @@ async fn a_matching_rule_assigns_the_ticket_at_creation() {
     let t = plain.prepare_at("t3", new, at(9)).await.unwrap();
     assert_eq!(t.assignee_console_user_id, None);
 }
+
+/// Regression: a rule naming a technician who has since been suspended kept
+/// routing new tickets to them — parked with someone who cannot sign in, and
+/// out of the unassigned queue where anybody would see them. Such a rule is
+/// now passed over for the next-best rule, or for nobody.
+#[tokio::test]
+async fn a_suspended_technicians_rule_is_passed_over() {
+    use crate::db::repository::{ConsoleUserRepository, RoutingRuleRepository};
+    use crate::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+    use crate::models::routing::RoutingRule;
+
+    let repo = repo().await;
+    for (id, status) in [
+        ("tech-ana", ConsoleUserStatus::Active),
+        ("tech-bo", ConsoleUserStatus::Disabled),
+    ] {
+        repo.create_console_user(&ConsoleUser {
+            id: id.into(),
+            email: format!("{id}@district.test"),
+            display_name: id.into(),
+            password_hash: None,
+            role: ConsoleRole::Technician,
+            status,
+            totp_secret: None,
+            totp_confirmed: false,
+            totp_recovery: None,
+            created_at: at(0),
+            updated_at: at(0),
+        })
+        .await
+        .unwrap();
+    }
+    // The suspended technician holds the more specific rule.
+    for (id, category, tech) in [
+        ("r-catch-all", None, "tech-ana"),
+        ("r-hardware", Some("hardware"), "tech-bo"),
+    ] {
+        repo.create_routing_rule(&RoutingRule {
+            id: id.into(),
+            category: category.map(str::to_string),
+            school_org_sourced_id: None,
+            assignee_console_user_id: tech.into(),
+            created_at: at(0),
+        })
+        .await
+        .unwrap();
+    }
+    let svc = TicketService::new(HelpdeskConfig::default(), None).with_routing(repo.clone());
+    let mut new = request("Cracked screen");
+    new.category = Some("hardware".into());
+    let t = svc.prepare_at("t", new, at(9)).await.unwrap();
+    assert_eq!(
+        t.assignee_console_user_id.as_deref(),
+        Some("tech-ana"),
+        "falls through to the next-best rule with a technician who can sign in"
+    );
+
+    repo.delete_routing_rule("r-catch-all").await.unwrap();
+    let mut new = request("Cracked screen");
+    new.category = Some("hardware".into());
+    let t = svc.prepare_at("t2", new, at(9)).await.unwrap();
+    assert_eq!(
+        t.assignee_console_user_id, None,
+        "nobody eligible: unassigned"
+    );
+}

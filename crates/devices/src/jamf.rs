@@ -43,7 +43,7 @@ impl JamfConnector {
         }
         let response = self
             .http
-            .post(format!("{}/api/v1/oauth/token", self.base()))
+            .post(format!("{}{TOKEN_PATH}", self.base()))
             .form(&[
                 ("client_id", self.config.client_id.trim()),
                 ("client_secret", self.config.client_secret.trim()),
@@ -84,10 +84,29 @@ struct JamfMobileDevice {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JamfPage {
+    /// Absent on some proxies and older servers — never read as zero.
     #[serde(default)]
-    total_count: i64,
+    total_count: Option<i64>,
     #[serde(default)]
     results: Vec<JamfMobileDevice>,
+}
+
+/// Jamf Pro's client-credentials endpoint. Not `/api/v1/oauth/token`: that
+/// path does not exist, and `/api/v1/auth/token` is the basic-auth flow.
+pub const TOKEN_PATH: &str = "/api/oauth/token";
+
+/// Devices asked for per page.
+pub const PAGE_SIZE: usize = 200;
+
+/// Whether the walk is over after a page of `got` devices, `seen` so far.
+///
+/// Ends on an empty page (a total that lies high must not loop forever) or
+/// once a reported total is reached. A short page ends nothing — a server
+/// that caps `page-size` below what was asked returns short pages that are
+/// not the last — and neither does a *missing* total: reading it as zero used
+/// to stop after page one and silently drop the rest of the fleet.
+pub fn walk_is_done(got: usize, seen: usize, total: Option<i64>) -> bool {
+    got == 0 || total.is_some_and(|t| seen as i64 >= t)
 }
 
 fn to_mdm_device(d: JamfMobileDevice) -> MdmDevice {
@@ -116,10 +135,12 @@ impl MdmConnector for JamfConnector {
         let mut out = Vec::new();
         let mut page = 0usize;
         loop {
+            // Sorted by id so the pages are a stable partition of the fleet:
+            // unsorted, a device can shift between pages mid-walk and be
+            // seen twice or not at all.
             let url = format!(
-                "{}/api/v2/mobile-devices?page={}&page-size=200",
+                "{}/api/v2/mobile-devices?page={page}&page-size={PAGE_SIZE}&sort=id%3Aasc",
                 self.base(),
-                page
             );
             let response = self
                 .http
@@ -140,9 +161,7 @@ impl MdmConnector for JamfConnector {
                 .map_err(|e| ChalkError::Sync(format!("Jamf device page unreadable: {e}")))?;
             let got = body.results.len();
             out.extend(body.results.into_iter().map(to_mdm_device));
-            // Jamf pages by count: stop when we have them all or a page comes
-            // back empty (defensive — a lying total must not loop forever).
-            if got == 0 || out.len() as i64 >= body.total_count {
+            if walk_is_done(got, out.len(), body.total_count) {
                 break;
             }
             page += 1;

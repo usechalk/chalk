@@ -8,7 +8,8 @@
 //! # Three properties this module is built around
 //!
 //! **Pagination and filtering are SQL, never Rust.** Every filter here maps
-//! onto a field of [`AssetFilter`] and every page onto a [`PageRequest`], both
+//! onto a field of [`AssetFilter`] and every page onto a
+//! [`PageRequest`](chalk_core::models::page::PageRequest), both
 //! of which the repository pushes into `WHERE`/`LIMIT`/`OFFSET`. Nothing loads
 //! a `Vec` and narrows it — at 20k devices that is a timeout rather than a slow
 //! page, and `console/src/lib.rs`'s `users_list` is the counter-example this
@@ -41,7 +42,7 @@ use axum::response::{Html, IntoResponse, Response};
 use chalk_core::models::asset::{AssetFilter, AssetRow, AssetSort, AssetSource, AssetStatus};
 use chalk_core::models::common::OrgType;
 use chalk_core::models::device_action::DeprovisionReason;
-use chalk_core::models::page::{PageRequest, SortDirection};
+use chalk_core::models::page::SortDirection;
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 
@@ -62,6 +63,9 @@ pub const REGION_ID: &str = "devices-region";
 /// cell's text. Changing it here changes both.
 pub const AUE_SOON_MONTHS: u32 = 12;
 
+/// Most rows one CSV export carries.
+pub const MAX_EXPORT: i64 = 50_000;
+
 // ---------------------------------------------------------------------------
 // Query parsing
 // ---------------------------------------------------------------------------
@@ -76,6 +80,11 @@ pub struct DevicesQuery {
     pub status: String,
     /// `orgs.sourced_id` of the school.
     pub school: String,
+    /// `"true"`: devices with no school recorded — the reports page's "No
+    /// school" row. Anything else means no constraint. Its own key rather
+    /// than a sentinel value of `school`, which is an org id and could
+    /// collide with a real one.
+    pub no_school: String,
     /// `"assigned"` / `"unassigned"`; anything else means no constraint.
     pub assigned: String,
     /// Org-unit path prefix, e.g. `/Students`.
@@ -83,6 +92,14 @@ pub struct DevicesQuery {
     /// ISO date; matches devices whose AUE falls strictly before it.
     pub aue_before: String,
     pub warranty_before: String,
+    /// ISO dates, inclusive lower bounds: with the `_before` bounds they make
+    /// one band of the reports page's runways, so a band's link opens
+    /// exactly the devices it counted.
+    pub aue_from: String,
+    pub warranty_from: String,
+    /// `"unknown"`: devices with no AUE date recorded. Anything else means no
+    /// constraint.
+    pub aue: String,
     /// `assets.source` — which console or import a row came from.
     pub source: String,
     /// Free-text search over tag, serial and the Google annotations.
@@ -119,6 +136,9 @@ impl DevicesQuery {
         if let Some(school) = f.school_org_sourced_id {
             push("school", school);
         }
+        if f.no_school {
+            push("no_school", "true".to_string());
+        }
         match f.assigned {
             Some(true) => push("assigned", "assigned".to_string()),
             Some(false) => push("assigned", "unassigned".to_string()),
@@ -135,6 +155,15 @@ impl DevicesQuery {
         }
         if let Some(w) = f.warranty_before {
             push("warranty_before", w.to_string());
+        }
+        if let Some(aue) = f.aue_from {
+            push("aue_from", aue.to_string());
+        }
+        if let Some(w) = f.warranty_from {
+            push("warranty_from", w.to_string());
+        }
+        if f.aue_unknown {
+            push("aue", "unknown".to_string());
         }
         if let Some(q) = f.search {
             push("q", q);
@@ -165,6 +194,7 @@ impl DevicesQuery {
             // console principal via Principal::scope_asset_filter.
             school_org_sourced_ids: Vec::new(),
             include_unscoped_school: false,
+            no_school: self.no_school.trim() == "true",
             assigned_user_sourced_id: None,
             org_unit_path_prefix: non_empty(&self.ou),
             assigned: match self.assigned.trim() {
@@ -176,6 +206,11 @@ impl DevicesQuery {
                 .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
             warranty_before: non_empty(&self.warranty_before)
                 .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok()),
+            aue_from: non_empty(&self.aue_from)
+                .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok()),
+            warranty_from: non_empty(&self.warranty_from)
+                .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok()),
+            aue_unknown: self.aue.trim() == "unknown",
             search: non_empty(&self.q),
             sort: self.sort_column(),
             direction: self.sort_direction(),
@@ -219,6 +254,7 @@ impl DevicesQuery {
             page: self.page_number(),
             per_page: self.per_page(),
             total,
+            noun: "devices",
         }
     }
 }
@@ -634,7 +670,7 @@ pub async fn devices_page(
     // windowed query plus its count and nothing more.
     let total_unfiltered = if page.total == 0 {
         assets
-            .count_assets(&AssetFilter::default())
+            .count_assets(&principal.scope_asset_filter(AssetFilter::default()))
             .await
             .unwrap_or(0)
     } else {
@@ -652,11 +688,14 @@ pub async fn devices_page(
         .await
         .unwrap_or(0);
 
+    // Inside the site boundary, like the queue it links to: a count the
+    // queue would never show this principal is a number about fleets they
+    // may not see.
     let unmatched_count = assets
-        .count_assets(&AssetFilter {
+        .count_assets(&principal.scope_asset_filter(AssetFilter {
             match_state: Some(chalk_core::models::asset::MatchState::Unmatched),
             ..Default::default()
-        })
+        }))
         .await
         .unwrap_or(0);
 
@@ -778,12 +817,14 @@ pub async fn export_csv(
 
     // Capped rather than streamed. A cap this size covers any district that
     // would use the console for this, and streaming would mean holding a
-    // database cursor open for the length of a browser download.
-    const MAX_EXPORT: i64 = 50_000;
+    // database cursor open for the length of a browser download. Read in
+    // page-sized windows: a single listing is clamped to 500 rows, which is
+    // how this export once ended silently at row 500.
     let page = match assets
-        .list_assets(
+        .list_assets_window(
             &principal.scope_asset_filter(query.to_asset_filter()),
-            PageRequest::new(MAX_EXPORT, 0),
+            0,
+            MAX_EXPORT,
         )
         .await
     {

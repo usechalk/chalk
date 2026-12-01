@@ -51,6 +51,10 @@ roles = ["student", "teacher"]
 excluded_fields = ["demographics.birthDate"]
 ```
 
+`security_mode` may also be written `security`, and the four scoping keys may sit directly in the `[[webhooks]]` block instead of a `[webhooks.scoping]` table -- but not both in one block. Chalk refuses to start on a webhook block it cannot honour: an unknown key, an unknown entity type, a URL that is not `http://` or `https://`, an empty secret, or two blocks whose names reduce to the same id (`My LMS` and `my-lms!` both become `toml-my-lms`). A misspelt filter is an error rather than a silently wider feed.
+
+Removing a block from `chalk.toml` removes the endpoint the next time Chalk loads its configuration (at the next sync, or when `chalk serve` restarts), and deliveries to it stop.
+
 ### Marketplace Registration
 
 If you are integrating via the Chalk Marketplace, endpoint registration is handled through the partner onboarding flow. You will receive your shared secret during the registration process.
@@ -79,12 +83,18 @@ Every webhook delivery includes the following headers:
 | Header | Example | Description |
 |--------|---------|-------------|
 | `Content-Type` | `application/json` | Always JSON |
-| `User-Agent` | `Chalk/1.0.0` | Chalk version identifier |
-| `X-Chalk-Event-Id` | `evt-a1b2c3d4-e5f6-7890-abcd-ef1234567890` | Unique event identifier for idempotency |
-| `X-Chalk-Webhook-Id` | `wh-9876fedc-ba09-8765-4321-0fedcba98765` | The webhook endpoint configuration ID |
-| `X-Chalk-Timestamp` | `2025-09-15T14:30:00Z` | ISO 8601 timestamp of when the event was generated |
+| `User-Agent` | `Chalk-Webhook/1.0` | Identifies Chalk's webhook sender |
+| `X-Chalk-Event-Id` | `a1b2c3d4-e5f6-7890-abcd-ef1234567890` | Unique event identifier for idempotency; the same on every retry of the event |
+| `X-Chalk-Webhook-Id` | `9876fedc-ba09-8765-4321-0fedcba98765` | The webhook endpoint configuration ID (`toml-<name>` for endpoints defined in `chalk.toml`) |
+| `X-Chalk-Timestamp` | `2025-09-15T14:30:00Z` | ISO 8601 timestamp of when the event was generated. Retries carry the original value, not the time of the retry |
 | `X-Chalk-Security-Mode` | `sign_only` or `encrypted` | Which security mode is active |
-| `X-Chalk-Signature` | `sha256=a1b2c3...` | HMAC-SHA256 hex signature (present in both modes) |
+
+Some headers depend on the mode or the attempt:
+
+| Header | Sent when | Description |
+|--------|-----------|-------------|
+| `X-Chalk-Signature` | `sign_only` mode only | `sha256=<hex>`: HMAC-SHA256 of the raw body. Encrypted deliveries carry no signature -- the AES-GCM authentication tag does that job |
+| `X-Chalk-Retry-Attempt` | Retries only | The number of the attempt being made, `2` to `5`. Absent on the first attempt |
 
 ---
 
@@ -130,11 +140,12 @@ After decryption, the plaintext is the same `WebhookEvent` JSON as in `sign_only
 
 ## Event Types Reference
 
-Event types follow the pattern `<entity_type>.<action>`:
+A per-entity delivery's event type follows the pattern `<entity_type>.<action>`. A batched delivery is always `sync.completed`, carrying every change from one sync run that your scoping lets through. The console's **Test Endpoint** button sends `ping`, with an empty batch.
 
 | Event Type | Description |
 |-----------|-------------|
-| `sync.completed` | A full sync run has completed |
+| `sync.completed` | A sync run finished; the batch holds its changes (batched mode) |
+| `ping` | A test delivery from the admin console; no changes |
 | `org.created` | A new organization was created |
 | `org.updated` | An organization was updated |
 | `org.deleted` | An organization was deleted |
@@ -450,16 +461,15 @@ In `encrypted` mode, the request body is an `EncryptedPayload` JSON object. To d
 
 The decrypted plaintext is the same `WebhookEvent` JSON as in `sign_only` mode.
 
-**Important**: Even in encrypted mode, the `X-Chalk-Signature` header is still present and signs the encrypted payload JSON (not the plaintext). You should verify the signature first, then decrypt.
+**Important**: Encrypted deliveries carry no `X-Chalk-Signature` header. AES-256-GCM authenticates the ciphertext: a payload that decrypts with the key derived from your secret was sealed by Chalk with that secret and has not been altered. Treat a failed decryption exactly like a bad signature, and reject the request.
 
 ### Python
 
 ```python
-import hashlib
-import hmac as hmac_mod
 import json
 from base64 import b64decode
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives import hashes
@@ -484,14 +494,12 @@ def decrypt_payload(secret: str, encrypted_json: dict) -> dict:
 # Usage:
 @app.route("/webhooks/chalk", methods=["POST"])
 def handle_encrypted_webhook():
-    # 1. Verify signature on encrypted body
-    signature = request.headers.get("X-Chalk-Signature", "")
-    if not verify_signature(WEBHOOK_SECRET, request.data, signature):
-        return "Invalid signature", 401
-    # 2. Decrypt
-    encrypted = request.get_json()
-    event = decrypt_payload(WEBHOOK_SECRET, encrypted)
-    # 3. Process event...
+    # 1. Decrypt -- this is also the authenticity check
+    try:
+        event = decrypt_payload(WEBHOOK_SECRET, request.get_json())
+    except (InvalidTag, KeyError, ValueError):
+        return "Invalid payload", 401
+    # 2. Deduplicate on event["event_id"], then process...
     return "OK", 200
 ```
 
@@ -829,8 +837,12 @@ How org association is determined:
 - **User**: matches if any value in the `orgs` array is in the filter list
 - **Class**: matches if the `school` field is in the filter list
 - **Enrollment**: matches if the `school` field is in the filter list
+- **Course**: matches if the `org` field is in the filter list
 - **Org**: matches if the entity's own `sourcedId` is in the filter list
-- **Other types** (Course, AcademicSession, Demographics): always pass the org filter
+- **AcademicSession**: always passes -- terms belong to the whole district, not one org
+- **Demographics**: never passes. A demographics record names no org, so Chalk cannot show it belongs to one of yours, and it carries birth dates and ethnicity. An endpoint with an org filter receives no demographics; to receive them, leave the org filter empty.
+
+Every rule fails closed: an entity whose org field is missing does not match.
 
 ### Role Filter
 
@@ -843,7 +855,8 @@ roles = ["student", "teacher"]
 
 - **User**: matches against the `role` field
 - **Enrollment**: matches against the `role` field
-- **Other types**: always pass the role filter
+- **Org, AcademicSession, Course, Class**: have no role, so they always pass the role filter
+- **Demographics**: never passes. A demographics record does not say whose role it is, so an endpoint with a role filter receives no demographics.
 
 ### Field Exclusions
 
@@ -854,13 +867,13 @@ Remove sensitive fields from entity payloads before delivery:
 excluded_fields = ["demographics.birthDate", "email", "phone", "sms"]
 ```
 
-Fields use dot-path notation for nested objects. For example, `demographics.birthDate` removes the `birthDate` key from a nested `demographics` object.
+A path that starts with an entity type applies to that type only: `demographics.birthDate` removes `birthDate` from demographics records, and `user.email` removes `email` from users and nothing else. Any other path applies to every entity: `email` removes a top-level `email` field wherever it appears, and `metadata.custom` removes `custom` from a nested `metadata` object. The entity types are `org`, `academic_session`, `user`, `course`, `class`, `enrollment` and `demographics`.
 
 ---
 
 ## Idempotency
 
-Every webhook event includes a unique `event_id` (also sent as the `X-Chalk-Event-Id` header). Use this value to deduplicate events in case of retries.
+Every webhook event includes a unique `event_id` (also sent as the `X-Chalk-Event-Id` header). A retry resends the same event: the same `event_id`, the same `timestamp`, and the same JSON (re-signed, or re-encrypted with a fresh nonce, under the endpoint's current secret). Deduplicating on `event_id` is what makes retries safe, and it is also your defence against a captured request being replayed.
 
 **Recommended approach:**
 
@@ -886,17 +899,17 @@ def handle_webhook():
 
 ## Retry Behavior
 
-If your endpoint does not return a `2xx` response, Chalk will retry delivery with exponential backoff:
+If your endpoint does not return a `2xx` response, Chalk will retry delivery with exponential backoff. Each retry redelivers the original event (see [Idempotency](#idempotency)):
 
-| Attempt | Delay After Failure |
-|---------|-------------------|
-| 1 | Immediate |
-| 2 | 1 minute |
-| 3 | 5 minutes |
-| 4 | 30 minutes |
-| 5 | 2 hours |
+| Attempt | Sent |
+|---------|------|
+| 1 | Immediately |
+| 2 | 1 minute after attempt 1 fails |
+| 3 | 5 minutes after attempt 2 fails |
+| 4 | 30 minutes after attempt 3 fails |
+| 5 | 2 hours after attempt 4 fails |
 
-After 5 failed attempts, the delivery is marked as permanently failed. The maximum retry window is approximately 12 hours from the initial attempt.
+If attempt 5 fails too, the delivery is marked as permanently failed at once. The whole schedule spans about 2.6 hours from the first attempt. If the endpoint is disabled or removed in the meantime, its pending retries are marked failed and not sent.
 
 **Timeout**: Chalk waits up to **30 seconds** for a response. If your endpoint does not respond within 30 seconds, the delivery is considered failed and will be retried.
 
@@ -911,8 +924,11 @@ Your endpoint should return appropriate HTTP status codes:
 | `200-299` | **Success** -- delivery marked as delivered |
 | `400-499` | **Client error** -- delivery marked as permanently failed, **no retry** (the request is malformed or unauthorized, retrying will not help) |
 | `500-599` | **Server error** -- delivery will be **retried** according to the retry schedule |
+| Any other status | Treated as a server error -- **retried** |
 | Timeout (>30s) | Treated as a server error -- **retried** |
 | Connection refused | Treated as a server error -- **retried** |
+
+A `4xx` ends the delivery for good, so answer `5xx`, not `401`, if you are briefly unable to verify (for example while installing a new secret) and want Chalk to try again.
 
 **Best practice**: Return `200 OK` as quickly as possible. If processing takes time, accept the event, queue it for async processing, and return `200` immediately.
 
@@ -935,22 +951,21 @@ In the Marketplace, the `tenant_id` field identifies which school district the d
 
 ## Security Best Practices
 
-1. **Always use HTTPS**. Chalk will only deliver webhooks to HTTPS endpoints. Never expose a plaintext HTTP endpoint.
+1. **Always use HTTPS**. Chalk accepts `http://` URLs so an endpoint can be tested locally, but a production endpoint must be HTTPS. Never expose a plaintext HTTP endpoint to the internet.
 
-2. **Always verify signatures**. Before processing any webhook payload, verify the `X-Chalk-Signature` header using the constant-time comparison functions shown in the code samples above.
+2. **Always authenticate the payload**. In `sign_only` mode, verify the `X-Chalk-Signature` header with the constant-time comparison shown in the code samples above before processing anything. In `encrypted` mode there is no signature: a payload that fails to decrypt is not from Chalk, so reject it.
 
 3. **Use encrypted mode for sensitive data**. If your webhook payloads include demographics, PII, or other sensitive fields, use `encrypted` security mode.
 
-4. **Rotate secrets periodically**. Update your shared secret on a regular schedule. During rotation:
-   - Configure the new secret in Chalk.
-   - Update your endpoint to accept signatures from both the old and new secrets.
-   - Once all deliveries use the new secret, remove the old one.
+4. **Rotate secrets periodically**. Update your shared secret on a regular schedule. Chalk signs or encrypts every delivery, retries included, with the secret it holds at the moment of sending, so:
+   - For a secret you choose (`chalk.toml`): first make your endpoint accept both the old and the new secret, then configure the new one in Chalk, then remove the old one.
+   - For a secret the admin console generates ("Regenerate HMAC secret"), the new value is shown once, when it is created, and is in use from that moment. Install it promptly, and until you have, answer unverifiable deliveries with a `5xx` so they are retried rather than failed.
 
-5. **Validate the timestamp**. Check the `X-Chalk-Timestamp` header and reject events older than a reasonable window (e.g., 5 minutes) to prevent replay attacks.
+5. **Do not reject deliveries for their age**. `X-Chalk-Timestamp` (and the payload's `timestamp`) is when the event was generated, and a retry carries the original value, so by the last attempt it is about 2.6 hours old. The header is not covered by the signature either. Your defence against a replayed request is deduplication on `event_id`: a replay carries an `event_id` you have already processed.
 
 6. **Respond quickly**. Return `200 OK` immediately and process events asynchronously. This prevents timeouts and reduces retry traffic.
 
-7. **Implement idempotency**. Always deduplicate events using the `event_id` to safely handle retries.
+7. **Implement idempotency**. Always deduplicate events using the `event_id`; it handles retries and replays alike.
 
 8. **Keep secrets out of logs**. Never log the shared secret or raw decryption keys. If logging payloads, redact sensitive fields.
 
@@ -970,6 +985,7 @@ In the Marketplace, the `tenant_id` field identifies which school district the d
 - Ensure you are using the **raw request body** (bytes) for HMAC computation, not a parsed-and-re-serialized JSON string.
 - Verify the shared secret matches exactly between Chalk and your endpoint.
 - Check that you are using the correct comparison: the signature header format is `sha256=<hex>`.
+- If the header is missing altogether, check `X-Chalk-Security-Mode`: `encrypted` deliveries are not signed (see [Payload Decryption](#payload-decryption-encrypted)).
 
 ### Decryption fails
 

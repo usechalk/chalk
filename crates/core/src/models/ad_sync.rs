@@ -3,14 +3,61 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// How long a sync run may stay `running` before the next claim treats it as
+/// abandoned (its process died, or its final write failed) and marks it
+/// failed. Shared by the AD and Entra syncs; a real run of even a large
+/// district takes minutes, so a run this old is not coming back.
+pub const DIRECTORY_SYNC_STALE_AFTER_HOURS: i64 = 6;
+
+/// The `error_details` a claim writes on a run it marks failed as abandoned.
+pub const ABANDONED_RUN_DETAILS: &str =
+    "abandoned: the run stopped reporting (its process exited or its final write failed)";
+
 /// Status of a user's AD sync state.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdSyncStatus {
     Pending,
     Synced,
     Error,
     Disabled,
+}
+
+impl AdSyncStatus {
+    pub const ALL: [AdSyncStatus; 4] = [
+        AdSyncStatus::Pending,
+        AdSyncStatus::Synced,
+        AdSyncStatus::Error,
+        AdSyncStatus::Disabled,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AdSyncStatus::Pending => "pending",
+            AdSyncStatus::Synced => "synced",
+            AdSyncStatus::Error => "error",
+            AdSyncStatus::Disabled => "disabled",
+        }
+    }
+
+    /// Parse a stored status. An unknown value means nothing has been
+    /// proven done, so it reads as `Pending`.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "synced" => AdSyncStatus::Synced,
+            "error" => AdSyncStatus::Error,
+            "disabled" => AdSyncStatus::Disabled,
+            _ => AdSyncStatus::Pending,
+        }
+    }
+
+    /// The statuses the AD engine itself writes. `Pending` and `Error` exist
+    /// for parity with the Entra sync; an AD user whose plan failed keeps its
+    /// previous state (and old field hash), which is what makes the next run
+    /// retry it.
+    pub fn is_written_by_ad_engine(&self) -> bool {
+        matches!(self, AdSyncStatus::Synced | AdSyncStatus::Disabled)
+    }
 }
 
 /// Per-user AD sync state tracking.
@@ -30,12 +77,52 @@ pub struct AdSyncUserState {
 }
 
 /// Status of an AD Sync run.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdSyncRunStatus {
     Running,
     Completed,
     Failed,
+}
+
+impl AdSyncRunStatus {
+    pub const ALL: [AdSyncRunStatus; 3] = [
+        AdSyncRunStatus::Running,
+        AdSyncRunStatus::Completed,
+        AdSyncRunStatus::Failed,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AdSyncRunStatus::Running => "running",
+            AdSyncRunStatus::Completed => "completed",
+            AdSyncRunStatus::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "completed" => AdSyncRunStatus::Completed,
+            "failed" => AdSyncRunStatus::Failed,
+            _ => AdSyncRunStatus::Running,
+        }
+    }
+
+    /// A run only ever finishes, once: `running` becomes `completed` or
+    /// `failed`, and a finished run never changes again.
+    pub fn can_transition_to(&self, to: AdSyncRunStatus) -> bool {
+        matches!(
+            (self, to),
+            (
+                AdSyncRunStatus::Running,
+                AdSyncRunStatus::Completed | AdSyncRunStatus::Failed
+            )
+        )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, AdSyncRunStatus::Running)
+    }
 }
 
 /// An AD Sync run record.
@@ -137,6 +224,65 @@ mod tests {
         let json = serde_json::to_string(&run).unwrap();
         let back: AdSyncRun = serde_json::from_str(&json).unwrap();
         assert_eq!(back, run);
+    }
+
+    #[test]
+    fn statuses_round_trip_and_unknowns_default_safely() {
+        for s in AdSyncStatus::ALL {
+            assert_eq!(AdSyncStatus::parse(s.as_str()), s);
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str()),
+                "the DB string and the JSON string are the same word"
+            );
+        }
+        assert_eq!(AdSyncStatus::parse("garbage"), AdSyncStatus::Pending);
+        for s in AdSyncRunStatus::ALL {
+            assert_eq!(AdSyncRunStatus::parse(s.as_str()), s);
+        }
+        assert_eq!(AdSyncRunStatus::parse("garbage"), AdSyncRunStatus::Running);
+    }
+
+    #[test]
+    fn a_finished_run_never_changes() {
+        for from in AdSyncRunStatus::ALL {
+            for to in AdSyncRunStatus::ALL {
+                if from.is_terminal() {
+                    assert!(!from.can_transition_to(to), "{from:?} -> {to:?}");
+                }
+            }
+            assert!(!from.can_transition_to(AdSyncRunStatus::Running));
+        }
+    }
+
+    /// The run-row machine and the per-user statuses agree with the specs
+    /// that model them (DirectorySyncRun, AdAccountLifecycle).
+    #[test]
+    fn conforms_to_tla_directory_sync_run_and_ad_account_lifecycle() {
+        let run = chalk_formal::Spec::load("DirectorySyncRun");
+        run.assert_strings("RunStatuses", AdSyncRunStatus::ALL.map(|s| s.as_str()));
+        run.assert_predicate(
+            "TerminalRunStatuses",
+            AdSyncRunStatus::ALL,
+            |s| s.as_str(),
+            |s| s.is_terminal(),
+        );
+        run.assert_relation(
+            "RunTransitions",
+            AdSyncRunStatus::ALL,
+            |s| s.as_str(),
+            |a, b| a.can_transition_to(*b),
+        );
+        run.assert_int("StaleAfterHours", DIRECTORY_SYNC_STALE_AFTER_HOURS);
+
+        let lifecycle = chalk_formal::Spec::load("AdAccountLifecycle");
+        lifecycle.assert_strings("UserStatuses", AdSyncStatus::ALL.map(|s| s.as_str()));
+        lifecycle.assert_predicate(
+            "WrittenStatuses",
+            AdSyncStatus::ALL,
+            |s| s.as_str(),
+            |s| s.is_written_by_ad_engine(),
+        );
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Cryptographic utilities for webhook payload signing and encryption.
 //!
 //! Provides HMAC-SHA256 signing for `sign_only` mode and AES-256-GCM
-//! encryption with HKDF-SHA256 key derivation for `encrypted` mode.
+//! encryption with HKDF-SHA256 key derivation for `encrypted` mode. Every
+//! constant here is part of the wire contract in `docs/webhooks.md`.
+//! Modelled in `formal/tla/WebhookCrypto.tla`.
 
 use aes_gcm::{
     aead::{Aead, Generate, KeyInit},
@@ -18,14 +20,25 @@ use super::models::EncryptedPayload;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// HKDF salt, as documented for receivers.
+pub const HKDF_SALT: &str = "chalk-webhook-v1";
+/// HKDF info string, as documented for receivers.
+pub const HKDF_INFO: &str = "webhook-encryption-key";
+/// Derived AES-256 key length, bytes.
+pub const KEY_LEN: usize = 32;
+/// AES-GCM nonce length, bytes.
+pub const NONCE_LEN: usize = 12;
+/// Prefix of the `X-Chalk-Signature` header value; the hex HMAC follows.
+pub const SIGNATURE_PREFIX: &str = "sha256=";
+
 /// Derive a 256-bit encryption key from a shared secret using HKDF-SHA256.
 ///
-/// Uses a fixed salt (`chalk-webhook-v1`) and info string (`webhook-encryption-key`)
-/// to produce a deterministic key for any given secret.
-pub fn derive_key(secret: &str) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(Some(b"chalk-webhook-v1"), secret.as_bytes());
-    let mut key = [0u8; 32];
-    hk.expand(b"webhook-encryption-key", &mut key)
+/// Uses a fixed salt ([`HKDF_SALT`]) and info string ([`HKDF_INFO`]) to
+/// produce a deterministic key for any given secret.
+pub fn derive_key(secret: &str) -> [u8; KEY_LEN] {
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT.as_bytes()), secret.as_bytes());
+    let mut key = [0u8; KEY_LEN];
+    hk.expand(HKDF_INFO.as_bytes(), &mut key)
         .expect("32 bytes is a valid HKDF output length");
     key
 }
@@ -38,6 +51,27 @@ pub fn sign_payload(secret: &str, body: &[u8]) -> String {
         .expect("HMAC can take key of any size");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
+}
+
+/// The full `X-Chalk-Signature` header value for a body.
+pub fn signature_header(secret: &str, body: &[u8]) -> String {
+    format!("{SIGNATURE_PREFIX}{}", sign_payload(secret, body))
+}
+
+/// Check an `X-Chalk-Signature` header value against a body, in constant
+/// time. The reference for receivers, and what the tests verify with.
+/// Anything malformed (no prefix, not hex, wrong length) is simply `false`.
+pub fn verify_signature(secret: &str, body: &[u8], header: &str) -> bool {
+    let Some(hex_sig) = header.strip_prefix(SIGNATURE_PREFIX) else {
+        return false;
+    };
+    let Ok(sig) = hex::decode(hex_sig) else {
+        return false;
+    };
+    let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(secret.as_bytes())
+        .expect("HMAC can take key of any size");
+    mac.update(body);
+    mac.verify_slice(&sig).is_ok()
 }
 
 /// Encrypt a payload using AES-256-GCM with an HKDF-derived key.
@@ -84,8 +118,13 @@ pub fn decrypt_payload(secret: &str, encrypted: &EncryptedPayload) -> Result<Vec
     // nonce arrives base64-decoded from the payload with nothing checking it is
     // twelve bytes. A malformed delivery could take the process down. `TryFrom`
     // turns that into the error the caller already handles.
+    if nonce_bytes.len() != NONCE_LEN {
+        return Err(ChalkError::Webhook(format!(
+            "nonce is not {NONCE_LEN} bytes"
+        )));
+    }
     let nonce = Nonce::try_from(nonce_bytes.as_slice())
-        .map_err(|_| ChalkError::Webhook("nonce is not 12 bytes".to_string()))?;
+        .map_err(|_| ChalkError::Webhook(format!("nonce is not {NONCE_LEN} bytes")))?;
     cipher
         .decrypt(&nonce, ciphertext.as_ref())
         .map_err(|e| ChalkError::Webhook(format!("decryption failed: {e}")))
@@ -282,5 +321,58 @@ mod tests {
         let encrypted = encrypt_payload(secret, &body).unwrap();
         let decrypted = decrypt_payload(secret, &encrypted).unwrap();
         assert_eq!(decrypted, body);
+    }
+
+    #[test]
+    fn signatures_verify_and_reject_tampering() {
+        let body = br#"{"event_id":"e1"}"#;
+        let header = signature_header("k", body);
+        assert!(header.starts_with("sha256="));
+        assert!(verify_signature("k", body, &header));
+        assert!(!verify_signature("other", body, &header), "wrong secret");
+        assert!(
+            !verify_signature("k", br#"{"event_id":"e2"}"#, &header),
+            "tampered body"
+        );
+        assert!(!verify_signature(
+            "k",
+            body,
+            header.trim_start_matches("sha256=")
+        ));
+        assert!(!verify_signature("k", body, "sha256=zz"));
+        assert!(!verify_signature("k", body, "sha256="));
+        assert!(!verify_signature("k", body, &header[..header.len() - 2]));
+    }
+
+    #[test]
+    fn a_tampered_ciphertext_does_not_decrypt() {
+        let mut sealed = encrypt_payload("k", b"payload").unwrap();
+        let mut bytes = BASE64.decode(&sealed.ciphertext).unwrap();
+        bytes[0] ^= 1;
+        sealed.ciphertext = BASE64.encode(bytes);
+        assert!(decrypt_payload("k", &sealed).is_err());
+    }
+
+    #[test]
+    fn conforms_to_tla_webhook_crypto() {
+        use crate::webhooks::models::WebhookSecurityMode;
+        let spec = chalk_formal::Spec::load("WebhookCrypto");
+        spec.assert_strings(
+            "SecurityModes",
+            WebhookSecurityMode::ALL.iter().map(|m| m.as_str()),
+        );
+        spec.assert_predicate(
+            "SignedModes",
+            WebhookSecurityMode::ALL,
+            |m| m.as_str(),
+            |m| m.is_signed(),
+        );
+        spec.assert_int("NonceBytes", NONCE_LEN as i64);
+        spec.assert_value("HkdfSalt", HKDF_SALT);
+        spec.assert_value("HkdfInfo", HKDF_INFO);
+        // What the code actually emits agrees with the named constants.
+        let sealed = encrypt_payload("k", b"x").unwrap();
+        assert_eq!(BASE64.decode(sealed.nonce).unwrap().len(), NONCE_LEN);
+        assert_eq!(derive_key("k").len(), KEY_LEN);
     }
 }

@@ -30,6 +30,26 @@ pub fn generate_badge_token() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// What a printed badge's QR code encodes ahead of the token itself.
+pub const BADGE_QR_PREFIX: &str = "chalk-badge:";
+
+/// The text a badge's QR code encodes for `token`.
+pub fn badge_qr_payload(token: &str) -> String {
+    format!("{BADGE_QR_PREFIX}{token}")
+}
+
+/// The badge token in what the login form received: either the bare token
+/// typed by hand, or the whole QR payload as a scanner (which types what it
+/// reads) delivers it. Without this a scanned badge never matched, because
+/// the lookup was for `chalk-badge:<token>`.
+pub fn badge_token_from_scan(input: &str) -> &str {
+    let trimmed = input.trim();
+    trimmed
+        .strip_prefix(BADGE_QR_PREFIX)
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +80,16 @@ mod tests {
     fn badge_token_is_valid_uuid() {
         let token = generate_badge_token();
         assert!(Uuid::parse_str(&token).is_ok());
+    }
+
+    #[test]
+    fn scanned_payload_and_typed_token_name_the_same_badge() {
+        let token = generate_badge_token();
+        let payload = badge_qr_payload(&token);
+        assert!(payload.starts_with(BADGE_QR_PREFIX));
+        assert_eq!(badge_token_from_scan(&payload), token);
+        assert_eq!(badge_token_from_scan(&token), token);
+        assert_eq!(badge_token_from_scan(&format!("  {payload}\n")), token);
     }
 
     #[test]

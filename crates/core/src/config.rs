@@ -1,7 +1,7 @@
 //! TOML-based configuration system for Chalk.
 
 use crate::error::{ChalkError, Result};
-use crate::webhooks::models::{WebhookMode, WebhookSecurityMode};
+use crate::webhooks::models::{EntityType, WebhookMode, WebhookScoping, WebhookSecurityMode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -315,6 +315,33 @@ impl SisProvider {
             Self::Skyward => "skyward",
             Self::OneRosterCsv => "oneroster_csv",
         }
+    }
+
+    /// Every provider, for code that must consider each one.
+    pub const ALL: [SisProvider; 4] = [
+        Self::PowerSchool,
+        Self::InfiniteCampus,
+        Self::Skyward,
+        Self::OneRosterCsv,
+    ];
+
+    /// The network connectors talk to `sis.base_url`.
+    pub fn requires_base_url(&self) -> bool {
+        matches!(
+            self,
+            Self::PowerSchool | Self::InfiniteCampus | Self::Skyward
+        )
+    }
+
+    /// Infinite Campus and Skyward cannot derive their OAuth token URL from
+    /// `base_url`, so it must be configured.
+    pub fn requires_token_url(&self) -> bool {
+        matches!(self, Self::InfiniteCampus | Self::Skyward)
+    }
+
+    /// The CSV connector reads a directory instead of an API.
+    pub fn requires_csv_dir(&self) -> bool {
+        matches!(self, Self::OneRosterCsv)
     }
 
     /// Inverse of [`wire_name`]. Returns `None` for unknown strings.
@@ -919,12 +946,21 @@ fn default_sso_enabled() -> bool {
 }
 
 /// Configuration for a webhook endpoint defined in TOML.
+///
+/// Unknown keys are an error, not ignored. Every key here narrows what a
+/// third party receives or how it is protected, so a misspelt one silently
+/// dropped is a privacy leak: the partner documentation's own example wrote
+/// `security_mode = "encrypted"` and a `[webhooks.scoping]` table, both of
+/// which used to be ignored — PII then went out signed-but-plaintext and
+/// unfiltered. Both spellings are now accepted, and anything else fails
+/// loudly at load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     pub name: String,
     pub url: String,
     pub secret: String,
-    #[serde(default = "default_webhook_security")]
+    #[serde(default = "default_webhook_security", alias = "security_mode")]
     pub security: WebhookSecurityMode,
     #[serde(default = "default_webhook_mode")]
     pub mode: WebhookMode,
@@ -938,6 +974,131 @@ pub struct WebhookConfig {
     pub excluded_fields: Vec<String>,
     #[serde(default)]
     pub org_sourced_ids: Vec<String>,
+    /// The documented `[webhooks.scoping]` table. Equivalent to the flat
+    /// keys above; using both in one block is rejected as ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoping: Option<WebhookScopingConfig>,
+}
+
+/// `[webhooks.scoping]`: the same four filters as the flat keys.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookScopingConfig {
+    #[serde(default)]
+    pub entity_types: Vec<String>,
+    #[serde(default)]
+    pub org_sourced_ids: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub excluded_fields: Vec<String>,
+}
+
+impl WebhookScopingConfig {
+    fn is_empty(&self) -> bool {
+        self.entity_types.is_empty()
+            && self.org_sourced_ids.is_empty()
+            && self.roles.is_empty()
+            && self.excluded_fields.is_empty()
+    }
+}
+
+/// Lowercase, alphanumeric-and-dash form of a webhook name.
+pub fn webhook_slug(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+impl WebhookConfig {
+    /// The endpoint id this block is stored under. Two blocks with the same
+    /// id would overwrite each other, so [`ChalkConfig::validate`] rejects
+    /// that.
+    pub fn endpoint_id(&self) -> String {
+        format!("toml-{}", webhook_slug(&self.name))
+    }
+
+    /// The filters this block configures, from the flat keys or the nested
+    /// table.
+    ///
+    /// Fails closed: an entity type that is not one Chalk knows is an error.
+    /// It used to be dropped, and dropping the only entry of
+    /// `entity_types = ["users"]` left an empty list — which means *every*
+    /// type, demographics included.
+    pub fn scoping(&self) -> Result<WebhookScoping> {
+        let flat = WebhookScopingConfig {
+            entity_types: self.entity_types.clone(),
+            org_sourced_ids: self.org_sourced_ids.clone(),
+            roles: self.roles.clone(),
+            excluded_fields: self.excluded_fields.clone(),
+        };
+        let chosen = match &self.scoping {
+            Some(nested) if !flat.is_empty() && !nested.is_empty() => {
+                return Err(ChalkError::Config(format!(
+                    "webhook '{}' sets scoping both inline and in [webhooks.scoping]; use one",
+                    self.name
+                )))
+            }
+            Some(nested) if !nested.is_empty() => nested,
+            _ => &flat,
+        };
+        let entity_types = chosen
+            .entity_types
+            .iter()
+            .map(|s| {
+                EntityType::parse(s).ok_or_else(|| {
+                    ChalkError::Config(format!(
+                        "webhook '{}': unknown entity type '{s}' (valid: {})",
+                        self.name,
+                        EntityType::ALL.map(|t| t.as_str()).join(", ")
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(WebhookScoping {
+            entity_types,
+            org_sourced_ids: chosen.org_sourced_ids.clone(),
+            roles: chosen.roles.clone(),
+            excluded_fields: chosen.excluded_fields.clone(),
+        })
+    }
+
+    /// Everything about one block that can be checked without the others.
+    fn validate(&self) -> Result<()> {
+        if webhook_slug(&self.name).is_empty() {
+            return Err(ChalkError::Config(format!(
+                "webhook name '{}' must contain a letter or digit",
+                self.name
+            )));
+        }
+        if !is_http_url(&self.url) {
+            return Err(ChalkError::Config(format!(
+                "webhook '{}': url must be an http:// or https:// URL",
+                self.name
+            )));
+        }
+        if self.secret.trim().is_empty() {
+            return Err(ChalkError::Config(format!(
+                "webhook '{}': secret must not be empty -- an empty HMAC key lets anyone forge deliveries",
+                self.name
+            )));
+        }
+        self.scoping().map(|_| ())
+    }
+}
+
+/// An absolute `http://` or `https://` URL with a host.
+pub fn is_http_url(s: &str) -> bool {
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"));
+    rest.is_some_and(|r| {
+        let host = r.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && !r.chars().any(char::is_whitespace)
+    })
 }
 
 fn default_webhook_security() -> WebhookSecurityMode {
@@ -1025,20 +1186,14 @@ impl ChalkConfig {
         // here — the runtime emits a `tracing::warn!` at startup and the
         // sync/scheduler entry points refuse to run without a provider.
         if let Some(ref provider) = self.sis.provider {
-            if self.sis.enabled
-                && matches!(
-                    provider,
-                    SisProvider::PowerSchool | SisProvider::InfiniteCampus | SisProvider::Skyward
-                )
-                && self.sis.base_url.is_empty()
-            {
+            if self.sis.enabled && provider.requires_base_url() && self.sis.base_url.is_empty() {
                 return Err(ChalkError::Config(
                     "sis.base_url is required when SIS is enabled".into(),
                 ));
             }
 
             if self.sis.enabled
-                && *provider == SisProvider::OneRosterCsv
+                && provider.requires_csv_dir()
                 && self
                     .sis
                     .csv_dir
@@ -1052,10 +1207,7 @@ impl ChalkConfig {
             }
 
             // token_url is required for IC and Skyward (not derivable from base_url)
-            if self.sis.enabled
-                && matches!(provider, SisProvider::InfiniteCampus | SisProvider::Skyward)
-                && self.sis.token_url.is_none()
-            {
+            if self.sis.enabled && provider.requires_token_url() && self.sis.token_url.is_none() {
                 return Err(ChalkError::Config(format!(
                     "sis.token_url is required for {provider:?} provider"
                 )));
@@ -1159,6 +1311,19 @@ impl ChalkConfig {
                          '/': {filter}"
                     )));
                 }
+            }
+        }
+
+        // Webhook validation: each block on its own, then the ids, which
+        // must be unique or one block silently replaces another.
+        let mut webhook_ids = std::collections::BTreeSet::new();
+        for webhook in &self.webhooks {
+            webhook.validate()?;
+            if !webhook_ids.insert(webhook.endpoint_id()) {
+                return Err(ChalkError::Config(format!(
+                    "two [[webhooks]] blocks resolve to the id '{}'; give them distinct names",
+                    webhook.endpoint_id()
+                )));
             }
         }
 
@@ -2119,6 +2284,202 @@ data_dir = "/tmp"
 "#;
         let cfg: ChalkConfig = toml::from_str(toml_str).unwrap();
         assert!(cfg.webhooks.is_empty());
+    }
+
+    fn with_webhooks(blocks: &str) -> Result<ChalkConfig> {
+        let src = format!("[chalk]\ninstance_name = \"T\"\ndata_dir = \"/tmp\"\n{blocks}");
+        let cfg: ChalkConfig =
+            toml::from_str(&src).map_err(|e| ChalkError::Config(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// The partner docs' own example: `security_mode` and a nested
+    /// `[webhooks.scoping]` table. Both used to be silently ignored, so the
+    /// endpoint got plaintext, unfiltered data.
+    #[test]
+    fn the_documented_webhook_example_is_honoured() {
+        let cfg = with_webhooks(
+            r#"
+[[webhooks]]
+name = "My Integration"
+url = "https://your-app.example.com/webhooks/chalk"
+secret = "your-shared-secret-at-least-32-chars"
+enabled = true
+mode = "batched"
+security_mode = "encrypted"
+
+[webhooks.scoping]
+entity_types = ["user", "enrollment"]
+org_sourced_ids = ["org-001"]
+roles = ["student", "teacher"]
+excluded_fields = ["demographics.birthDate"]
+"#,
+        )
+        .unwrap();
+        let hook = &cfg.webhooks[0];
+        assert_eq!(hook.security, WebhookSecurityMode::Encrypted);
+        let scoping = hook.scoping().unwrap();
+        assert_eq!(
+            scoping.entity_types,
+            vec![EntityType::User, EntityType::Enrollment]
+        );
+        assert_eq!(scoping.org_sourced_ids, vec!["org-001"]);
+        assert_eq!(scoping.roles, vec!["student", "teacher"]);
+        assert_eq!(scoping.excluded_fields, vec!["demographics.birthDate"]);
+    }
+
+    #[test]
+    fn an_unknown_webhook_key_is_an_error_not_ignored() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nsecurity_mod = \"encrypted\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("security_mod"), "{err}");
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\n[webhooks.scoping]\nrole = [\"student\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("role"), "{err}");
+    }
+
+    /// `entity_types = ["users"]` used to drop the typo and leave an empty
+    /// list, which means every type.
+    #[test]
+    fn an_unknown_entity_type_fails_validation_instead_of_widening() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nentity_types = [\"users\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown entity type 'users'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn scoping_inline_and_nested_at_once_is_ambiguous() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nroles = [\"student\"]\n[webhooks.scoping]\nroles = [\"teacher\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("both inline"), "{err}");
+    }
+
+    /// Two names that slug alike used to upsert the same row, so one
+    /// configured endpoint silently replaced the other.
+    #[test]
+    fn webhook_names_that_collide_are_rejected() {
+        let err = with_webhooks(
+            "[[webhooks]]\nname = \"My LMS\"\nurl = \"https://a.example\"\nsecret = \"s\"\n\
+             [[webhooks]]\nname = \"my-lms!\"\nurl = \"https://b.example\"\nsecret = \"s\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("toml-my-lms"), "{err}");
+    }
+
+    #[test]
+    fn webhook_blocks_need_a_name_an_http_url_and_a_secret() {
+        let block = |name: &str, url: &str, secret: &str| {
+            with_webhooks(&format!(
+                "[[webhooks]]\nname = \"{name}\"\nurl = \"{url}\"\nsecret = \"{secret}\"\n"
+            ))
+        };
+        assert!(block("A", "https://a.example/hook", "s").is_ok());
+        assert!(block("A", "http://localhost:9911/webhook", "s").is_ok());
+        assert!(block("!!!", "https://a.example", "s").is_err());
+        assert!(block("A", "ftp://a.example", "s").is_err());
+        assert!(block("A", "https://", "s").is_err());
+        assert!(block("A", "a.example/hook", "s").is_err());
+        assert!(block("A", "https://a.example", "  ").is_err());
+    }
+
+    #[test]
+    fn webhook_slugs_are_clean() {
+        assert_eq!(webhook_slug("My LMS"), "my-lms");
+        assert_eq!(webhook_slug("Analytics System"), "analytics-system");
+        assert_eq!(webhook_slug(" Spaces "), "spaces");
+        assert_eq!(webhook_slug("!!!"), "");
+    }
+
+    #[test]
+    fn conforms_to_tla_chalk_config() {
+        let spec = chalk_formal::Spec::load("ChalkConfig");
+        spec.assert_strings("Providers", SisProvider::ALL.iter().map(|p| p.wire_name()));
+        spec.assert_predicate(
+            "NeedsBaseUrl",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            |p| p.requires_base_url(),
+        );
+        spec.assert_predicate(
+            "NeedsTokenUrl",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            |p| p.requires_token_url(),
+        );
+        spec.assert_predicate(
+            "NeedsCsvDir",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            |p| p.requires_csv_dir(),
+        );
+        spec.assert_strings(
+            "EntityTypeWords",
+            EntityType::ALL.iter().map(|t| t.as_str()),
+        );
+        for (name, slug) in spec.mapping("SlugOf") {
+            assert_eq!(
+                chalk_formal::Value::Str(webhook_slug(&name)),
+                slug,
+                "{name}"
+            );
+        }
+        for scheme in spec.strings("UrlSchemes") {
+            assert!(is_http_url(&format!("{scheme}hook.example/in")), "{scheme}");
+        }
+        assert!(!is_http_url("ftp://hook.example/in"));
+
+        // Every key the spec lists is accepted, and a near miss of each is
+        // refused, in both the block and the nested scoping table.
+        let base = "name = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\n";
+        let value_for = |key: &str| match key {
+            "name" | "url" | "secret" => None,
+            "security" | "security_mode" => Some("\"sign_only\"".to_string()),
+            "mode" => Some("\"batched\"".to_string()),
+            "enabled" => Some("true".to_string()),
+            "scoping" => Some("{}".to_string()),
+            _ => Some("[]".to_string()),
+        };
+        for key in spec.strings("WebhookKeys") {
+            let Some(v) = value_for(&key) else { continue };
+            let block = format!("[[webhooks]]\n{base}{key} = {v}\n");
+            assert!(with_webhooks(&block).is_ok(), "{key} should be accepted");
+            let typo = format!("[[webhooks]]\n{base}{key}x = {v}\n");
+            assert!(with_webhooks(&typo).is_err(), "{key}x should be refused");
+        }
+        for key in spec.strings("ScopingKeys") {
+            let block = format!("[[webhooks]]\n{base}[webhooks.scoping]\n{key} = []\n");
+            assert!(
+                with_webhooks(&block).is_ok(),
+                "scoping.{key} should be accepted"
+            );
+            let typo = format!("[[webhooks]]\n{base}[webhooks.scoping]\n{key}x = []\n");
+            assert!(
+                with_webhooks(&typo).is_err(),
+                "scoping.{key}x should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn http_urls_are_recognised() {
+        assert!(is_http_url("https://x.example"));
+        assert!(is_http_url("http://127.0.0.1:8080/a?b#c"));
+        assert!(!is_http_url("https://"));
+        assert!(!is_http_url("https:// spaced.example"));
+        assert!(!is_http_url("javascript:alert(1)"));
+        assert!(!is_http_url(""));
     }
 
     #[test]

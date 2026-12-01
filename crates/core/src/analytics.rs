@@ -30,3 +30,41 @@ pub struct AnalyticsEvent {
 pub trait AnalyticsSink: Send + Sync {
     fn capture(&self, event: AnalyticsEvent);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The event has room for exactly EventFields. The destructuring below
+    /// names every field with no `..`, so adding one (an email, a path)
+    /// stops this compiling until the spec and this list are changed too.
+    #[test]
+    fn conforms_to_tla_platform_seams_event_fields() {
+        let spec = chalk_formal::Spec::load("PlatformSeams");
+        let event = AnalyticsEvent {
+            name: "console_pageview",
+            route: "/devices/:id".to_string(),
+            method: "GET".to_string(),
+            role: "admin".to_string(),
+        };
+        let AnalyticsEvent {
+            name,
+            route,
+            method,
+            role,
+        } = &event;
+        assert!(!name.is_empty() && !route.is_empty() && !method.is_empty() && !role.is_empty());
+        spec.assert_strings("EventFields", ["name", "route", "method", "role"]);
+
+        // A sink is an object-safe, thread-safe seam a deployment plugs in.
+        struct Count(std::sync::Mutex<usize>);
+        impl AnalyticsSink for Count {
+            fn capture(&self, _: AnalyticsEvent) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+        let sink: std::sync::Arc<dyn AnalyticsSink> =
+            std::sync::Arc::new(Count(std::sync::Mutex::new(0)));
+        sink.capture(event);
+    }
+}

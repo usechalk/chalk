@@ -813,3 +813,65 @@ async fn local_changes_are_never_marked_as_google_writes() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Paging (formal/tla/ChangePlanPaging.tla)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_change_plan_paging() {
+    let spec = chalk_formal::Spec::load("ChangePlanPaging");
+    spec.assert_int("MaxPlanItems", MAX_PLAN_ITEMS);
+    spec.assert_int("PageLimit", MAX_PAGE_LIMIT);
+}
+
+async fn plan_repair(f: &Fx) -> Plan {
+    plan_change(
+        &f.assets,
+        &f.sets,
+        &all(),
+        &PlannedChange::SetStatus {
+            status: AssetStatus::Repair,
+        },
+        &[],
+        "admin",
+    )
+    .await
+    .unwrap()
+}
+
+/// The regression: the planner asked for MAX_PLAN_ITEMS + 1 rows in one
+/// request, which PageRequest clamps to one page — so a filter matching more
+/// than a page was planned over the first 500 devices, with `truncated`
+/// false. Every matching device is planned.
+#[tokio::test]
+async fn a_selection_larger_than_one_page_is_planned_in_full() {
+    let f = fixture().await;
+    let n = MAX_PAGE_LIMIT + 1;
+    for i in 0..n {
+        device(&f, &format!("d{i:05}"), AssetStatus::Active, None).await;
+    }
+    let plan = plan_repair(&f).await;
+    assert_eq!(plan.item_count, n, "every matching device, not one page");
+    assert!(!plan.truncated);
+    assert_eq!(
+        f.sets
+            .item_status_counts(&plan.change_set_id)
+            .await
+            .unwrap()
+            .total(),
+        n
+    );
+}
+
+/// Over the ceiling, the plan covers exactly the ceiling and says so.
+#[tokio::test]
+async fn a_selection_over_the_ceiling_is_truncated_and_reported() {
+    let f = fixture().await;
+    for i in 0..=MAX_PLAN_ITEMS {
+        device(&f, &format!("d{i:05}"), AssetStatus::Active, None).await;
+    }
+    let plan = plan_repair(&f).await;
+    assert_eq!(plan.item_count, MAX_PLAN_ITEMS);
+    assert!(plan.truncated, "one more than the ceiling must be reported");
+}

@@ -11,6 +11,26 @@ pub enum AuthMethod {
     Saml,
 }
 
+impl AuthMethod {
+    /// Every method, for exhaustive checks (the TLA+ conformance test).
+    pub const ALL: [AuthMethod; 4] = [
+        AuthMethod::Password,
+        AuthMethod::QrBadge,
+        AuthMethod::PicturePassword,
+        AuthMethod::Saml,
+    ];
+
+    /// The stored name (the serde form, and what `idp_auth_log` holds).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthMethod::Password => "password",
+            AuthMethod::QrBadge => "qr_badge",
+            AuthMethod::PicturePassword => "picture_password",
+            AuthMethod::Saml => "saml",
+        }
+    }
+}
+
 /// An active IDP session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IdpSession {
@@ -77,6 +97,16 @@ mod tests {
             serde_json::to_string(&AuthMethod::Saml).unwrap(),
             "\"saml\""
         );
+    }
+
+    #[test]
+    fn as_str_matches_the_serde_name() {
+        for m in AuthMethod::ALL {
+            assert_eq!(
+                serde_json::to_string(&m).unwrap(),
+                format!("\"{}\"", m.as_str())
+            );
+        }
     }
 
     #[test]

@@ -359,12 +359,8 @@ pub async fn google_sync_settings_submit(
         Some(r) => r.clone(),
         None => return Err(no_tenant_config_html()),
     };
-    let existing = repo
-        .get_google_sync_config()
-        .await
-        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
-        .unwrap_or_default();
-
+    // The body before the stored row: read the row right before the write,
+    // so "keep" keeps a key saved meanwhile rather than an older one.
     let parts = match read_multipart_parts(multipart).await {
         Ok(p) => p,
         Err(e) => {
@@ -374,16 +370,17 @@ pub async fn google_sync_settings_submit(
             )))
         }
     };
+    let existing = repo
+        .get_google_sync_config()
+        .await
+        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
+        .unwrap_or_default();
 
-    let new_key = parts.file_bytes("service_account_key_file");
-    let clear = parts.text_or_empty("clear_service_account_key") == "true";
-    let service_account_key = if clear {
-        None
-    } else if let Some(bytes) = new_key {
-        Some(bytes)
-    } else {
-        existing.service_account_key
-    };
+    let service_account_key = upload_or_keep(
+        parts.file_bytes("service_account_key_file"),
+        parts.text_or_empty("clear_service_account_key") == "true",
+        existing.service_account_key,
+    );
 
     let record = GoogleSyncConfigRecord {
         enabled: parts.text_or_empty("enabled") == "true",
@@ -474,12 +471,6 @@ pub async fn identity_settings_submit(
         Some(r) => r.clone(),
         None => return Err(no_tenant_config_html()),
     };
-    let existing = repo
-        .get_idp_config()
-        .await
-        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
-        .unwrap_or_default();
-
     let parts = match read_multipart_parts(multipart).await {
         Ok(p) => p,
         Err(e) => {
@@ -489,6 +480,11 @@ pub async fn identity_settings_submit(
             )))
         }
     };
+    let existing = repo
+        .get_idp_config()
+        .await
+        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
+        .unwrap_or_default();
 
     let saml_cert = upload_or_keep(
         parts.file_bytes("saml_cert_file"),
@@ -540,10 +536,11 @@ pub async fn identity_settings_submit(
     }
 }
 
-/// File-upload variant of `secret_field_bytes`: prefer the uploaded bytes,
-/// otherwise honour `clear`, otherwise fall back to the previously stored
-/// value.
-fn upload_or_keep(
+/// File-upload variant of `secret_field_bytes`: `clear` wins, then a
+/// non-empty upload, then the previously stored value. Every key-bearing form
+/// (these settings pages and the Google connect page) resolves through this
+/// one rule; `formal/tla/FirstRunConnect.tla` holds it as `KeyResolution`.
+pub(crate) fn upload_or_keep(
     uploaded: Option<Vec<u8>>,
     clear: bool,
     previous: Option<Vec<u8>>,
@@ -668,12 +665,6 @@ pub async fn ad_sync_settings_submit(
         Some(r) => r.clone(),
         None => return Err(no_tenant_config_html()),
     };
-    let existing = repo
-        .get_ad_sync_config()
-        .await
-        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
-        .unwrap_or_default();
-
     let parts = match read_multipart_parts(multipart).await {
         Ok(p) => p,
         Err(e) => {
@@ -683,6 +674,11 @@ pub async fn ad_sync_settings_submit(
             )))
         }
     };
+    let existing = repo
+        .get_ad_sync_config()
+        .await
+        .map_err(|e| Html(format!("<h1>DB error: {e}</h1>")))?
+        .unwrap_or_default();
 
     let bind_password = {
         let new_pw = parts.text_or_empty("bind_password");
@@ -1011,36 +1007,62 @@ pub async fn ad_sync_trigger(State(state): State<Arc<AppState>>) -> AdSyncResult
             message: "AD sync is not enabled in configuration.".to_string(),
         };
     }
+    // One at a time, like the SIS and Google buttons: two clicks used to
+    // start two engines binding and writing the same directory at once.
+    // The guard moves into the task and is released however it ends.
+    let Some(guard) = crate::SyncInFlight::claim(&state.ad_sync_in_flight) else {
+        return AdSyncResultTemplate {
+            message: "An AD sync is already running. Refresh the history below to follow it."
+                .to_string(),
+        };
+    };
     let repo = state.repo.clone();
     let config = state.config.clone();
     tokio::spawn(async move {
-        tracing::info!("Background AD sync started");
-        match crate::run_ad_sync_for_tenant(repo.clone(), &config).await {
-            Ok(()) => tracing::info!("Background AD sync finished"),
-            Err(e) => {
-                tracing::error!("Background AD sync failed before the engine ran: {e}");
-                if let Ok(run) = repo.create_ad_sync_run(false).await {
-                    let _ = repo
-                        .update_ad_sync_run(
-                            &run.id,
-                            AdSyncRunStatus::Failed,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            1,
-                            Some(&e.to_string()),
-                        )
-                        .await;
-                }
-            }
-        }
+        let _guard = guard;
+        run_ad_sync_from_console(repo, &config).await;
     });
     AdSyncResultTemplate {
         message: "AD sync started in the background. Refresh the history below to follow it."
             .to_string(),
+    }
+}
+
+/// The background half of [`ad_sync_trigger`]: run the sync and, when it
+/// fails before the engine recorded anything, leave a Failed row so the
+/// history shows why. The engine's refusal because another run (the cron
+/// loop, the CLI, another replica) holds the claim is not a failure: no run
+/// happened, so none is recorded — that used to add a spurious Failed row
+/// beside the run that was in fact going fine.
+pub(crate) async fn run_ad_sync_from_console(
+    repo: Arc<dyn chalk_core::db::repository::ChalkRepository>,
+    config: &chalk_core::config::ChalkConfig,
+) {
+    tracing::info!("Background AD sync started");
+    match crate::run_ad_sync_for_tenant(repo.clone(), config).await {
+        Ok(()) => tracing::info!("Background AD sync finished"),
+        Err(e) if crate::is_concurrent_run_refusal(&e) => {
+            tracing::info!("AD sync not started: {e}");
+        }
+        Err(e) => {
+            tracing::error!("Background AD sync failed before the engine ran: {e}");
+            if let Ok(run) = repo.create_ad_sync_run(false).await {
+                let _ = repo
+                    .update_ad_sync_run(
+                        &run.id,
+                        AdSyncRunStatus::Failed,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                        Some(&e.to_string()),
+                    )
+                    .await;
+            }
+        }
     }
 }
 
@@ -1259,6 +1281,35 @@ mod tests {
             upload_or_keep(None, false, Some(b"p".to_vec())),
             Some(b"p".to_vec())
         );
+    }
+
+    /// The three-way rule every key-bearing form uses, against the spec.
+    #[test]
+    fn conforms_to_tla_first_run_connect_key_resolution() {
+        let spec = chalk_formal::Spec::load("FirstRunConnect");
+        let previous = Some(b"previous".to_vec());
+        let new = Some(b"new".to_vec());
+        spec.assert_mapping(
+            "KeyResolution",
+            ["clear", "upload", "blank"],
+            |c| *c,
+            |c| {
+                let (uploaded, clear) = match *c {
+                    "clear" => (new.clone(), true),
+                    "upload" => (new.clone(), false),
+                    _ => (None, false),
+                };
+                match upload_or_keep(uploaded, clear, previous.clone()) {
+                    None => "none",
+                    Some(v) if v == b"new" => "new",
+                    Some(_) => "previous",
+                }
+            },
+        );
+        // The text-field twin agrees: blank keeps, a value replaces, clear
+        // removes — and clear wins over a value.
+        assert_eq!(secret_field_bytes("  ", false, previous.clone()), previous);
+        assert_eq!(secret_field_bytes("new", true, previous.clone()), None);
     }
 
     #[test]

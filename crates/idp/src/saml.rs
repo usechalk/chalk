@@ -16,7 +16,66 @@ pub struct ParsedAuthnRequest {
     pub acs_url: Option<String>,
 }
 
+/// The assertion's NameID format.
+pub const NAME_ID_FORMAT: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
+/// The signature algorithm SignedInfo advertises (and the signer uses).
+pub const SIGNATURE_METHOD: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+/// The canonicalization both the Reference and SignedInfo declare.
+pub const CANONICALIZATION: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+/// How long an assertion is valid for after issue.
+pub const ASSERTION_VALIDITY_MINUTES: i64 = 5;
+
+/// Escape character data the way Exclusive XML Canonicalization writes it:
+/// `&`, `<`, `>` and carriage return, nothing else. Emitting exactly c14n's
+/// form keeps the bytes Chalk digests identical to the bytes a Service
+/// Provider re-canonicalizes.
+pub(crate) fn c14n_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape an attribute value the way Exclusive XML Canonicalization writes
+/// it: `&`, `<`, `"`, tab, newline and carriage return (not `>`).
+///
+/// Every value interpolated into the XML goes through this or
+/// [`c14n_text`]. None did before, and `InResponseTo` comes from the login
+/// form's `saml_request_id`, which is whatever the browser sends: a quote in
+/// it closed the attribute and let a user inject elements into an assertion
+/// the IdP then signed.
+pub(crate) fn c14n_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#x9;"),
+            '\n' => out.push_str("&#xA;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generate IDP metadata XML.
+/// The bindings the metadata advertises for `SingleSignOnService`. Both point
+/// at the one SSO URL, and `routes.rs` answers both there (GET for
+/// HTTP-Redirect, a form POST for HTTP-POST).
+pub const SSO_BINDINGS: [&str; 2] = [
+    "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+    "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+];
+
 pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> String {
     // Strip PEM headers/footers and whitespace for the X509Certificate element
     let cert_base64 = cert_pem
@@ -24,6 +83,17 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
         .filter(|line| !line.starts_with("-----"))
         .collect::<Vec<&str>>()
         .join("");
+    let entity_id = c14n_attr(entity_id);
+    let sso_url = c14n_attr(sso_url);
+    let cert_base64 = c14n_text(&cert_base64);
+    let sso_services: String = SSO_BINDINGS
+        .iter()
+        .map(|binding| {
+            format!(
+                "\n    <md:SingleSignOnService Binding=\"{binding}\"\n                            Location=\"{sso_url}\"/>"
+            )
+        })
+        .collect();
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -38,17 +108,52 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
         </ds:X509Data>
       </ds:KeyInfo>
     </md:KeyDescriptor>
-    <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>
-    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
-                            Location="{sso_url}"/>
-    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
-                            Location="{sso_url}"/>
+    <md:NameIDFormat>{NAME_ID_FORMAT}</md:NameIDFormat>{sso_services}
   </md:IDPSSODescriptor>
 </md:EntityDescriptor>"#
     )
 }
 
+/// The `<samlp:Response>` envelope around an assertion. Not itself signed or
+/// canonicalized, but its attributes are escaped like everything else.
+fn wrap_response(
+    entity_id: &str,
+    acs_url: &str,
+    request_id: Option<&str>,
+    issue_instant: &str,
+    assertion: &str,
+) -> String {
+    let response_id = format!("_resp_{}", Uuid::new_v4());
+    let in_response_to = request_id
+        .map(|id| format!(r#" InResponseTo="{}""#, c14n_attr(id)))
+        .unwrap_or_default();
+    let destination = c14n_attr(acs_url);
+    let issuer = c14n_text(entity_id);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
+                xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
+                ID="{response_id}"
+                Version="2.0"
+                IssueInstant="{issue_instant}"
+                Destination="{destination}"{in_response_to}>
+  <saml:Issuer>{issuer}</saml:Issuer>
+  <samlp:Status>
+    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
+  </samlp:Status>
+  {assertion}
+</samlp:Response>"#
+    )
+}
+
 /// Build an unsigned SAML 2.0 response XML, returning both full response and the assertion XML.
+///
+/// The assertion is written in Exclusive XML Canonicalization form — one
+/// space between attributes, attributes in canonical order, explicit end
+/// tags, c14n escaping — because that is the form a Service Provider
+/// re-canonicalizes it to before checking the Reference digest. It used to be
+/// pretty-printed (attributes on separate lines, self-closing tags), so the
+/// digest Chalk published could never match what a conforming SP computed.
 fn build_saml_response_parts(
     user_email: &str,
     entity_id: &str,
@@ -56,32 +161,33 @@ fn build_saml_response_parts(
     audience: &str,
     request_id: Option<&str>,
 ) -> (String, String, String) {
-    let response_id = format!("_resp_{}", Uuid::new_v4());
     let assertion_id = format!("_assert_{}", Uuid::new_v4());
     let now = Utc::now();
     let issue_instant = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let not_before = issue_instant.clone();
-    let not_on_or_after = (now + chrono::Duration::minutes(5))
+    let not_on_or_after = (now + chrono::Duration::minutes(ASSERTION_VALIDITY_MINUTES))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     let session_not_on_or_after = (now + chrono::Duration::hours(8))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 
+    // Canonical attribute order is by name; InResponseTo < NotOnOrAfter < Recipient.
     let in_response_to = request_id
-        .map(|id| format!(r#" InResponseTo="{id}""#))
+        .map(|id| format!(r#" InResponseTo="{}""#, c14n_attr(id)))
         .unwrap_or_default();
+    let issuer = c14n_text(entity_id);
+    let name_id = c14n_text(user_email);
+    let recipient = c14n_attr(acs_url);
+    let audience = c14n_text(audience);
 
     let assertion = format!(
-        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" Version="2.0"
-                  ID="{assertion_id}"
-                  IssueInstant="{issue_instant}">
-    <saml:Issuer>{entity_id}</saml:Issuer>
+        r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{assertion_id}" IssueInstant="{issue_instant}" Version="2.0">
+    <saml:Issuer>{issuer}</saml:Issuer>
     <saml:Subject>
-      <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{user_email}</saml:NameID>
+      <saml:NameID Format="{NAME_ID_FORMAT}">{name_id}</saml:NameID>
       <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-        <saml:SubjectConfirmationData NotOnOrAfter="{not_on_or_after}"
-                                      Recipient="{acs_url}"{in_response_to}/>
+        <saml:SubjectConfirmationData{in_response_to} NotOnOrAfter="{not_on_or_after}" Recipient="{recipient}"></saml:SubjectConfirmationData>
       </saml:SubjectConfirmation>
     </saml:Subject>
     <saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{not_on_or_after}">
@@ -89,8 +195,7 @@ fn build_saml_response_parts(
         <saml:Audience>{audience}</saml:Audience>
       </saml:AudienceRestriction>
     </saml:Conditions>
-    <saml:AuthnStatement AuthnInstant="{issue_instant}"
-                         SessionNotOnOrAfter="{session_not_on_or_after}">
+    <saml:AuthnStatement AuthnInstant="{issue_instant}" SessionNotOnOrAfter="{session_not_on_or_after}">
       <saml:AuthnContext>
         <saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef>
       </saml:AuthnContext>
@@ -98,21 +203,7 @@ fn build_saml_response_parts(
   </saml:Assertion>"#
     );
 
-    let full = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
-                xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
-                ID="{response_id}"
-                Version="2.0"
-                IssueInstant="{issue_instant}"
-                Destination="{acs_url}"{in_response_to}>
-  <saml:Issuer>{entity_id}</saml:Issuer>
-  <samlp:Status>
-    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
-  </samlp:Status>
-  {assertion}
-</samlp:Response>"#
-    );
+    let full = wrap_response(entity_id, acs_url, request_id, &issue_instant, &assertion);
 
     (full, assertion, assertion_id)
 }
@@ -226,18 +317,19 @@ pub fn build_signed_saml_response(
         BASE64.encode(hasher.finalize())
     };
 
-    // Build SignedInfo (canonical form for signing)
-    let reference_uri = format!("#{assertion_id}");
+    // Build SignedInfo, in the exclusive-c14n form the SP verifies the
+    // signature over (explicit end tags, no self-closing elements).
+    let reference_uri = c14n_attr(&format!("#{assertion_id}"));
     let signed_info = format!(
         r##"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
-      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
-      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
+      <ds:CanonicalizationMethod Algorithm="{CANONICALIZATION}"></ds:CanonicalizationMethod>
+      <ds:SignatureMethod Algorithm="{SIGNATURE_METHOD}"></ds:SignatureMethod>
       <ds:Reference URI="{reference_uri}">
         <ds:Transforms>
-          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
-          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform>
+          <ds:Transform Algorithm="{CANONICALIZATION}"></ds:Transform>
         </ds:Transforms>
-        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>
         <ds:DigestValue>{digest_value}</ds:DigestValue>
       </ds:Reference>
     </ds:SignedInfo>"##
@@ -288,27 +380,13 @@ pub fn build_signed_saml_response(
     );
 
     // Build the full response with the signed assertion
-    let response_id = format!("_resp_{}", Uuid::new_v4());
-    let now = Utc::now();
-    let issue_instant = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let in_response_to = request_id
-        .map(|id| format!(r#" InResponseTo="{id}""#))
-        .unwrap_or_default();
-
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
-                xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
-                ID="{response_id}"
-                Version="2.0"
-                IssueInstant="{issue_instant}"
-                Destination="{acs_url}"{in_response_to}>
-  <saml:Issuer>{entity_id}</saml:Issuer>
-  <samlp:Status>
-    <samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/>
-  </samlp:Status>
-  {signed_assertion}
-</samlp:Response>"#
+    let issue_instant = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    Ok(wrap_response(
+        entity_id,
+        acs_url,
+        request_id,
+        &issue_instant,
+        &signed_assertion,
     ))
 }
 
@@ -936,5 +1014,263 @@ mod tests {
     fn parse_authn_request_invalid_base64_returns_error() {
         let result = parse_authn_request("!!!not-base64!!!");
         assert!(result.is_err());
+    }
+
+    // -- Canonical form and escaping --
+
+    /// A minimal Exclusive XML Canonicalization (without comments) of one
+    /// element subtree: namespace declarations rendered where first visibly
+    /// used, attributes in canonical order, explicit end tags, c14n
+    /// escaping. Enough to check that what Chalk digests and signs is what a
+    /// Service Provider recomputes, which is the property that matters.
+    fn exc_c14n(xml: &str) -> String {
+        use quick_xml::events::{BytesStart, Event};
+        use quick_xml::reader::Reader;
+        use quick_xml::XmlVersion;
+
+        fn split(qname: &str) -> (&str, &str) {
+            qname.split_once(':').unwrap_or(("", qname))
+        }
+        fn lookup(scopes: &[Vec<(String, String)>], prefix: &str) -> Option<String> {
+            scopes
+                .iter()
+                .rev()
+                .flat_map(|s| s.iter().rev())
+                .find(|(p, _)| p == prefix)
+                .map(|(_, u)| u.clone())
+        }
+        fn open(
+            e: &BytesStart,
+            declared: &mut Vec<Vec<(String, String)>>,
+            rendered: &mut Vec<Vec<(String, String)>>,
+            out: &mut String,
+        ) -> String {
+            let name = e.name().as_ref().to_string();
+            let mut decls = Vec::new();
+            let mut attrs = Vec::new();
+            for a in e.attributes() {
+                let a = a.unwrap();
+                let key = a.key.as_ref().to_string();
+                let value = a
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .unwrap()
+                    .into_owned();
+                if key == "xmlns" {
+                    decls.push((String::new(), value));
+                } else if let Some(p) = key.strip_prefix("xmlns:") {
+                    decls.push((p.to_string(), value));
+                } else {
+                    attrs.push((key, value));
+                }
+            }
+            declared.push(decls);
+            let mut used = vec![split(&name).0.to_string()];
+            used.extend(
+                attrs
+                    .iter()
+                    .filter(|(k, _)| k.contains(':'))
+                    .map(|(k, _)| split(k).0.to_string()),
+            );
+            let mut ns: Vec<(String, String)> = Vec::new();
+            for prefix in used {
+                let Some(uri) = lookup(declared, &prefix) else {
+                    continue;
+                };
+                let already = lookup(rendered, &prefix).as_deref() == Some(uri.as_str());
+                if !already && !ns.iter().any(|(p, _)| *p == prefix) {
+                    ns.push((prefix, uri));
+                }
+            }
+            ns.sort();
+            let mut keyed: Vec<((String, String), String, String)> = attrs
+                .into_iter()
+                .map(|(k, v)| {
+                    let (prefix, local) = split(&k);
+                    let uri = if prefix.is_empty() {
+                        String::new()
+                    } else {
+                        lookup(declared, prefix).unwrap_or_default()
+                    };
+                    ((uri, local.to_string()), k.clone(), v)
+                })
+                .collect();
+            keyed.sort();
+            out.push('<');
+            out.push_str(&name);
+            for (prefix, uri) in &ns {
+                let attr = if prefix.is_empty() {
+                    "xmlns".to_string()
+                } else {
+                    format!("xmlns:{prefix}")
+                };
+                out.push_str(&format!(" {attr}=\"{}\"", c14n_attr(uri)));
+            }
+            for (_, k, v) in keyed {
+                out.push_str(&format!(" {k}=\"{}\"", c14n_attr(&v)));
+            }
+            out.push('>');
+            rendered.push(ns);
+            name
+        }
+
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+        let mut out = String::new();
+        let mut declared: Vec<Vec<(String, String)>> = Vec::new();
+        let mut rendered: Vec<Vec<(String, String)>> = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(e) => {
+                    open(&e, &mut declared, &mut rendered, &mut out);
+                }
+                Event::Empty(e) => {
+                    let name = open(&e, &mut declared, &mut rendered, &mut out);
+                    out.push_str(&format!("</{name}>"));
+                    declared.pop();
+                    rendered.pop();
+                }
+                Event::End(e) => {
+                    out.push_str(&format!("</{}>", e.name().as_ref()));
+                    declared.pop();
+                    rendered.pop();
+                }
+                Event::Text(t) => out.push_str(&c14n_text(&t.xml_content(XmlVersion::Implicit1_0))),
+                Event::GeneralRef(r) => {
+                    let resolved = match r.resolve_char_ref().unwrap() {
+                        Some(c) => c.to_string(),
+                        None => match &*r {
+                            "amp" => "&".to_string(),
+                            "lt" => "<".to_string(),
+                            "gt" => ">".to_string(),
+                            "quot" => "\"".to_string(),
+                            "apos" => "'".to_string(),
+                            other => panic!("unknown entity {other}"),
+                        },
+                    };
+                    out.push_str(&c14n_text(&resolved));
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The canonicalizer above must itself behave like c14n, or the fixed-
+    /// point checks below prove nothing.
+    #[test]
+    fn the_test_canonicalizer_reorders_expands_and_escapes() {
+        let pretty = "<a:x xmlns:a=\"urn:a\" xmlns:b=\"urn:unused\" zz=\"1\"\n     id=\"q&quot;&gt;\"><a:y/>t&amp;&gt;</a:x>";
+        assert_eq!(
+            exc_c14n(pretty),
+            "<a:x xmlns:a=\"urn:a\" id=\"q&quot;>\" zz=\"1\"><a:y></a:y>t&amp;&gt;</a:x>"
+        );
+    }
+
+    fn element<'a>(xml: &'a str, open: &str, close: &str) -> &'a str {
+        let start = xml.find(open).expect(open);
+        let end = xml[start..].find(close).expect(close) + start + close.len();
+        &xml[start..end]
+    }
+
+    /// What a Service Provider verifies: the assertion minus its Signature,
+    /// canonicalized, must be the bytes digested; SignedInfo, canonicalized,
+    /// must be the bytes signed. Both are now c14n fixed points. The old
+    /// pretty-printed assertion (attributes on separate lines, self-closing
+    /// tags) and SignedInfo were not, so no conforming SP could verify them.
+    fn signed_bytes_are_canonical(xml: &str) -> bool {
+        let assertion = element(xml, "<saml:Assertion", "</saml:Assertion>");
+        let sig = element(assertion, "<ds:Signature", "</ds:Signature>");
+        let digested = assertion.replacen(sig, "", 1);
+        let signed_info = element(xml, "<ds:SignedInfo", "</ds:SignedInfo>");
+        exc_c14n(&digested) == digested && exc_c14n(signed_info) == signed_info
+    }
+
+    #[test]
+    fn conforms_to_tla_saml_sso() {
+        let spec = chalk_formal::Spec::load("SamlSso");
+        spec.assert_int("AssertionValidityMinutes", ASSERTION_VALIDITY_MINUTES);
+        spec.assert_value("NameIdFormat", NAME_ID_FORMAT);
+        spec.assert_value("SignatureMethod", SIGNATURE_METHOD);
+        spec.assert_value("Canonicalization", CANONICALIZATION);
+        let printable = (0x20u8..0x7f).map(char::from);
+        spec.assert_strings(
+            "EscapedInText",
+            printable
+                .clone()
+                .filter(|c| c14n_text(&c.to_string()) != c.to_string())
+                .map(String::from),
+        );
+        spec.assert_strings(
+            "EscapedInAttributes",
+            printable
+                .filter(|c| c14n_attr(&c.to_string()) != c.to_string())
+                .map(String::from),
+        );
+        let (key, cert) = generate_test_key_and_cert();
+        let xml = build_signed_saml_response(
+            "o'brien&co@example.com",
+            "https://idp.example.com",
+            "https://sp.example.com/acs?a=1&b=2",
+            "https://sp.example.com",
+            Some("_req \"1\" <x>"),
+            &key,
+            &cert,
+        )
+        .unwrap();
+        spec.assert_value("SignedFormIsCanonical", signed_bytes_are_canonical(&xml));
+    }
+
+    #[test]
+    fn the_unsigned_assertion_is_canonical_too() {
+        let xml = build_saml_response("a@b.c", "https://idp", "https://sp/acs", "sp", Some("r1"));
+        let assertion = element(&xml, "<saml:Assertion", "</saml:Assertion>");
+        assert_eq!(exc_c14n(assertion), assertion);
+    }
+
+    /// `InResponseTo` comes from the login form, which the browser controls.
+    /// Unescaped, a quote closed the attribute and the rest was parsed as
+    /// elements inside an assertion the IdP then signed.
+    #[test]
+    fn attacker_values_cannot_inject_markup() {
+        use quick_xml::events::Event;
+        use quick_xml::reader::Reader;
+        use quick_xml::XmlVersion;
+
+        let evil = r#"x"/><saml:Attribute Name="role"><saml:AttributeValue>admin</saml:AttributeValue></saml:Attribute><z a=""#;
+        let email = "a<b>&\"c\"@example.com";
+        let xml = build_saml_response(email, "https://idp", "https://sp/acs", "sp", Some(evil));
+        let mut reader = Reader::from_str(&xml);
+        let mut in_response_to = Vec::new();
+        let mut names = Vec::new();
+        loop {
+            match reader
+                .read_event()
+                .expect("the response must stay well-formed")
+            {
+                Event::Start(e) | Event::Empty(e) => {
+                    names.push(e.name().as_ref().to_string());
+                    for a in e.attributes() {
+                        let a = a.unwrap();
+                        if a.key.as_ref() == "InResponseTo" {
+                            in_response_to.push(
+                                a.normalized_value(XmlVersion::Implicit1_0)
+                                    .unwrap()
+                                    .into_owned(),
+                            );
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(!names.iter().any(|n| n == "saml:Attribute"), "{names:?}");
+        assert_eq!(
+            in_response_to,
+            [evil, evil],
+            "Response and SubjectConfirmationData"
+        );
+        assert!(xml.contains("a&lt;b&gt;&amp;\"c\"@example.com"));
     }
 }

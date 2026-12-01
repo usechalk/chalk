@@ -47,6 +47,68 @@ str_enum! {
 }
 
 str_enum! {
+    /// A lifecycle move the device page's buttons make, as opposed to the
+    /// edit form, which may set any status by hand.
+    ///
+    /// Each action names the statuses it may start from. The move is applied
+    /// as a compare-and-set ([`AssetPatch::require_status`]), so a stale tab,
+    /// a double-click or a second technician cannot, say, mark a *retired*
+    /// device found and put it back into service, or mark a lost device lost
+    /// twice and assess the replacement fee twice.
+    pub enum DeskAction {
+        OpenRepair => "open_repair",
+        CloseRepair => "close_repair",
+        MarkLost => "mark_lost",
+        MarkFound => "mark_found",
+    }
+}
+
+impl DeskAction {
+    /// The statuses this action may start from.
+    pub fn from_statuses(self) -> &'static [AssetStatus] {
+        use AssetStatus as S;
+        match self {
+            // A retired, deprovisioned or lost device is not repaired back
+            // into service by opening a repair on it.
+            DeskAction::OpenRepair => &[S::Active, S::Storage],
+            DeskAction::CloseRepair => &[S::Repair],
+            DeskAction::MarkLost => &[
+                S::Active,
+                S::Repair,
+                S::Storage,
+                S::Retired,
+                S::Deprovisioned,
+            ],
+            DeskAction::MarkFound => &[S::Lost],
+        }
+    }
+
+    /// The status the action leaves the device in.
+    pub fn to_status(self) -> AssetStatus {
+        match self {
+            DeskAction::OpenRepair => AssetStatus::Repair,
+            DeskAction::CloseRepair | DeskAction::MarkFound => AssetStatus::Active,
+            DeskAction::MarkLost => AssetStatus::Lost,
+        }
+    }
+
+    /// Whether the action may start from `status`.
+    pub fn allowed_from(self, status: AssetStatus) -> bool {
+        self.from_statuses().contains(&status)
+    }
+
+    /// The compare-and-set patch that performs this move: the new status,
+    /// guarded by the statuses the move may start from.
+    pub fn patch(self) -> AssetPatch {
+        AssetPatch {
+            status: Some(self.to_status()),
+            require_status: self.from_statuses().to_vec(),
+            ..AssetPatch::default()
+        }
+    }
+}
+
+str_enum! {
     /// Where the row came from. Governs which fields a sync may overwrite.
     pub enum AssetSource {
         Google => "google",
@@ -274,6 +336,16 @@ pub struct AssetPatch {
     pub po_number: Patch<String>,
     pub location: Patch<String>,
     pub notes: Patch<String>,
+
+    /// Compare-and-set guard, not a column: when non-empty, the update
+    /// applies only if the row's *current* status is one of these. Otherwise
+    /// nothing is written and the update reports `false`, exactly as for a
+    /// missing row — so `apply_patch_with_event` writes no event either.
+    ///
+    /// Checked inside the `UPDATE`'s own `WHERE`, so the read and the write
+    /// are one statement and two racing requests cannot both pass it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub require_status: Vec<AssetStatus>,
 }
 
 /// Push one nullable column into the change list if it is not `Unchanged`.
@@ -378,6 +450,31 @@ impl AssetPatch {
     pub fn is_empty(&self) -> bool {
         self.changes().is_empty()
     }
+
+    /// The `WHERE` suffix for [`require_status`](Self::require_status):
+    /// `" AND status IN ('repair', 'active')"`, or `""` with no guard.
+    ///
+    /// Interpolated rather than bound because every part is a closed enum's
+    /// literal — the same reasoning as [`AssetFilter::order_by_sql`] — and it
+    /// lives here so SQLite and Postgres cannot disagree about the guard.
+    pub fn status_guard_sql(&self) -> String {
+        if self.require_status.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = self
+            .require_status
+            .iter()
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect();
+        format!(" AND status IN ({})", list.join(", "))
+    }
+
+    /// Whether a row currently in `status` passes the guard. The in-memory
+    /// twin of [`status_guard_sql`](Self::status_guard_sql), for test doubles
+    /// and for handlers that want to explain a refusal before trying.
+    pub fn guard_admits(&self, status: AssetStatus) -> bool {
+        self.require_status.is_empty() || self.require_status.contains(&status)
+    }
 }
 
 str_enum! {
@@ -439,6 +536,14 @@ pub struct AssetFilter {
     /// This flag is the explicit per-user grant that widens the boundary to
     /// include it (GP-2 `include_unscoped`). Meaningless without the IN-list.
     pub include_unscoped_school: bool,
+    /// Only devices with no school recorded (`school_org_sourced_id IS
+    /// NULL`): the reports page's "No school" row, so its link opens the
+    /// devices it counted rather than the whole inventory.
+    ///
+    /// ANDed with the boundary above like every other field, so a scoped
+    /// principal without the unassigned-pool grant matches nothing — the
+    /// pool is not theirs to see — and one with it sees the pool.
+    pub no_school: bool,
     pub assigned_user_sourced_id: Option<String>,
     /// Matches devices at or below this OU path.
     pub org_unit_path_prefix: Option<String>,
@@ -451,6 +556,16 @@ pub struct AssetFilter {
     /// Only devices whose `warranty_expires` is strictly before this date —
     /// the warranty runway report's counting filter (GP-3).
     pub warranty_before: Option<NaiveDate>,
+    /// Only devices whose `aue_date` is on or after this date. With
+    /// `aue_before` it is one runway band, `[from, before)`, so a band's link
+    /// opens exactly the devices the band counted rather than everything
+    /// expiring before its upper edge.
+    pub aue_from: Option<NaiveDate>,
+    /// The same lower bound over `warranty_expires`.
+    pub warranty_from: Option<NaiveDate>,
+    /// Only devices with no `aue_date` recorded: the reports page's "No
+    /// expiry recorded" row.
+    pub aue_unknown: bool,
     /// Case-insensitive substring over asset tag, serial, annotated user and
     /// annotated asset id.
     pub search: Option<String>,
@@ -649,6 +764,19 @@ pub struct AssetEventFilter {
     /// denormalising a school onto every event row, freezing a value that the
     /// roster sync legitimately changes.
     pub school_org_sourced_id: Option<String>,
+    /// Events belonging to devices currently at any of these schools: a
+    /// scoped console principal's site boundary (GP-2), the event log's twin
+    /// of [`AssetFilter::school_org_sourced_ids`].
+    ///
+    /// An IN-list rather than the single school above, so a principal granted
+    /// three schools reads all three at once instead of one at a time. ANDed
+    /// with the single-school filter, so an operator's pick narrows within
+    /// the boundary and never widens past it. Empty means no restriction.
+    pub school_org_sourced_ids: Vec<String>,
+    /// With the IN-list above: also match devices whose school is NULL (the
+    /// unassigned pool), per the principal's `include_unscoped` grant.
+    /// Meaningless without the IN-list.
+    pub include_unscoped_school: bool,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
 }
@@ -916,6 +1044,50 @@ mod tests {
         let mut row = AssetRow::bare(Asset::new("a"));
         row.assigned_given_name = Some("John".into());
         assert_eq!(row.assigned_display_name().as_deref(), Some("John"));
+    }
+
+    #[test]
+    fn conforms_to_tla_device_service_lifecycle() {
+        let spec = chalk_formal::Spec::load("DeviceServiceLifecycle");
+        spec.assert_strings("Statuses", AssetStatus::ALL.iter().map(|s| s.as_str()));
+        spec.assert_strings("DeskActions", DeskAction::ALL.iter().map(|a| a.as_str()));
+        for (def, action) in [
+            ("OpenRepairFrom", DeskAction::OpenRepair),
+            ("CloseRepairFrom", DeskAction::CloseRepair),
+            ("MarkLostFrom", DeskAction::MarkLost),
+            ("MarkFoundFrom", DeskAction::MarkFound),
+        ] {
+            spec.assert_predicate(
+                def,
+                AssetStatus::ALL.iter().copied(),
+                |s| s.as_str(),
+                |s| action.allowed_from(*s),
+            );
+        }
+        spec.assert_mapping(
+            "Target",
+            DeskAction::ALL.iter().copied(),
+            |a| a.as_str(),
+            |a| a.to_status().as_str(),
+        );
+    }
+
+    #[test]
+    fn a_desk_action_patch_is_a_compare_and_set_on_its_from_statuses() {
+        let p = DeskAction::MarkFound.patch();
+        assert_eq!(p.status, Some(AssetStatus::Active));
+        assert_eq!(p.status_guard_sql(), " AND status IN ('lost')");
+        assert!(p.guard_admits(AssetStatus::Lost));
+        assert!(!p.guard_admits(AssetStatus::Retired));
+        assert_eq!(
+            DeskAction::OpenRepair.patch().status_guard_sql(),
+            " AND status IN ('active', 'storage')"
+        );
+        let unguarded = AssetPatch::default();
+        assert_eq!(unguarded.status_guard_sql(), "");
+        assert!(unguarded.guard_admits(AssetStatus::Retired));
+        // The guard is not a column: it never appears in the SET list.
+        assert!(!p.changes().iter().any(|(c, _)| *c == "require_status"));
     }
 
     #[test]

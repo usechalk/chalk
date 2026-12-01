@@ -45,11 +45,11 @@ use crate::error::{ChalkError, Result};
 /// fields.
 pub struct SealingConfigRepo {
     inner: Arc<dyn TenantConfigRepo>,
-    master_key: [u8; 32],
+    master_key: [u8; crypto::KEY_BYTES],
 }
 
 impl SealingConfigRepo {
-    pub fn new(inner: Arc<dyn TenantConfigRepo>, master_key: [u8; 32]) -> Self {
+    pub fn new(inner: Arc<dyn TenantConfigRepo>, master_key: [u8; crypto::KEY_BYTES]) -> Self {
         Self { inner, master_key }
     }
 
@@ -59,15 +59,16 @@ impl SealingConfigRepo {
     /// The length is checked rather than truncated. A short or padded file is
     /// almost always the wrong file, and silently accepting it would encrypt
     /// every secret under a key nobody can reproduce.
-    pub fn load_key(path: &std::path::Path) -> Result<[u8; 32]> {
+    pub fn load_key(path: &std::path::Path) -> Result<[u8; crypto::KEY_BYTES]> {
         let bytes = std::fs::read(path).map_err(|e| {
             ChalkError::Crypto(format!("could not read master key {}: {e}", path.display()))
         })?;
         bytes.as_slice().try_into().map_err(|_| {
             ChalkError::Crypto(format!(
-                "master key {} is {} bytes, expected exactly 32",
+                "master key {} is {} bytes, expected exactly {}",
                 path.display(),
-                bytes.len()
+                bytes.len(),
+                crypto::KEY_BYTES
             ))
         })
     }
@@ -86,8 +87,8 @@ impl SealingConfigRepo {
     fn unseal(&self, sealed: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
         match sealed {
             None => Ok(None),
-            // Mirrors the seal rule. A real ciphertext is always at least 28
-            // bytes (12-byte nonce + 16-byte GCM tag), so an empty cell can
+            // Mirrors the seal rule. A real ciphertext is always at least
+            // `crypto::MIN_SEALED_BYTES` (nonce + GCM tag), so an empty cell can
             // only come from hand-written SQL or a migration bug — treat it as
             // unset rather than failing a whole config read over it.
             Some(bytes) if bytes.is_empty() => Ok(None),

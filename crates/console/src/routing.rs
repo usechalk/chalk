@@ -29,6 +29,16 @@ struct Flash {
     message: String,
 }
 
+/// The only messages this page's own redirects carry; see
+/// [`crate::canned::known_message`].
+const OK_MESSAGES: &[&str] = &["Rule added.", "Rule deleted."];
+const ERR_MESSAGES: &[&str] = &[
+    "Choose an active technician.",
+    "Give the rule a category or a school (or type \"any\" as the category for a catch-all).",
+    "That could not be saved.",
+    "That could not be deleted.",
+];
+
 #[derive(Template, askama_web::WebTemplate)]
 #[template(path = "settings/routing_rules.html")]
 struct RoutingTemplate {
@@ -104,14 +114,13 @@ pub async fn page(
         })
         .collect();
 
-    let flash = flash_q
-        .ok
+    let flash = crate::canned::known_message(flash_q.ok, OK_MESSAGES)
         .map(|m| Flash {
             kind: "success".to_string(),
             message: m,
         })
         .or_else(|| {
-            flash_q.err.map(|m| Flash {
+            crate::canned::known_message(flash_q.err, ERR_MESSAGES).map(|m| Flash {
                 kind: "warning".to_string(),
                 message: m,
             })
@@ -175,8 +184,9 @@ pub async fn create(
     }
     let rule = RoutingRule {
         id: uuid::Uuid::new_v4().to_string(),
-        category: (!category.is_empty() && !category.eq_ignore_ascii_case("any"))
-            .then(|| category.to_lowercase()),
+        category: (!category.is_empty()
+            && !category.eq_ignore_ascii_case(chalk_core::models::routing::CATCH_ALL_CATEGORY))
+        .then(|| category.to_lowercase()),
         school_org_sourced_id: (!school.is_empty()).then(|| school.to_string()),
         assignee_console_user_id: technician.to_string(),
         created_at: chrono::Utc::now(),

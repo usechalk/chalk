@@ -22,7 +22,10 @@ use chalk_core::passwords::PasswordGenerator;
 use chrono::Utc;
 use serde::Deserialize;
 
-use crate::compat_common::extract_cookie;
+use crate::compat_common::{
+    audience_context, escape_html, extract_cookie, portal_session_user, role_name,
+    user_may_use_partner, PORTAL_COOKIE,
+};
 
 // -- Templates --
 
@@ -107,52 +110,22 @@ pub fn portal_router(state: Arc<crate::routes::IdpState>) -> Router {
         .with_state(state)
 }
 
-/// Validate the portal session cookie and return the session.
-/// On failure, returns a redirect to the login page.
+fn login_redirect() -> Response {
+    Redirect::temporary("/idp/login?redirect=/portal").into_response()
+}
+
+/// The signed-in person: a live, unexpired portal session whose account is
+/// still active and enabled. Anything else goes to the login page. (A
+/// session used to outlive the account it belonged to: a student disabled in
+/// the roster kept launching apps until the cookie expired.)
 async fn validate_portal_session(
     repo: &dyn ChalkRepository,
     headers: &axum::http::HeaderMap,
-) -> Result<chalk_core::models::sso::PortalSession, Response> {
-    let session_id = extract_cookie(headers, "chalk_portal")
-        .ok_or_else(|| Redirect::temporary("/idp/login?redirect=/portal").into_response())?;
-
-    let session = repo
-        .get_portal_session(&session_id)
-        .await
-        .map_err(|_| Redirect::temporary("/idp/login?redirect=/portal").into_response())?
-        .ok_or_else(|| Redirect::temporary("/idp/login?redirect=/portal").into_response())?;
-
-    if session.expires_at <= Utc::now() {
-        return Err(Redirect::temporary("/idp/login?redirect=/portal").into_response());
+) -> Result<chalk_core::models::user::User, Response> {
+    match portal_session_user(repo, headers, Utc::now()).await {
+        Ok(Some(user)) => Ok(user),
+        _ => Err(login_redirect()),
     }
-
-    Ok(session)
-}
-
-/// Compute the audience context — the allowed class and org (school) ids — for
-/// a user. Used to scope SSO partner tiles whose `audience` is restricted (i.e.
-/// marketplace apps installed for specific sections/schools) to the users who
-/// are actually covered. Classes come from the user's active enrollments; orgs
-/// from the user record plus the schools of those enrollments. A partner with
-/// no audience restriction is unaffected by this (it's visible to all roles).
-async fn audience_context(
-    repo: &dyn ChalkRepository,
-    user: &chalk_core::models::user::User,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut orgs = user.orgs.clone();
-    let grades = user.grades.clone();
-    let mut classes = Vec::new();
-    if let Ok(enrollments) = repo.list_enrollments_for_user(&user.sourced_id).await {
-        for e in enrollments {
-            if e.status == Status::Active {
-                classes.push(e.class);
-                if !orgs.contains(&e.school) {
-                    orgs.push(e.school);
-                }
-            }
-        }
-    }
-    (classes, orgs, grades)
 }
 
 // -- Handlers --
@@ -161,19 +134,14 @@ async fn portal_home(
     State(state): State<Arc<crate::routes::IdpState>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let session = match validate_portal_session(state.repo.as_ref(), &headers).await {
-        Ok(s) => s,
+    let user = match validate_portal_session(state.repo.as_ref(), &headers).await {
+        Ok(u) => u,
         Err(redirect) => return redirect,
     };
 
-    let user = match state.repo.get_user(&session.user_sourced_id).await {
-        Ok(Some(u)) => u,
-        _ => return Redirect::temporary("/idp/login?redirect=/portal").into_response(),
-    };
+    let role_str = role_name(&user.role);
 
-    let role_str = format!("{:?}", user.role).to_lowercase();
-
-    let (user_classes, user_orgs, user_grades) = audience_context(state.repo.as_ref(), &user).await;
+    let ctx = audience_context(state.repo.as_ref(), &user).await;
     let partners: Vec<SsoPartner> = state
         .repo
         .list_sso_partners_for_role(&role_str)
@@ -183,7 +151,7 @@ async fn portal_home(
         // Hide audience-scoped apps (marketplace installs limited to specific
         // sections/schools/grades) from users outside that scope. Apps with no
         // audience restriction stay visible to everyone in an allowed role.
-        .filter(|p| p.is_within_audience(&user_classes, &user_orgs, &user_grades))
+        .filter(|p| p.admits(&role_str, &ctx.classes, &ctx.orgs, &ctx.grades))
         .collect();
 
     let template = PortalTemplate {
@@ -200,15 +168,9 @@ async fn portal_launch(
     Path(partner_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let session = match validate_portal_session(state.repo.as_ref(), &headers).await {
-        Ok(s) => s,
+    let user = match validate_portal_session(state.repo.as_ref(), &headers).await {
+        Ok(u) => u,
         Err(redirect) => return redirect,
-    };
-
-    let user = match state.repo.get_user(&session.user_sourced_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => return error_html("User not found"),
-        Err(e) => return error_html(&format!("User lookup failed: {e}")),
     };
 
     // Look up the partner from the database
@@ -219,16 +181,10 @@ async fn portal_launch(
         Err(e) => return error_html(&format!("Partner lookup failed: {e}")),
     };
 
-    // Check role access
-    let role_str = format!("{:?}", user.role).to_lowercase();
-    if !partner.is_accessible_by_role(&role_str) {
-        return error_html("You do not have access to this application");
-    }
-
-    // Enforce audience scope at launch too (not just tile visibility), so an
-    // out-of-scope user can't reach an app by guessing its launch URL.
-    let (user_classes, user_orgs, user_grades) = audience_context(state.repo.as_ref(), &user).await;
-    if !partner.is_within_audience(&user_classes, &user_orgs, &user_grades) {
+    // Role and audience scope, enforced at launch too (not just tile
+    // visibility), so an out-of-scope user can't reach an app by guessing
+    // its launch URL.
+    if !user_may_use_partner(state.repo.as_ref(), &user, &partner).await {
         return error_html("You do not have access to this application");
     }
 
@@ -384,13 +340,7 @@ async fn validate_teacher_session(
     repo: &dyn ChalkRepository,
     headers: &axum::http::HeaderMap,
 ) -> Result<chalk_core::models::user::User, Response> {
-    let session = validate_portal_session(repo, headers).await?;
-
-    let user = repo
-        .get_user(&session.user_sourced_id)
-        .await
-        .map_err(|_| Redirect::temporary("/idp/login?redirect=/portal").into_response())?
-        .ok_or_else(|| Redirect::temporary("/idp/login?redirect=/portal").into_response())?;
+    let user = validate_portal_session(repo, headers).await?;
 
     if user.role != RoleType::Teacher {
         return Err(error_html("Only teachers can access My Classes"));
@@ -685,7 +635,7 @@ async fn generate_badge(
 
     match state.repo.create_badge(&badge).await {
         Ok(_) => {
-            let qr_data = format!("chalk-badge:{}", badge_token);
+            let qr_data = crate::qr::badge_qr_payload(&badge_token);
             match crate::qr::generate_qr_png(&qr_data) {
                 Ok(png) => {
                     // Audit log
@@ -724,13 +674,13 @@ async fn portal_logout(
     headers: axum::http::HeaderMap,
 ) -> Response {
     // Delete the portal session from the database if present
-    if let Some(session_id) = extract_cookie(&headers, "chalk_portal") {
+    if let Some(session_id) = extract_cookie(&headers, PORTAL_COOKIE) {
         let _ = state.repo.delete_portal_session(&session_id).await;
     }
 
     // Clear the cookie and redirect to login
     let header_value = clear_cookie(
-        "chalk_portal",
+        PORTAL_COOKIE,
         &CookieAttrs {
             same_site: SameSite::Lax,
             http_only: true,
@@ -747,12 +697,7 @@ async fn portal_logout(
 }
 
 fn error_html(message: &str) -> Response {
-    let escaped = message
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;");
+    let escaped = escape_html(message);
     Html(format!(
         r#"<!DOCTYPE html><html><head><title>Error</title>
         <style>body{{font-family:sans-serif;max-width:500px;margin:80px auto;text-align:center;}}
@@ -836,6 +781,7 @@ mod tests {
             partners: Vec::new(),
             signing_key: None,
             signing_cert: None,
+            throttle: crate::auth::LoginThrottle::new(),
         })
     }
 
@@ -2234,6 +2180,7 @@ mod tests {
             partners: Vec::new(),
             signing_key: None,
             signing_cert: None,
+            throttle: crate::auth::LoginThrottle::new(),
         });
         let app = test_app(state);
 
@@ -2316,5 +2263,83 @@ mod tests {
         assert!(body_str.contains("alert(&#x27;xss&#x27;)"));
         assert!(body_str.contains("&amp;"));
         assert!(body_str.contains("&quot;more&quot;"));
+    }
+
+    /// A session outlived the account it belonged to: a student disabled in
+    /// the roster kept seeing the portal and launching apps (and a disabled
+    /// teacher kept resetting passwords) until the cookie expired.
+    #[tokio::test]
+    async fn a_disabled_accounts_session_no_longer_works() {
+        let repo = test_repo().await;
+        let mut user = insert_test_user(&repo).await;
+        insert_test_partner(&repo).await;
+        let session_id = insert_portal_session(&repo, "user-1").await;
+        user.enabled_user = false;
+        repo.upsert_user(&user).await.unwrap();
+        let state = test_state(repo);
+        for uri in ["/", "/launch/partner-test"] {
+            let response = test_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("cookie", format!("chalk_portal={session_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT, "{uri}");
+            assert!(response.headers()["location"]
+                .to_str()
+                .unwrap()
+                .starts_with("/idp/login"));
+        }
+    }
+
+    /// The QR a teacher prints encodes the badge payload the QR login
+    /// accepts, and that payload signs the student in.
+    #[tokio::test]
+    async fn a_teacher_printed_badge_payload_authenticates_the_student() {
+        let repo = test_repo().await;
+        insert_teacher(&repo).await;
+        insert_class(&repo, "class-1", "Math 101").await;
+        insert_student(&repo, "student-1", "alice").await;
+        insert_enrollment(
+            &repo,
+            "enr-t1",
+            "teacher-1",
+            "class-1",
+            EnrollmentRole::Teacher,
+        )
+        .await;
+        insert_enrollment(
+            &repo,
+            "enr-s1",
+            "student-1",
+            "class-1",
+            EnrollmentRole::Student,
+        )
+        .await;
+        let session_id = insert_portal_session(&repo, "teacher-1").await;
+        let state = test_state(repo);
+        let response = test_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/my-classes/class-1/generate-badge/student-1")
+                    .header("cookie", format!("chalk_portal={session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let badges = state.repo.list_badges_for_user("student-1").await.unwrap();
+        assert_eq!(badges.len(), 1);
+        let payload = crate::qr::badge_qr_payload(&badges[0].badge_token);
+        let user = crate::auth::authenticate_qr_badge(state.repo.as_ref(), &payload)
+            .await
+            .expect("the printed payload must sign the student in");
+        assert_eq!(user.sourced_id, "student-1");
     }
 }

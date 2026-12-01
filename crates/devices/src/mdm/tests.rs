@@ -7,8 +7,9 @@ use super::*;
 
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
-use chalk_core::models::asset::AssetEventFilter;
+use chalk_core::models::asset::{AssetEventFilter, AssetFilter};
 use chalk_core::models::common::{RoleType, Status};
+use chalk_core::models::page::PageRequest;
 use chalk_core::models::user::User;
 use chrono::TimeZone;
 use std::sync::Mutex;
@@ -251,4 +252,125 @@ async fn a_dry_run_writes_nothing() {
         0,
         "not written"
     );
+}
+
+/// Regression (MdmFleetMerge, NoRunFailsOnItsOwnFleet): the engine indexed
+/// one `list_assets` call, which is clamped to 500 rows, so a device whose
+/// row sat past row 500 was "new" — and its insert hit the serial constraint
+/// and failed the whole sync.
+#[tokio::test]
+async fn a_fleet_larger_than_one_listing_is_indexed_whole() {
+    let repo = repo().await;
+    let total = chalk_core::models::page::MAX_PAGE_LIMIT as usize + 20;
+    for i in 0..total {
+        let mut a = Asset::new(format!("csv-{i:04}"));
+        a.serial_number = Some(format!("SER-{i:04}"));
+        a.source = AssetSource::Csv;
+        repo.create_asset(&a).await.unwrap();
+    }
+    // Every serial, so the device that matters lands past the first window
+    // whatever order the listing uses.
+    let devices = (0..total)
+        .map(|i| windows(&format!("int-{i}"), &format!("SER-{i:04}"), None))
+        .collect();
+    let connector = Arc::new(FakeConnector {
+        source: MdmSource::Intune,
+        devices: Mutex::new(devices),
+    });
+    let summary = engine(&repo, connector).run_sync(false).await.unwrap();
+    assert_eq!(summary.created, 0, "every device merged into its row");
+    assert_eq!(
+        repo.count_assets(&AssetFilter::default()).await.unwrap(),
+        total as i64
+    );
+}
+
+/// Regression (ExternalIdsStayWithTheirConsole): a Jamf device merging by
+/// serial into an Intune row overwrote Intune's id, so the two consoles
+/// rewrote each other's ids on every run.
+#[tokio::test]
+async fn a_console_never_takes_another_consoles_id() {
+    let repo = repo().await;
+    let mut intune_row = Asset::new("int-row");
+    intune_row.serial_number = Some("SER-100".into());
+    intune_row.source = AssetSource::Intune;
+    intune_row.external_id = Some("int-1".into());
+    repo.create_asset(&intune_row).await.unwrap();
+
+    let connector = Arc::new(FakeConnector {
+        source: MdmSource::Jamf,
+        devices: Mutex::new(vec![windows("jamf-7", "SER-100", None)]),
+    });
+    engine(&repo, connector).run_sync(false).await.unwrap();
+    let row = repo.get_asset("int-row").await.unwrap().unwrap();
+    assert_eq!(row.external_id.as_deref(), Some("int-1"));
+
+    // Its own console may still move it (a re-enrolled device gets a new id).
+    let connector = Arc::new(FakeConnector {
+        source: MdmSource::Intune,
+        devices: Mutex::new(vec![windows("int-2", "SER-100", None)]),
+    });
+    engine(&repo, connector).run_sync(false).await.unwrap();
+    let row = repo.get_asset("int-row").await.unwrap().unwrap();
+    assert_eq!(row.external_id.as_deref(), Some("int-2"));
+}
+
+/// The history must name the console that matched an MDM device, so the
+/// assignment event carries it.
+#[tokio::test]
+async fn an_mdm_match_event_names_its_console() {
+    let repo = repo().await;
+    let connector = Arc::new(FakeConnector {
+        source: MdmSource::Jamf,
+        devices: Mutex::new(vec![windows(
+            "jamf-1",
+            "SER-1",
+            Some("maya.chen@district.test"),
+        )]),
+    });
+    engine(&repo, connector).run_sync(false).await.unwrap();
+    let a = repo.get_asset_by_serial("SER-1").await.unwrap().unwrap();
+    let events = repo
+        .list_events(&AssetEventFilter::for_asset(&a.id), PageRequest::new(10, 0))
+        .await
+        .unwrap();
+    let assigned = events
+        .items
+        .iter()
+        .find(|e| e.event_type == AssetEventType::Assigned)
+        .expect("assigned");
+    let payload = assigned.payload.as_ref().unwrap();
+    assert_eq!(payload["source"], "jamf");
+    assert_eq!(payload["rule"], "annotated_user");
+}
+
+#[test]
+fn conforms_to_tla_mdm_fleet_merge() {
+    use chalk_formal::Value;
+    let spec = chalk_formal::Spec::load("MdmFleetMerge");
+    let all = [MdmSource::Intune, MdmSource::Jamf];
+    spec.assert_strings("Sources", all.iter().map(|s| s.as_str()));
+    spec.assert_mapping(
+        "AssetSourceOf",
+        all,
+        |s| s.as_str(),
+        |s| s.asset_source().as_str(),
+    );
+    spec.assert_value(
+        "ResolutionOrder",
+        Value::Tuple(RESOLUTION_ORDER.iter().map(|r| (*r).into()).collect()),
+    );
+    for s in all {
+        assert_eq!(MdmSource::parse(s.as_str()), Some(s));
+    }
+
+    // MayAdoptExternalId: into emptiness, or onto the console's own row.
+    let mut row = Asset::new("r");
+    assert!(may_adopt_external_id(MdmSource::Jamf, &row));
+    row.external_id = Some("int-1".into());
+    row.source = AssetSource::Intune;
+    assert!(!may_adopt_external_id(MdmSource::Jamf, &row));
+    assert!(may_adopt_external_id(MdmSource::Intune, &row));
+    row.source = AssetSource::Csv;
+    assert!(!may_adopt_external_id(MdmSource::Intune, &row));
 }

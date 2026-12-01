@@ -48,8 +48,14 @@ pub async fn receive(
     body: Bytes,
 ) -> Response {
     let config = &state.config.helpdesk.inbound;
-    let (Some(provider), Some(expected)) = (config.provider.as_deref(), config.secret.as_deref())
-    else {
+    // `enabled()` and not merely "both are Some": a secret configured as ""
+    // (or blank) would otherwise be matched by a request presenting no secret
+    // at all, opening the one route anybody on the internet can reach.
+    let (true, Some(provider), Some(expected)) = (
+        config.enabled(),
+        config.provider.as_deref(),
+        config.secret.as_deref(),
+    ) else {
         // Never configured. Not an error to report in detail — an unconfigured
         // endpoint should look the same as one that does not exist.
         return StatusCode::NOT_FOUND.into_response();
@@ -121,32 +127,41 @@ pub async fn receive(
         }),
     );
 
-    match ingestor.ingest(message).await {
-        Ok(Ingested::Raised(id)) | Ok(Ingested::Replied(id)) => {
-            store_attachments(&state, &id, attachments).await;
-            StatusCode::OK.into_response()
+    let result = ingestor.ingest(message).await;
+    match &result {
+        Ok(Ingested::Raised(id)) => store_attachments(&state, id, None, attachments).await,
+        // A reply's files belong to the reply, as they do when the requester
+        // replies through the portal. (They used to be filed with no comment,
+        // detached from the message they arrived with.)
+        Ok(Ingested::Replied(id, comment)) => {
+            store_attachments(&state, id, Some(*comment), attachments).await
         }
-        // Already handled. Emphatically a success — anything else and the
-        // provider retries forever.
         Ok(Ingested::AlreadySeen(id)) => {
             tracing::debug!("inbound message already ingested as ticket {id}");
-            StatusCode::OK.into_response()
         }
         Ok(Ingested::Dropped(reason)) => {
             tracing::info!("dropped an inbound message: {}", reason.as_str());
-            StatusCode::OK.into_response()
         }
-        Err(e) => {
-            // A write failed. This one *is* worth retrying.
-            tracing::error!("could not ingest an inbound message: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
+        Err(e) => tracing::error!("could not ingest an inbound message: {e}"),
+    }
+    ingest_status(&result).into_response()
+}
+
+/// What the provider is told about one ingest. Every decision — raised,
+/// replied, already seen, deliberately dropped — is a success: anything else
+/// and the provider retries forever. Only a failed write is a 5xx, because
+/// that is the one case a retry can fix.
+fn ingest_status(result: &chalk_core::error::Result<Ingested>) -> StatusCode {
+    match result {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
 async fn store_attachments(
     state: &Arc<AppState>,
     ticket_id: &str,
+    comment_id: Option<i64>,
     attachments: Vec<chalk_core::inbound_email::InboundAttachment>,
 ) {
     if attachments.is_empty() {
@@ -163,7 +178,7 @@ async fn store_attachments(
             bytes: a.bytes,
         })
         .collect();
-    crate::ticket_files::store_all(state, ticket_id, None, files).await;
+    crate::ticket_files::store_all(state, ticket_id, comment_id, files).await;
 }
 
 /// Compare two secrets without leaking their length or contents through timing.

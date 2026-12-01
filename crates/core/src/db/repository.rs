@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::error::Result;
-use crate::webhooks::models::{DeliveryStatus, WebhookDelivery, WebhookEndpoint};
+use crate::webhooks::models::{DeliveryOutcome, DeliveryStatus, WebhookDelivery, WebhookEndpoint};
 
 use crate::models::{
     academic_session::AcademicSession,
@@ -205,6 +205,21 @@ pub trait AdminAuditRepository: Send + Sync {
 pub trait PasswordRepository: Send + Sync {
     async fn get_password_hash(&self, user_sourced_id: &str) -> Result<Option<String>>;
     async fn set_password_hash(&self, user_sourced_id: &str, hash: &str) -> Result<()>;
+    /// Set the hash only while the user has none (NULL or empty), in one
+    /// conditional write; returns whether it was written. Default-password
+    /// generators use this so a password the user chooses mid-run is not
+    /// overwritten by a decision made before they chose it. SQLite and
+    /// Postgres do it atomically; this default (for test doubles) is the
+    /// unguarded read-then-write it replaces.
+    async fn set_password_hash_if_absent(&self, user_sourced_id: &str, hash: &str) -> Result<bool> {
+        match self.get_password_hash(user_sourced_id).await? {
+            Some(existing) if !existing.is_empty() => Ok(false),
+            _ => {
+                self.set_password_hash(user_sourced_id, hash).await?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -220,6 +235,20 @@ pub trait WebhookEndpointRepository: Send + Sync {
     async fn list_webhook_endpoints(&self) -> Result<Vec<WebhookEndpoint>>;
     async fn list_webhook_endpoints_by_source(&self, source: &str) -> Result<Vec<WebhookEndpoint>>;
     async fn delete_webhook_endpoint(&self, id: &str) -> Result<bool>;
+    /// Edit a console-managed (`source = database`) endpoint in place.
+    /// Returns `false`, writing nothing, when the row is gone or is not
+    /// console-managed — unlike `upsert`, an edit racing a delete must not
+    /// resurrect the endpoint. The drivers do this in one guarded UPDATE;
+    /// the default (for test doubles) is a non-atomic read-then-upsert.
+    async fn update_webhook_endpoint(&self, endpoint: &WebhookEndpoint) -> Result<bool> {
+        match self.get_webhook_endpoint(&endpoint.id).await? {
+            Some(existing) if existing.source.is_ui_managed() => {
+                self.upsert_webhook_endpoint(endpoint).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 #[async_trait]
@@ -248,6 +277,42 @@ pub trait WebhookDeliveryRepository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>>;
     async fn list_deliveries_by_sync_run(&self, sync_run_id: i64) -> Result<Vec<WebhookDelivery>>;
+    /// Claim the next attempt of a due delivery: push `next_retry_at` to
+    /// `lease_until`, but only while the row is non-terminal, still has
+    /// `expected_attempts` attempts, and is due. Exactly one concurrent
+    /// worker gets `true`; if it dies mid-attempt the row is due again at
+    /// `lease_until`. The default (for test doubles) always grants.
+    async fn claim_delivery_attempt(
+        &self,
+        _id: i64,
+        _expected_attempts: i32,
+        _lease_until: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+    /// Record how an attempt ended in one write: status, response, next
+    /// retry, and (when `outcome.attempted`) one more attempt. Applies only
+    /// while the row is non-terminal and still has `expected_attempts`, so a
+    /// slower worker can neither overwrite a recorded outcome nor double
+    /// count. Returns whether it applied. The default (for test doubles) is
+    /// the two unguarded writes it replaces.
+    async fn record_delivery_outcome(
+        &self,
+        id: i64,
+        _expected_attempts: i32,
+        outcome: &DeliveryOutcome,
+    ) -> Result<bool> {
+        self.update_delivery_status(
+            id,
+            outcome.status.clone(),
+            outcome.http_status,
+            outcome.response_body.as_deref(),
+        )
+        .await?;
+        self.set_delivery_next_retry_at(id, outcome.next_retry_at)
+            .await?;
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -259,6 +324,24 @@ pub trait SsoPartnerRepository: Send + Sync {
     async fn list_sso_partners(&self) -> Result<Vec<SsoPartner>>;
     async fn list_sso_partners_for_role(&self, role: &str) -> Result<Vec<SsoPartner>>;
     async fn delete_sso_partner(&self, id: &str) -> Result<bool>;
+
+    /// Turn a partner on or off, writing only `enabled` and `updated_at`.
+    /// Returns whether the partner exists.
+    ///
+    /// The console's toggle used to read the whole row and write it all
+    /// back, so a toggle racing an edit lost one of them: the edit's new
+    /// redirect URIs reverted, or the toggle silently undone. SQLite and
+    /// Postgres write the one column; this default (for test doubles) is the
+    /// read-modify-write it replaces.
+    async fn set_sso_partner_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let Some(mut partner) = self.get_sso_partner(id).await? else {
+            return Ok(false);
+        };
+        partner.enabled = enabled;
+        partner.updated_at = Utc::now();
+        self.upsert_sso_partner(&partner).await?;
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -305,6 +388,45 @@ pub trait AdSyncRunRepository: Send + Sync {
     async fn get_ad_sync_run(&self, id: &str) -> Result<Option<AdSyncRun>>;
     async fn get_latest_ad_sync_run(&self) -> Result<Option<AdSyncRun>>;
     async fn list_ad_sync_runs(&self, limit: i64) -> Result<Vec<AdSyncRun>>;
+    /// Start a run unless one is already running (`None` then): first mark
+    /// rows `running` since before `stale_before` as failed (their process
+    /// is gone and they would block every later run), then insert a
+    /// `running` row only if no row is running. SQLite and Postgres make the
+    /// insert one atomic step (formal/tla/DirectorySyncRun.tla); this
+    /// default (for test doubles) is the same check without the atomicity.
+    async fn claim_ad_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AdSyncRun>> {
+        let mut in_flight = false;
+        for run in self.list_ad_sync_runs(100).await? {
+            if run.status != AdSyncRunStatus::Running {
+                continue;
+            }
+            if run.started_at < stale_before {
+                self.update_ad_sync_run(
+                    &run.id,
+                    AdSyncRunStatus::Failed,
+                    run.users_created,
+                    run.users_updated,
+                    run.users_disabled,
+                    run.users_skipped,
+                    run.groups_created,
+                    run.groups_updated,
+                    run.errors,
+                    Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS),
+                )
+                .await?;
+            } else {
+                in_flight = true;
+            }
+        }
+        if in_flight {
+            return Ok(None);
+        }
+        self.create_ad_sync_run(dry_run).await.map(Some)
+    }
 }
 
 #[async_trait]
@@ -332,6 +454,38 @@ pub trait EntraSyncRunRepository: Send + Sync {
     ) -> Result<()>;
     async fn get_latest_entra_sync_run(&self) -> Result<Option<EntraSyncRun>>;
     async fn list_entra_sync_runs(&self, limit: i64) -> Result<Vec<EntraSyncRun>>;
+    /// [`AdSyncRunRepository::claim_ad_sync_run`] for the Entra run table.
+    async fn claim_entra_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<EntraSyncRun>> {
+        let mut in_flight = false;
+        for run in self.list_entra_sync_runs(100).await? {
+            if run.status != EntraRunStatus::Running {
+                continue;
+            }
+            if run.started_at < stale_before {
+                self.update_entra_sync_run(
+                    &run.id,
+                    EntraRunStatus::Failed,
+                    run.users_created,
+                    run.users_updated,
+                    run.users_disabled,
+                    run.users_skipped,
+                    run.errors,
+                    Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS),
+                )
+                .await?;
+            } else {
+                in_flight = true;
+            }
+        }
+        if in_flight {
+            return Ok(None);
+        }
+        self.create_entra_sync_run(dry_run).await.map(Some)
+    }
 }
 
 #[async_trait]
@@ -617,12 +771,12 @@ pub trait ChalkRepository:
 
 use crate::models::asset::{
     Asset, AssetEvent, AssetEventFilter, AssetFilter, AssetGroupCount, AssetPatch, AssetRow,
-    NewAssetEvent,
+    MatchState, NewAssetEvent,
 };
 use crate::models::canned_response::CannedResponse;
 use crate::models::change_set::{
-    ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetProgress, CommitClaim,
-    NewChangeSetItem,
+    ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetProgress,
+    ChangeSetStatus, CommitClaim, NewChangeSetItem, COMMIT_LIVENESS_WINDOW_MINUTES,
 };
 use crate::models::charge::{Charge, NewCharge};
 use crate::models::console_user::ConsoleUser;
@@ -631,11 +785,93 @@ use crate::models::device_sync::{
     DeviceSyncRunStatus,
 };
 use crate::models::job::{Job, JobFilter, JobStatus, NewJob};
-use crate::models::page::{Page, PageRequest};
+use crate::models::page::{Page, PageRequest, MAX_PAGE_LIMIT};
 use crate::models::ticket::{
     NewTicketComment, Ticket, TicketAttachment, TicketComment, TicketFilter, TicketPatch,
     TicketScope,
 };
+
+/// What a guarded asset write requires of the row it lands on. Checked in the
+/// same `UPDATE` as the write, so nothing can change the row in between.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssetGuard<'a> {
+    /// The row's `match_state` must be one of these. Empty: any.
+    pub match_states: &'a [MatchState],
+    /// When set, the row's assignee must be exactly this (`Some(None)`:
+    /// unassigned). `None`: any assignee.
+    pub assignee: Option<Option<&'a str>>,
+}
+
+impl<'a> AssetGuard<'a> {
+    /// No requirement: the plain unguarded write.
+    pub const NONE: AssetGuard<'static> = AssetGuard {
+        match_states: &[],
+        assignee: None,
+    };
+
+    /// The row's `match_state` must be one of `states`.
+    pub fn match_state_in(states: &'a [MatchState]) -> Self {
+        Self {
+            match_states: states,
+            assignee: None,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.match_states.is_empty() && self.assignee.is_none()
+    }
+
+    /// The in-memory twin of the SQL check, for test doubles.
+    pub fn admits(&self, state: MatchState, assignee: Option<&str>) -> bool {
+        (self.match_states.is_empty() || self.match_states.contains(&state))
+            && self.assignee.is_none_or(|want| want == assignee)
+    }
+}
+
+/// Up to `limit` rows starting at `offset`, read through a lister whose every
+/// call is clamped to [`MAX_PAGE_LIMIT`].
+///
+/// [`PageRequest::new`] clamps rather than rejects, so a caller that asks a
+/// repository for "50,000 rows" or "everything" silently receives the first
+/// 500 and nothing says so. That has shipped as a truncated CSV export, an API
+/// that answered `limit=1000` with 500 rows (so a client stopping at the first
+/// short page lost the rest), and an MDM sync that indexed only the first 500
+/// assets and then duplicated every device past them. Anything that wants
+/// more than one page goes through here, which walks the windows until it has
+/// `limit` rows or the result set ends.
+///
+/// The returned page reports the caller's `offset` and `limit`, not the
+/// clamped ones, and the total from the first window.
+pub async fn fetch_window<T, F, Fut>(offset: i64, limit: i64, mut fetch: F) -> Result<Page<T>>
+where
+    F: FnMut(PageRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Page<T>>>,
+{
+    let offset = offset.max(0);
+    let limit = limit.max(1);
+    let mut items: Vec<T> = Vec::new();
+    let mut total = 0;
+    loop {
+        let fetched_so_far = items.len() as i64;
+        let want = (limit - fetched_so_far).min(MAX_PAGE_LIMIT);
+        let page = fetch(PageRequest::new(want, offset + fetched_so_far)).await?;
+        if fetched_so_far == 0 {
+            total = page.total;
+        }
+        let got = page.items.len() as i64;
+        items.extend(page.items);
+        // A short window is the end of the result set; an exact one may not be.
+        if got < want || items.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(Page {
+        items,
+        total,
+        limit,
+        offset,
+    })
+}
 
 /// Asset inventory (`assets`, migration 019).
 ///
@@ -741,6 +977,39 @@ pub trait AssetRepository: Send + Sync {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool>;
+
+    /// [`apply_patch_with_event`](Self::apply_patch_with_event), guarded:
+    /// the patch and every event land in one transaction **only while the
+    /// row still satisfies `guard`**, checked in the `UPDATE` itself. Returns
+    /// `false`, writing nothing, when the row is gone or has moved on.
+    ///
+    /// This is the compare-and-set that keeps "a human always wins" true under
+    /// concurrency. A sync run reads the fleet once and walks it for minutes;
+    /// an operator who resolves or ignores a device in that window has made a
+    /// decision the run's snapshot has never seen, and an unguarded write from
+    /// the stale snapshot would silently overwrite it. Likewise two console
+    /// tabs: ignoring a device another tab (or a sync) has just matched must
+    /// not leave a "shared" device with an owner. (`formal/tla/
+    /// DeviceMatchingLadder.tla` is the model; TLC found each of these.)
+    async fn apply_patch_guarded(
+        &self,
+        id: &str,
+        guard: &AssetGuard<'_>,
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool>;
+
+    /// Up to `limit` rows from `offset`, across as many
+    /// [`MAX_PAGE_LIMIT`]-row windows as it takes. See [`fetch_window`] for
+    /// why a plain [`list_assets`](Self::list_assets) cannot be asked for more.
+    async fn list_assets_window(
+        &self,
+        filter: &AssetFilter,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Page<Asset>> {
+        fetch_window(offset, limit, |page| self.list_assets(filter, page)).await
+    }
 }
 
 /// Immutable asset history (`asset_events`, migration 019).
@@ -793,8 +1062,21 @@ pub trait ConsoleUserRepository: Send + Sync {
     /// Tear 2FA down entirely.
     async fn clear_totp(&self, id: &str) -> Result<bool>;
 
-    /// Replace the stored recovery-code digests (after one is burned).
-    async fn set_totp_recovery(&self, id: &str, recovery_json: &str) -> Result<bool>;
+    /// Burn a recovery code: replace the stored digests with `replacement`
+    /// only if they are still exactly `expected` (compare-and-swap).
+    /// `Ok(false)` means another sign-in changed them first, so the code
+    /// the caller matched may already be spent. A plain overwrite let two
+    /// concurrent sign-ins both spend one code (ConsoleSession
+    /// RecoveryCodeSpentOnce).
+    async fn swap_totp_recovery(&self, id: &str, expected: &str, replacement: &str)
+        -> Result<bool>;
+
+    /// Accept a TOTP code from time step `step`: records it as the account's
+    /// last accepted step and returns `true` only if `step` is strictly
+    /// later than the last one (one conditional UPDATE). `false` means this
+    /// code, or a later one, was already used: a replay (RFC 6238 §5.2,
+    /// ConsoleSession `TotpCodeAcceptedOnce`).
+    async fn claim_totp_step(&self, id: &str, step: i64) -> Result<bool>;
 
     /// Store a short-lived post-password challenge; login step two redeems it.
     async fn create_totp_challenge(
@@ -838,12 +1120,18 @@ pub trait ChargeRepository: Send + Sync {
     /// Change a charge's disposition (waive, mark settled) and whether a
     /// protection plan was applied. The amount is immutable once recorded — a
     /// correction is a new charge, so the ledger stays honest.
+    ///
+    /// Compare-and-set on the current status: only an outstanding
+    /// (`assessed`) charge moves, per
+    /// [`ChargeStatus::can_transition_to`](crate::models::charge::ChargeStatus::can_transition_to).
+    /// Returns `false` when the charge is missing or already disposed of — two
+    /// tabs racing "waive" and "mark settled" leave the first answer standing.
     async fn update_charge_status(
         &self,
         id: &str,
         status: crate::models::charge::ChargeStatus,
         insurance_applied: bool,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 }
 
 /// Shared reply templates for the help desk. Standalone, like the other
@@ -887,7 +1175,10 @@ pub trait JobRepository: Send + Sync {
     /// Take ownership of a job. `true` when this caller won it.
     ///
     /// Implemented as one conditional `UPDATE ... WHERE id = ? AND status =
-    /// 'queued'`, and the caller proceeds only when exactly one row changed.
+    /// 'queued' AND (run_after IS NULL OR run_after <= now)`, and the caller
+    /// proceeds only when exactly one row changed. The `run_after` re-check
+    /// stops a stale selection from claiming a job that was re-queued with a
+    /// retry delay after it was selected.
     /// That is correct on both drivers with no `SKIP LOCKED`, which matters
     /// because SQLite has none — two workers racing the same row means one of
     /// them sees zero rows affected and moves on. ARCHITECTURE §6.2.
@@ -897,6 +1188,10 @@ pub trait JobRepository: Send + Sync {
     async fn claim(&self, id: &str, now: DateTime<Utc>) -> Result<bool>;
 
     /// Record a terminal outcome. `error` is `None` on success.
+    ///
+    /// Only a `running` job is settled, and only into a status
+    /// [`JobStatus::can_transition_to`] allows from `running`; anything else
+    /// is refused with an error rather than written.
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool>;
 
     /// Put a failed-but-retryable job back on the queue, optionally delayed.
@@ -907,13 +1202,23 @@ pub trait JobRepository: Send + Sync {
         error: &str,
     ) -> Result<bool>;
 
-    /// Fail every job left `running` since before `cutoff`, marking it
-    /// abandoned. Returns how many.
+    /// Renew a running job's lease: stamp `updated_at = now`. `true` when the
+    /// job is still `running` (and so still this worker's).
     ///
-    /// Called once at startup. A `running` row can only exist because a worker
-    /// claimed it and the process then died, so there is nobody to finish it
-    /// and it would otherwise sit `running` forever, blocking nothing but
-    /// lying to every operator who reads the list.
+    /// The runner calls this every [`crate::jobs::DEFAULT_HEARTBEAT`] while a
+    /// handler works, which is what lets [`fail_abandoned`](Self::fail_abandoned)
+    /// tell a long job from a dead one.
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool>;
+
+    /// Fail every `running` job whose lease (`updated_at`: the claim or the
+    /// last heartbeat) is older than `cutoff`, marking it abandoned. Returns
+    /// how many.
+    ///
+    /// Called at startup and then periodically by every live worker. A
+    /// `running` row whose lease has lapsed can only exist because its worker
+    /// died: a live worker heartbeats well inside the window. Without this the
+    /// row would sit `running` forever, lying to every operator who reads the
+    /// list and blocking every "is a sync already pending?" check.
     ///
     /// **It is never silently re-queued.** A job that writes to Google may
     /// have applied some of its work before the process died, and re-running it
@@ -935,13 +1240,57 @@ pub trait GoogleDeviceSyncRepository: Send + Sync {
     async fn upsert_cursor(&self, cursor: &DeviceSyncCursor) -> Result<()>;
 
     /// Open a run row in `running` state and return it with its assigned id.
+    /// Unconditional: the sync engine starts runs through
+    /// [`claim_run`](Self::claim_run), which keeps them single-flight.
     async fn start_run(&self, mode: DeviceSyncMode, dry_run: bool) -> Result<DeviceSyncRun>;
+
+    /// Start a run unless one is already running (`None` then).
+    ///
+    /// First marks rows `running` since before `stale_before` as failed
+    /// (their process is gone, and they would block every later run
+    /// forever), then inserts a `running` row only if no row is running.
+    /// Without this, a crashed run stayed `running` for good, and two
+    /// overlapping runs raced to insert the same devices and failed on the
+    /// unique `google_device_id`. SQLite and Postgres make the insert one
+    /// atomic step (formal/tla/ChromeOsDeviceSync.tla, AtMostOneRunning);
+    /// this default (for test doubles) is the same check without the
+    /// atomicity.
+    async fn claim_run(
+        &self,
+        mode: DeviceSyncMode,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeviceSyncRun>> {
+        let mut in_flight = false;
+        for run in self.list_runs(PageRequest::new(100, 0)).await?.items {
+            if !run.is_running() {
+                continue;
+            }
+            if run.started_at < stale_before {
+                self.finish_run(
+                    run.id,
+                    DeviceSyncRunStatus::Failed,
+                    &run.counters,
+                    Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS),
+                )
+                .await?;
+            } else {
+                in_flight = true;
+            }
+        }
+        if in_flight {
+            return Ok(None);
+        }
+        self.start_run(mode, dry_run).await.map(Some)
+    }
 
     /// Overwrite the counters of an in-flight run, for live progress. All
     /// counters are `i64` bound to `BIGINT` — never narrowed to `i32`.
     async fn update_run_counters(&self, id: i64, counters: &DeviceSyncCounters) -> Result<()>;
 
-    /// Set the terminal status, `completed_at`, final counters and error.
+    /// Set the terminal status, `completed_at`, final counters and error —
+    /// only on a run that is still `running`. A row ends once: a run a claim
+    /// already abandoned stays failed whatever its engine writes later.
     async fn finish_run(
         &self,
         id: i64,
@@ -1008,13 +1357,18 @@ pub trait TicketRepository: Send + Sync {
     /// row has that id.
     async fn update_ticket(&self, id: &str, patch: &TicketPatch) -> Result<bool>;
 
-    /// Append a comment and, when it is the first visible reply from someone
-    /// other than the requester, stamp `first_response_at` **in the same
-    /// transaction**.
+    /// Append a comment and apply what it does to its ticket **in the same
+    /// transaction**: the `first_response_at` stamp when it is IT's first
+    /// visible answer, and a requester's reply bringing a waiting or finished
+    /// ticket back to IT. Both are decided by
+    /// [`NewTicketComment::ticket_patch`](crate::models::ticket::NewTicketComment::ticket_patch)
+    /// over the row as it stands inside the transaction, so the drivers share
+    /// one rule.
     ///
     /// One operation because first-response time is the number a district is
     /// measured on, and computing it from a separate write leaves a window
-    /// where a comment exists and the clock says nobody has answered.
+    /// where a comment exists and the clock says nobody has answered — and a
+    /// reopen done as a second write can be overtaken by a status change.
     async fn append_comment(&self, comment: &NewTicketComment) -> Result<TicketComment>;
 
     /// Comments on a ticket, oldest first.
@@ -1067,12 +1421,16 @@ pub trait TicketRepository: Send + Sync {
 /// Repair records (migration 038).
 #[async_trait]
 pub trait RepairRepository: Send + Sync {
-    async fn create_repair(&self, record: &crate::models::repair::RepairRecord) -> Result<()>;
+    /// Open a repair, unless the asset already has an open one: `Ok(false)`
+    /// then, and nothing is written. The check and the insert share one
+    /// transaction that first locks the asset row, so a double-clicked "Open
+    /// repair" cannot leave two open records behind.
+    async fn create_repair(&self, record: &crate::models::repair::RepairRecord) -> Result<bool>;
 
-    /// The open repair for an asset, if any. One at a time is a policy the
-    /// console enforces in words, not a schema constraint — a device genuinely
-    /// can be at two vendors, but a desk asking for that is almost always a
-    /// mistake.
+    /// The open repair for an asset, if any. One at a time is enforced by
+    /// [`create_repair`](Self::create_repair) rather than a schema constraint
+    /// — a device genuinely can be at two vendors, but a desk asking for that
+    /// is almost always a mistake.
     async fn open_repair_for_asset(
         &self,
         asset_id: &str,
@@ -1115,6 +1473,34 @@ pub trait CustodyRepository: Send + Sync {
         actor: &str,
     ) -> Result<bool>;
 
+    /// The desk's check-out, whole: open the loan, apply `patch` (the
+    /// assignment) to its asset, and append `event` — one transaction.
+    ///
+    /// Two separate writes leave a window in which a concurrent check-in can
+    /// close the loan before the assignment lands, leaving a device assigned
+    /// to someone with no open loan (or a failed second write leaving a loan
+    /// with no assignment). Returns `false`, writing nothing, when the asset
+    /// is missing or already has an open loan.
+    async fn check_out_custody(
+        &self,
+        record: &crate::models::custody::CustodyRecord,
+        patch: &crate::models::asset::AssetPatch,
+        event: &crate::models::asset::NewAssetEvent,
+    ) -> Result<bool>;
+
+    /// The desk's check-in, whole: close the open loan `custody_id`, apply
+    /// `patch` (the unassignment) to `asset_id`, and append `event` — one
+    /// transaction. Returns `false`, writing nothing, when the loan is not
+    /// open any more (a second desk got there first).
+    async fn check_in_custody(
+        &self,
+        custody_id: &str,
+        asset_id: &str,
+        condition_in: Option<&str>,
+        patch: &crate::models::asset::AssetPatch,
+        event: &crate::models::asset::NewAssetEvent,
+    ) -> Result<bool>;
+
     /// Every loan of one asset, newest first — the device page history.
     async fn custody_history_for_asset(
         &self,
@@ -1131,8 +1517,20 @@ pub trait CustodyRepository: Send + Sync {
 pub trait KbRepository: Send + Sync {
     async fn create_kb_article(&self, article: &crate::models::kb::KbArticle) -> Result<()>;
 
-    /// Full update of title/body/published, stamping `updated_at`.
-    async fn update_kb_article(&self, article: &crate::models::kb::KbArticle) -> Result<()>;
+    /// Full update of title/body/published, stamping `updated_at` — **only if
+    /// the row is still the version the editor loaded** (`expected_updated_at`
+    /// equals the stored `updated_at`), as one UPDATE. Returns `false` when it
+    /// is not (somebody saved in between, or deleted it) and nothing was
+    /// written.
+    ///
+    /// Compare-and-set because the form submits the whole article: two
+    /// technicians editing at once used to mean the second save silently
+    /// replaced the first.
+    async fn update_kb_article(
+        &self,
+        article: &crate::models::kb::KbArticle,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool>;
 
     async fn get_kb_article(&self, id: &str) -> Result<Option<crate::models::kb::KbArticle>>;
 
@@ -1158,6 +1556,19 @@ pub trait RoutingRuleRepository: Send + Sync {
     async fn list_routing_rules(&self) -> Result<Vec<crate::models::routing::RoutingRule>>;
 
     async fn delete_routing_rule(&self, id: &str) -> Result<()>;
+
+    /// Ids of the technicians auto-assignment may still hand a ticket to:
+    /// console users who can sign in
+    /// ([`ConsoleUser::is_active`](crate::models::console_user::ConsoleUser::is_active)).
+    /// A rule naming anyone else is skipped for the next-best rule, the same
+    /// refusal manual assignment makes.
+    ///
+    /// `None` means this repository cannot say, and every rule stays eligible
+    /// (the behaviour before suspension was considered). The SQL drivers,
+    /// which hold `console_users` too, always answer.
+    async fn routable_technicians(&self) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
 }
 
 /// Dashboard share links (GP-5, migration 050).
@@ -1223,12 +1634,23 @@ pub trait PermissionSetRepository: Send + Sync {
     /// their role preset.
     async fn delete_permission_set(&self, id: &str) -> Result<bool>;
 
-    /// The authz row the middleware resolves per request. `None` when the
-    /// user does not exist.
+    /// The authz row: set assignment and site grants, read in one statement
+    /// (it delegates to [`Self::get_console_access`]). `None` when the user
+    /// does not exist.
     async fn get_console_authz(
         &self,
         console_user_id: &str,
     ) -> Result<Option<crate::models::permission::ConsoleAuthz>>;
+
+    /// What the middleware resolves per request: role, status, set
+    /// assignment and site grants, in ONE statement so they all come from
+    /// the same committed state (two reads let a concurrent change produce
+    /// a principal wider than any configured). `None` when the user does
+    /// not exist.
+    async fn get_console_access(
+        &self,
+        console_user_id: &str,
+    ) -> Result<Option<crate::models::permission::ConsoleAccess>>;
 
     /// Replace a user's set assignment and site grants atomically.
     async fn set_console_authz(
@@ -1265,7 +1687,21 @@ pub trait ItemRepository: Send + Sync {
     async fn get_item(&self, id: &str) -> Result<Option<crate::models::item::Item>>;
     async fn list_all_items(&self) -> Result<Vec<crate::models::item::Item>>;
     async fn update_item(&self, item: &crate::models::item::Item) -> Result<bool>;
+    /// Delete an item, refused (`Ok(false)`) while any of its stock is out
+    /// with a person. The check and the delete share a transaction that
+    /// locks the item row, so an issue racing the delete cannot have its
+    /// holding cascaded away.
     async fn delete_item(&self, id: &str) -> Result<bool>;
+
+    /// Set the total stock, atomically refused (`Ok(None)`) when the new
+    /// total is below what is out with people or consumed by repairs — stock
+    /// in students' hands cannot be adjusted away on paper. Returns the
+    /// available stock either side on success.
+    async fn adjust_item_total(
+        &self,
+        id: &str,
+        quantity_total: i64,
+    ) -> Result<Option<crate::models::item::StockLevel>>;
 
     /// Stock currently out the door: the sum of open holdings' quantities.
     /// A consumable's holdings never close, so its issued count only grows —
@@ -1278,15 +1714,22 @@ pub trait ItemRepository: Send + Sync {
     async fn repair_consumed_quantity(&self, item_id: &str) -> Result<i64>;
 
     /// Consume stock for a repair, atomically: `Ok(None)` when available
-    /// stock (total minus issued minus already-consumed) is insufficient.
-    /// The item's name and current unit cost are copied onto the row, so the
-    /// repair's parts list is a record, not a join that changes later.
+    /// stock (total minus issued minus already-consumed) is insufficient, or
+    /// the repair is no longer open (a closed repair's parts list is a
+    /// record). The item's name and current unit cost are copied onto the
+    /// row, so the repair's parts list is a record, not a join that changes
+    /// later. Returns the available stock either side of the consumption.
     async fn consume_for_repair(
         &self,
         item_id: &str,
         repair_id: &str,
         quantity: i64,
-    ) -> Result<Option<crate::models::item::RepairPart>>;
+    ) -> Result<
+        Option<(
+            crate::models::item::RepairPart,
+            crate::models::item::StockLevel,
+        )>,
+    >;
 
     /// Parts consumed by one repair, oldest first.
     async fn list_repair_parts(
@@ -1294,13 +1737,20 @@ pub trait ItemRepository: Send + Sync {
         repair_id: &str,
     ) -> Result<Vec<crate::models::item::RepairPart>>;
 
-    /// Issue some quantity to one person. The caller enforces availability;
-    /// this records.
-    async fn create_holding(&self, holding: &crate::models::item::ItemHolding) -> Result<()>;
+    /// Issue some quantity to one person, atomically: `Ok(None)` when the
+    /// quantity is not positive, the item is missing, or available stock is
+    /// short. The availability check and the insert share a transaction that
+    /// locks the item row — checked in the handler instead, two desks issuing
+    /// the last charger at once would both pass and overdraw the shelf.
+    /// Returns the available stock either side of the issue.
+    async fn create_holding(
+        &self,
+        holding: &crate::models::item::ItemHolding,
+    ) -> Result<Option<crate::models::item::StockLevel>>;
 
-    /// Close an accessory holding. Returns `false` when it does not exist or
-    /// is already returned.
-    async fn return_holding(&self, id: &str) -> Result<bool>;
+    /// Close an accessory holding **of this item**. Returns `false` when it
+    /// does not exist, belongs to another item, or is already returned.
+    async fn return_holding(&self, item_id: &str, id: &str) -> Result<bool>;
 
     async fn list_holdings_for_item(
         &self,
@@ -1317,7 +1767,10 @@ pub trait ItemRepository: Send + Sync {
 #[async_trait]
 pub trait AttestationRepository: Send + Sync {
     /// Create one ask. Returns `false` when the loan already has an
-    /// unanswered attestation — a campaign re-run must nag, not duplicate.
+    /// unanswered attestation — a campaign re-run must nag, not duplicate —
+    /// or when the loan is no longer open. The check and the insert share a
+    /// transaction that locks the loan row, so two campaigns started at once
+    /// cannot both create an ask for the same loan.
     async fn create_attestation(&self, a: &crate::models::attestation::Attestation)
         -> Result<bool>;
 
@@ -1356,8 +1809,19 @@ pub trait CsatRepository: Send + Sync {
     /// is unknown.
     async fn record_csat_score(&self, token: &str, score: i64) -> Result<bool>;
 
-    /// Sent/responded/average for the analytics page.
-    async fn csat_stats(&self) -> Result<crate::models::csat::CsatStats>;
+    /// Take back a survey whose email could not be sent, so the next resolve
+    /// asks again instead of the ticket counting as surveyed forever. Only an
+    /// unanswered survey is removed. Returns whether a row was removed.
+    async fn withdraw_csat(&self, token: &str) -> Result<bool>;
+
+    /// Sent/responded/average for the analytics page, over the surveys of
+    /// tickets inside `scope` — a required argument for the same reason it is
+    /// on every ticket listing: a site-scoped account must not read the whole
+    /// district's satisfaction through an aggregate.
+    async fn csat_stats(
+        &self,
+        scope: &crate::models::ticket::TicketScope,
+    ) -> Result<crate::models::csat::CsatStats>;
 }
 
 /// Named bookmarks over the ticket queue (migration 033). Standalone, like the
@@ -1462,16 +1926,283 @@ pub trait ChangeSetRepository: Send + Sync {
 
     /// Move `committing` -> `committed` and stamp `committed_at`. Called once
     /// the commit loop has run to completion, regardless of per-item outcomes.
+    ///
+    /// Conditional on the set still being `committing` (one guarded
+    /// `UPDATE`, see [`CHANGE_SET_MOVES`]): an error otherwise, because a loop
+    /// finishing a set it no longer owns — re-armed as interrupted while it
+    /// was still running — must not stamp it committed over the new run.
     async fn finish_commit(&self, id: &str) -> Result<()>;
 
     /// Move `planned` -> `discarded`. Returns `false` if the set was not
-    /// `planned` — a set already committing or committed is never discardable.
+    /// `planned` — a set already committing or committed is never discardable
+    /// — or if a commit ever claimed it (`claimed_at` set): a re-armed set is
+    /// `planned` again, but part of it may already have landed.
     async fn discard_change_set(&self, id: &str) -> Result<bool>;
+
+    /// Strike one item out of a plan: `pending` -> `skipped`, in one
+    /// conditional `UPDATE` that also requires the item to belong to
+    /// `change_set_id` and that set to still be `planned`. Returns `false`
+    /// when any of that does not hold, and changes nothing.
+    ///
+    /// The item id arrives from a browser form. Without the set scoping, a
+    /// stale or crafted form could strike out (and so overwrite the audit
+    /// truth of) an applied item of a *different*, already-committed set.
+    async fn exclude_item(&self, change_set_id: &str, item_id: i64) -> Result<bool>;
 
     /// Re-arm items in `('pending','failed','indeterminate')` back to
     /// `pending` and move the set back to `planned`, so a new commit job can
     /// run over only those items. Returns the number of items re-armed.
     ///
     /// This is the explicit human re-arm from §6.3 — nothing auto-resumes.
+    /// Only a `committed` set, or a `committing` one whose commit has
+    /// outlived the liveness window (interrupted), can be re-armed; anything
+    /// else returns `0` and changes nothing. Re-arming a set whose commit
+    /// loop is still running would let a second worker claim it and apply
+    /// the same items concurrently, and re-arming a `discarded` set would
+    /// bring back a plan an operator threw away.
     async fn rearm_failed_items(&self, change_set_id: &str) -> Result<i64>;
 }
+
+/// One change-set status move a repository operation makes, as a single
+/// conditional write on the stored status. Both drivers build their `WHERE`
+/// guards from this table ([`change_set_move_guard`]), and
+/// `RepositoryAtomicity.tla` (`CommitTransitions`) is checked against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeSetMove {
+    pub op: &'static str,
+    pub from: ChangeSetStatus,
+    pub to: ChangeSetStatus,
+    /// The source must also be interrupted: `committing` for longer than
+    /// [`COMMIT_LIVENESS_WINDOW_MINUTES`] since it was claimed (the same rule
+    /// as [`ChangeSet::is_interrupted`]).
+    pub interrupted_only: bool,
+}
+
+/// Every status move the change-set repository makes.
+pub const CHANGE_SET_MOVES: [ChangeSetMove; 5] = [
+    ChangeSetMove {
+        op: "claim_for_commit",
+        from: ChangeSetStatus::Planned,
+        to: ChangeSetStatus::Committing,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "finish_commit",
+        from: ChangeSetStatus::Committing,
+        to: ChangeSetStatus::Committed,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "discard_change_set",
+        from: ChangeSetStatus::Planned,
+        to: ChangeSetStatus::Discarded,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "rearm_failed_items",
+        from: ChangeSetStatus::Committed,
+        to: ChangeSetStatus::Planned,
+        interrupted_only: false,
+    },
+    ChangeSetMove {
+        op: "rearm_failed_items",
+        from: ChangeSetStatus::Committing,
+        to: ChangeSetStatus::Planned,
+        interrupted_only: true,
+    },
+];
+
+/// The SQL condition on `change_sets` admitting exactly the moves `op` makes
+/// in [`CHANGE_SET_MOVES`]. `cutoff` is the placeholder (`?2`, `$2`) bound to
+/// "now minus the liveness window"; it is only referenced when `op` has an
+/// interrupted-only move. Panics on an unknown `op` — a programming error.
+pub(crate) fn change_set_move_guard(op: &str, cutoff: &str) -> String {
+    let arms: Vec<String> = CHANGE_SET_MOVES
+        .iter()
+        .filter(|m| m.op == op)
+        .map(|m| {
+            if m.interrupted_only {
+                format!(
+                    "(status = '{}' AND COALESCE(claimed_at, created_at) < {cutoff})",
+                    m.from.as_str()
+                )
+            } else {
+                format!("status = '{}'", m.from.as_str())
+            }
+        })
+        .collect();
+    assert!(!arms.is_empty(), "no change-set move named {op}");
+    format!("({})", arms.join(" OR "))
+}
+
+/// The status `op` moves a change set to.
+pub(crate) fn change_set_move_target(op: &str) -> ChangeSetStatus {
+    CHANGE_SET_MOVES
+        .iter()
+        .find(|m| m.op == op)
+        .map(|m| m.to)
+        .unwrap_or_else(|| panic!("no change-set move named {op}"))
+}
+
+/// The cutoff an interrupted-only move compares `claimed_at` against.
+pub(crate) fn change_set_interrupted_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES)
+}
+
+// ---------------------------------------------------------------------------
+// Atomicity contract (formal/tla/RepositoryAtomicity.tla)
+// ---------------------------------------------------------------------------
+
+/// How an operation that must be atomic under concurrency is implemented,
+/// identically in both drivers.
+///
+/// The isolation the drivers really give is the reason these three exist:
+/// SQLite serialises writers but aborts a deferred transaction that read and
+/// then tries to write after someone else did, and Postgres runs READ
+/// COMMITTED, where a transaction that reads and then writes acts on a stale
+/// read unless the read locked the row. A plain "read, then write" in a
+/// transaction is therefore not on this list: it oversells stock on
+/// Postgres and turns ordinary races into errors on SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicStrategy {
+    /// One SQL statement: a conditional `UPDATE`/`DELETE ... RETURNING`, or
+    /// `INSERT ... ON CONFLICT DO NOTHING`.
+    SingleStatement,
+    /// A transaction whose first statement writes the contended row (a real
+    /// write, or a no-op `UPDATE ... SET x = x` taken as a lock), holding the
+    /// row until commit.
+    WriteFirst,
+    /// A transaction whose first statement reads the contended row with a
+    /// lock: `SELECT ... FOR UPDATE` on Postgres, inside `BEGIN IMMEDIATE` on
+    /// SQLite.
+    LockedRead,
+}
+
+impl AtomicStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleStatement => "single_statement",
+            Self::WriteFirst => "write_first",
+            Self::LockedRead => "locked_read",
+        }
+    }
+}
+
+/// What a race on the operation's contended row would break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentionShape {
+    /// Allocates the next number: two callers must never share one.
+    Counter,
+    /// Checks a condition and flips it (single-use tokens, claims, first
+    /// answer wins): at most one caller may win.
+    Guard,
+    /// Checks remaining stock and consumes it: never overdrawn.
+    Budget,
+}
+
+impl ContentionShape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Guard => "guard",
+            Self::Budget => "budget",
+        }
+    }
+}
+
+/// Every repository method whose contract depends on atomicity, with how both
+/// drivers implement it. `RepositoryAtomicity.tla` model-checks the shapes
+/// under each strategy, and the conformance test reads each driver's method
+/// body to confirm it really is implemented this way.
+pub const ATOMIC_OPERATIONS: [(&str, AtomicStrategy, ContentionShape); 18] = [
+    (
+        "create_ticket",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Counter,
+    ),
+    (
+        "consume_reset_token",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "consume_magic_login_token",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "take_totp_challenge",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "respond_attestation",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "record_csat_score",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "create_csat",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "revoke_badge",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "claim",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "discard_change_set",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "finish_commit",
+        AtomicStrategy::SingleStatement,
+        ContentionShape::Guard,
+    ),
+    (
+        "claim_for_commit",
+        AtomicStrategy::LockedRead,
+        ContentionShape::Guard,
+    ),
+    (
+        "rearm_failed_items",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Guard,
+    ),
+    (
+        "create_attestation",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Guard,
+    ),
+    (
+        "create_repair",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Guard,
+    ),
+    (
+        "consume_for_repair",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Budget,
+    ),
+    (
+        "create_holding",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Budget,
+    ),
+    (
+        "adjust_item_total",
+        AtomicStrategy::WriteFirst,
+        ContentionShape::Budget,
+    ),
+];

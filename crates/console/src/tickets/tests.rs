@@ -1391,3 +1391,61 @@ async fn a_file_with_no_words_is_still_a_comment() {
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].body, "Attached a file.");
 }
+
+/// Regression: the analytics page linked each school's count to
+/// `/tickets?school=…`, but the queue had no `school` parameter, so the link
+/// opened the whole queue under a number that described one school.
+#[tokio::test]
+async fn following_the_analytics_school_link_narrows_the_queue() {
+    let f = fixture().await;
+    let mut a = T::new("in-alpha");
+    a.subject = "Alpha projector".into();
+    a.create(&f).await;
+    let mut elsewhere = Ticket::new("no-school", "Unfiled router");
+    elsewhere.requester_user_sourced_id = Some("u-lisa".into());
+    f.repo.create_ticket(&elsewhere).await.unwrap();
+
+    let (status, body) = get(f.state.clone(), "/tickets?school=org-a").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Alpha projector"));
+    assert!(
+        !body.contains("Unfiled router"),
+        "the link narrows to its school"
+    );
+    // And the filter survives into sort and page links.
+    assert!(body.contains("school=org-a"));
+}
+
+/// Regression: moving a closed ticket back to resolved kept `closed_at`, so
+/// a resolved ticket also claimed to be closed.
+#[tokio::test]
+async fn moving_a_closed_ticket_back_to_resolved_clears_closed_at() {
+    let f = fixture().await;
+    let t = T::new("t1").create(&f).await;
+    let uri = format!("/tickets/{}/status", t.id);
+    post(f.state.clone(), &uri, "status=closed").await;
+    assert!(f
+        .repo
+        .get_ticket(&t.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .closed_at
+        .is_some());
+
+    post(f.state.clone(), &uri, "status=resolved").await;
+    let after = f.repo.get_ticket(&t.id).await.unwrap().unwrap();
+    assert_eq!(after.status, TicketStatus::Resolved);
+    assert!(after.closed_at.is_none(), "no longer closed");
+    assert!(after.resolved_at.is_some());
+}
+
+/// Regression: the shared table summary said "0 devices" on an empty help
+/// desk. The queue names its own rows.
+#[test]
+fn an_empty_queue_is_summarised_in_tickets() {
+    assert_eq!(
+        TicketsQuery::default().to_nav(0).range_summary(),
+        "0 tickets"
+    );
+}

@@ -41,6 +41,10 @@ pub const DEFAULT_PAGE_SIZE: i64 = 100;
 /// than needed to notice a filter changing under an operator.
 const FILTER_HASH_LEN: usize = 16;
 
+/// Most real page links the strip renders: first, last, current and its two
+/// neighbours.
+const MAX_PAGE_LINKS: usize = 5;
+
 /// Clamp a requested page size onto [`PAGE_SIZES`].
 ///
 /// Snaps rather than rejects: a bookmarked `?per_page=75` should still render
@@ -272,6 +276,10 @@ pub struct TableNav {
     pub per_page: i64,
     /// Rows matching the filter across all pages.
     pub total: i64,
+    /// What a row is, plural (`"tickets"`), for the summary's empty case.
+    /// The struct knows nothing about the domain, so each page names its own
+    /// rows: a fixed noun here once told an empty help desk "0 devices".
+    pub noun: &'static str,
 }
 
 impl TableNav {
@@ -385,13 +393,23 @@ impl TableNav {
         self.page >= self.total_pages()
     }
 
+    /// True when the requested page lies past the last one: a stale bookmark,
+    /// or a result that shrank under the operator (they bulk-ignored rows on
+    /// the last page). The SQL window for it is empty, because the query runs
+    /// before the total is known and nothing caps the page.
+    pub fn is_past_end(&self) -> bool {
+        self.page.max(1) > self.total_pages()
+    }
+
+    /// One page back, or — from past the end — the last page there is,
+    /// rather than another empty one.
     pub fn prev_href(&self) -> String {
-        self.href(
-            &self.sort,
-            &self.direction,
-            (self.page - 1).max(1),
-            self.per_page,
-        )
+        let target = if self.is_past_end() {
+            self.total_pages()
+        } else {
+            (self.page - 1).max(1)
+        };
+        self.href(&self.sort, &self.direction, target, self.per_page)
     }
 
     pub fn next_href(&self) -> String {
@@ -443,6 +461,7 @@ impl TableNav {
     pub fn page_links(&self) -> Vec<PageLink> {
         let last = self.total_pages();
         let mut wanted: Vec<i64> = vec![1, last, self.page - 1, self.page, self.page + 1];
+        debug_assert_eq!(wanted.len(), MAX_PAGE_LINKS);
         wanted.retain(|n| *n >= 1 && *n <= last);
         wanted.sort_unstable();
         wanted.dedup();
@@ -485,36 +504,45 @@ impl TableNav {
             .collect()
     }
 
-    /// 1-based index of the first row on this page, or 0 when empty.
+    /// 1-based index of the first row on this page, or 0 when the page holds
+    /// none (nothing matches, or the page is past the end).
     pub fn range_start(&self) -> i64 {
-        if self.total == 0 {
+        if self.total == 0 || self.is_past_end() {
             0
         } else {
             (self.displayed_page() - 1) * self.per_page + 1
         }
     }
 
-    /// 1-based index of the last row on this page.
+    /// 1-based index of the last row on this page, or 0 when it holds none.
     pub fn range_end(&self) -> i64 {
-        (self.displayed_page() * self.per_page).min(self.total)
+        if self.total == 0 || self.is_past_end() {
+            0
+        } else {
+            (self.displayed_page() * self.per_page).min(self.total)
+        }
     }
 
     /// The page these ranges describe, held inside the table's real bounds.
     ///
-    /// Handlers clamp before they query, so `page` is normally already in
-    /// range. This is the floor under that: without it the struct will happily
-    /// report `51–1 of 1` for page 2 of a single result — a reversed range that
-    /// reads as data loss — and the guarantee would live in every caller rather
-    /// than in the type that does the describing.
+    /// Handlers floor the page at 1 but cannot cap it (they query before the
+    /// total is known), so this is the guard: without it the struct would
+    /// report `51–1 of 1` for page 2 of a single result — a reversed range
+    /// that reads as data loss. A page past the end is reported as such (see
+    /// [`Self::is_past_end`]) rather than as the last page's rows, which it
+    /// did not fetch.
     fn displayed_page(&self) -> i64 {
         self.page.clamp(1, self.total_pages())
     }
 
-    /// `"1–100 of 3,412"`, or `"0 of 0"` when nothing matches. Thousands
+    /// `"1–100 of 3,412"`, or `"0 <noun>"` when nothing matches. Thousands
     /// separators because a technician reads these as quantities, not tokens.
     pub fn range_summary(&self) -> String {
         if self.total == 0 {
-            return "0 devices".to_string();
+            return format!("0 {}", self.noun);
+        }
+        if self.is_past_end() {
+            return format!("Past the last page — {} in all", thousands(self.total));
         }
         format!(
             "{}–{} of {}",
@@ -568,7 +596,106 @@ mod tests {
             page: 1,
             per_page: 100,
             total: 412,
+            noun: "devices",
         }
+    }
+
+    /// ConsoleTablePaging's literal facts are the code's, and the code meets
+    /// the spec's invariants over the spec's own fixture: every total and
+    /// requested size it names, pages below, inside and past the result.
+    #[test]
+    fn conforms_to_tla_console_table_paging() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("ConsoleTablePaging");
+        spec.assert_value(
+            "PageSizes",
+            Value::Set(PAGE_SIZES.iter().map(|s| Value::Int(*s)).collect()),
+        );
+        spec.assert_int("DefaultPageSize", DEFAULT_PAGE_SIZE);
+        spec.assert_int("FilterHashLen", FILTER_HASH_LEN as i64);
+        spec.assert_int("MaxPageLinks", MAX_PAGE_LINKS as i64);
+        let ints = |def: &str| match spec.value(def) {
+            Value::Set(items) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Int(i) => i,
+                    other => panic!("{def} holds {other}"),
+                })
+                .collect::<Vec<i64>>(),
+            other => panic!("{def} is {other}"),
+        };
+        let no_size = spec.int("NoSize");
+        for requested in ints("RequestedSizes").into_iter().chain([no_size]) {
+            let per_page = clamp_page_size((requested != no_size).then_some(requested));
+            assert!(
+                PAGE_SIZES.contains(&per_page),
+                "SizeSnapsIntoOffered {requested}"
+            );
+            for total in ints("Totals") {
+                for page in -1..=12 {
+                    let nav = TableNav {
+                        base_path: "/devices".into(),
+                        region_id: "r".into(),
+                        filter_pairs: vec![],
+                        sort: "asset_tag".into(),
+                        direction: "asc".into(),
+                        page,
+                        per_page,
+                        total,
+                        noun: "devices",
+                    };
+                    let at = format!("total {total}, page {page}, per_page {per_page}");
+                    let (start, end) = (nav.range_start(), nav.range_end());
+                    if total > 0 && !nav.is_past_end() {
+                        assert!(1 <= start && start <= end && end <= total, "{at}");
+                        assert_eq!(nav.page_request().offset() + 1, start, "{at}");
+                    }
+                    if total > 0 && nav.is_past_end() {
+                        assert!(nav.page_request().offset() >= total, "{at}");
+                        assert_eq!((start, end), (0, 0), "{at}");
+                    }
+                    let pages: Vec<i64> = nav
+                        .page_links()
+                        .iter()
+                        .filter(|l| !l.is_gap)
+                        .map(|l| l.number)
+                        .collect();
+                    let last = nav.total_pages();
+                    assert!(pages.contains(&1) && pages.contains(&last), "{at}");
+                    if (1..=last).contains(&page) {
+                        assert!(pages.contains(&page), "{at}");
+                    }
+                    assert!(pages.len() <= MAX_PAGE_LINKS, "{at}");
+                    for href in [nav.prev_href(), nav.next_href()] {
+                        let target = href
+                            .split_once('?')
+                            .map_or("", |(_, q)| q)
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("page="))
+                            .map_or(1, |p| p.parse::<i64>().unwrap());
+                        assert!((1..=last).contains(&target), "{at}: {href}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Regression (ConsoleTablePaging `WindowMatchesSummary`): a page past the
+    /// end (a stale bookmark, or the last page after its rows were ignored)
+    /// fetched nothing but was summarised as the last page's rows, and its
+    /// "previous" link led to another empty page.
+    #[test]
+    fn a_page_past_the_end_says_so_and_steps_back_to_the_last_page() {
+        let mut n = nav(); // 412 rows, 100 a page: 5 pages
+        n.page = 9;
+        assert!(n.is_past_end());
+        assert_eq!((n.range_start(), n.range_end()), (0, 0));
+        assert_eq!(n.range_summary(), "Past the last page — 412 in all");
+        assert!(n.prev_href().contains("page=5"), "{}", n.prev_href());
+        assert!(n.next_href().contains("page=5"), "{}", n.next_href());
+        n.page = 5;
+        assert!(!n.is_past_end());
+        assert_eq!(n.range_summary(), "401–412 of 412");
     }
 
     #[test]
@@ -722,6 +849,9 @@ mod tests {
         assert_eq!(n.range_summary(), "0 devices");
         assert!(n.is_first_page());
         assert!(n.is_last_page());
+        // The empty summary counts in the table's own rows, not devices.
+        n.noun = "tickets";
+        assert_eq!(n.range_summary(), "0 tickets");
     }
 
     #[test]
@@ -835,12 +965,20 @@ mod tests {
                         page,
                         per_page,
                         total,
+                        noun: "devices",
                     };
                     let (start, end) = (nav.range_start(), nav.range_end());
                     let where_ = format!("page {page}, per_page {per_page}, total {total}");
 
                     if total == 0 {
                         assert_eq!(nav.range_summary(), "0 devices", "{where_}");
+                        continue;
+                    }
+                    // Past the end the SQL window is empty, and the summary
+                    // says so instead of describing the last page's rows.
+                    if nav.is_past_end() {
+                        assert_eq!((start, end), (0, 0), "{where_}");
+                        assert!(nav.range_summary().starts_with("Past the last page"));
                         continue;
                     }
                     // An out-of-range page is the case that produced
