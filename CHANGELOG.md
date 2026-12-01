@@ -104,11 +104,14 @@ a regression test (678 new tests in all). The largest:
   transitive crates.
 
 ### Changed
-- **Faster builds.** Dev and test builds keep line tables only (backtraces
-  keep file:line); an edit in chalk-core rebuilds about 2.5x faster, a leaf
-  edit about 1.75x, and `target/` is about half the size. CI runs lint,
-  test, release and formal jobs in parallel with a dependency cache.
-  (Final numbers: TODO)
+- **Faster builds, half the disk.** Dev and test builds keep line tables
+  only (backtraces keep file:line) and dependencies carry no debuginfo.
+  Measured against 1.46.0 on an idle 4-core machine, even though this
+  release compiles about 40,000 more lines and 678 more tests: clean build
+  150 s to 125 s, rebuild after a chalk-core edit 18.3 s to 13.4 s, after a
+  console edit 19.4 s to 12.7 s, and `target/` 11 GB to 5.9 GB. CI runs
+  lint, test, release and formal jobs in parallel with a dependency cache
+  and no longer needs its two-minute disk-freeing step.
 - **Release binaries are less than half the size**: 43.0 MB to 19.1 MB for
   `chalk` on x86_64 Linux. A new `dist` profile (fat LTO, one codegen unit,
   size-optimized, symbols stripped) builds every shipped binary and the
