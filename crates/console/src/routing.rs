@@ -29,6 +29,16 @@ struct Flash {
     message: String,
 }
 
+/// The only messages this page's own redirects carry; see
+/// [`crate::canned::known_message`].
+const OK_MESSAGES: &[&str] = &["Rule added.", "Rule deleted."];
+const ERR_MESSAGES: &[&str] = &[
+    "Choose an active technician.",
+    "Give the rule a category or a school (or type \"any\" as the category for a catch-all).",
+    "That could not be saved.",
+    "That could not be deleted.",
+];
+
 #[derive(Template, askama_web::WebTemplate)]
 #[template(path = "settings/routing_rules.html")]
 struct RoutingTemplate {
@@ -104,14 +114,13 @@ pub async fn page(
         })
         .collect();
 
-    let flash = flash_q
-        .ok
+    let flash = crate::canned::known_message(flash_q.ok, OK_MESSAGES)
         .map(|m| Flash {
             kind: "success".to_string(),
             message: m,
         })
         .or_else(|| {
-            flash_q.err.map(|m| Flash {
+            crate::canned::known_message(flash_q.err, ERR_MESSAGES).map(|m| Flash {
                 kind: "warning".to_string(),
                 message: m,
             })

@@ -301,3 +301,37 @@ fn sealing_the_same_secret_twice_produces_different_ciphertext() {
     assert_eq!(crypto::decrypt(&KEY, &a).unwrap(), b"same secret");
     assert_eq!(crypto::decrypt(&KEY, &b).unwrap(), b"same secret");
 }
+
+
+/// SecretSealing's literal facts are the code's: the key, nonce and tag
+/// sizes, and the shortest real sealed value.
+#[test]
+fn conforms_to_tla_secret_sealing() {
+    let spec = chalk_formal::Spec::load("SecretSealing");
+    spec.assert_int("KeyBytes", crypto::KEY_BYTES as i64);
+    spec.assert_int("NonceBytes", crypto::NONCE_BYTES as i64);
+    spec.assert_int("TagBytes", crypto::TAG_BYTES as i64);
+    spec.assert_int("MinSealedBytes", crypto::MIN_SEALED_BYTES as i64);
+    // And the primitive honours them: nonce || ciphertext || tag.
+    let sealed = crypto::encrypt(&KEY, b"x").unwrap();
+    assert_eq!(sealed.len(), crypto::NONCE_BYTES + 1 + crypto::TAG_BYTES);
+    let empty = crypto::encrypt(&KEY, b"").unwrap();
+    assert_eq!(empty.len(), crypto::MIN_SEALED_BYTES);
+}
+
+/// SecretSealing `UnreadableIsAnError`, through the wrapper: a cell that is
+/// too short to be a ciphertext but not empty is an error, not "unset".
+#[tokio::test]
+async fn a_truncated_cell_is_an_error_not_unset() {
+    let raw = inner().await;
+    raw.put_device_config(
+        DeviceConfigRecord {
+            service_account_key: Some(vec![1, 2, 3]),
+            ..Default::default()
+        },
+        "admin-1",
+    )
+    .await
+    .unwrap();
+    assert!(sealed(raw, KEY).get_device_config().await.is_err());
+}

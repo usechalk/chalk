@@ -345,7 +345,10 @@ async fn login_page(State(state): State<Arc<IdpState>>, Query(q): Query<LoginQue
     )
 }
 
-async fn login_qr_page(State(state): State<Arc<IdpState>>, Query(q): Query<LoginQuery>) -> Response {
+async fn login_qr_page(
+    State(state): State<Arc<IdpState>>,
+    Query(q): Query<LoginQuery>,
+) -> Response {
     if !login_method_enabled(&AuthMethod::QrBadge, &state.config.idp) {
         return render_error("QR badge sign-in is turned off.");
     }
@@ -1245,7 +1248,11 @@ mod tests {
         Arc::new(state)
     }
 
-    async fn post_form(state: &Arc<IdpState>, uri: &str, body: &str) -> (StatusCode, HeaderMap, String) {
+    async fn post_form(
+        state: &Arc<IdpState>,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, HeaderMap, String) {
         let response = router(state.clone())
             .oneshot(
                 Request::builder()
@@ -1263,7 +1270,11 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
     }
 
     fn signed_in(headers: &HeaderMap) -> bool {
@@ -1311,7 +1322,10 @@ mod tests {
         spec.assert_value("BadgeQrPrefix", crate::qr::BADGE_QR_PREFIX);
         let examples = [
             ("local_path", "/portal"),
-            ("same_origin_url", "https://chalk.test/idp/oidc/authorize?client_id=x"),
+            (
+                "same_origin_url",
+                "https://chalk.test/idp/oidc/authorize?client_id=x",
+            ),
             ("foreign_url", "https://evil.example/portal"),
             ("scheme_relative", "//evil.example/portal"),
             ("backslash_path", "/\\evil.example"),
@@ -1328,14 +1342,23 @@ mod tests {
     #[test]
     fn safe_local_redirect_keeps_paths_and_same_origin_only() {
         let base = "https://chalk.test";
-        assert_eq!(safe_local_redirect("/portal", base).as_deref(), Some("/portal"));
+        assert_eq!(
+            safe_local_redirect("/portal", base).as_deref(),
+            Some("/portal")
+        );
         assert_eq!(
             safe_local_redirect("https://chalk.test/oauth/authorize?a=1", base).as_deref(),
             Some("/oauth/authorize?a=1")
         );
-        assert_eq!(safe_local_redirect("https://chalk.test", base).as_deref(), Some("/"));
+        assert_eq!(
+            safe_local_redirect("https://chalk.test", base).as_deref(),
+            Some("/")
+        );
         // A host that merely starts with ours is another host.
-        assert_eq!(safe_local_redirect("https://chalk.test.evil.example/x", base), None);
+        assert_eq!(
+            safe_local_redirect("https://chalk.test.evil.example/x", base),
+            None
+        );
         assert_eq!(safe_local_redirect("//evil.example", base), None);
         assert_eq!(safe_local_redirect("/\\evil.example", base), None);
         assert_eq!(safe_local_redirect("/x\r\nSet-Cookie: a=b", base), None);
@@ -1385,7 +1408,10 @@ mod tests {
             .await
             .unwrap();
         let page = String::from_utf8_lossy(&bytes);
-        assert!(page.contains(r#"name="redirect" value="/portal""#), "{page}");
+        assert!(
+            page.contains(r#"name="redirect" value="/portal""#),
+            "{page}"
+        );
         assert!(page.contains("/idp/login/qr-scan?redirect=%2Fportal"));
     }
 
@@ -1402,12 +1428,17 @@ mod tests {
         let (_, headers, body) = post_form(&state, "/login/qr", "badge_token=badge-1").await;
         assert!(!signed_in(&headers));
         assert!(body.contains("turned off"));
-        let (_, headers, body) =
-            post_form(&state, "/login/picture", "username=stu&image_sequence=cat,dog").await;
+        let (_, headers, body) = post_form(
+            &state,
+            "/login/picture",
+            "username=stu&image_sequence=cat,dog",
+        )
+        .await;
         assert!(!signed_in(&headers));
         assert!(body.contains("turned off"));
         // Password is always available.
-        let (_, headers, _) = post_form(&state, "/login/password", "username=stu&password=pw").await;
+        let (_, headers, _) =
+            post_form(&state, "/login/password", "username=stu&password=pw").await;
         assert!(signed_in(&headers));
     }
 
@@ -1453,11 +1484,16 @@ mod tests {
         let user = roster_user("stu", RoleType::Student);
         let state = with_user(&user, |_| {}).await;
         for _ in 0..crate::auth::MAX_FAILED_LOGINS {
-            let (_, headers, _) =
-                post_form(&state, "/login/picture", "username=STU&image_sequence=dog,cat").await;
+            let (_, headers, _) = post_form(
+                &state,
+                "/login/picture",
+                "username=STU&image_sequence=dog,cat",
+            )
+            .await;
             assert!(!signed_in(&headers));
         }
-        let (_, headers, body) = post_form(&state, "/login/password", "username=stu&password=pw").await;
+        let (_, headers, body) =
+            post_form(&state, "/login/password", "username=stu&password=pw").await;
         assert!(!signed_in(&headers));
         assert!(body.contains("Too many failed sign-in attempts"), "{body}");
     }
@@ -1469,8 +1505,12 @@ mod tests {
         let user = roster_user("stu", RoleType::Student);
         let state = with_user(&user, |_| {}).await;
         for _ in 0..(crate::auth::MAX_FAILED_LOGINS + 2) {
-            let (_, headers, _) =
-                post_form(&state, "/login/picture", "username=stu&image_sequence=cat,dog").await;
+            let (_, headers, _) = post_form(
+                &state,
+                "/login/picture",
+                "username=stu&image_sequence=cat,dog",
+            )
+            .await;
             assert!(signed_in(&headers));
         }
     }
@@ -1481,7 +1521,8 @@ mod tests {
     async fn the_session_lifetime_follows_the_config() {
         let user = roster_user("stu", RoleType::Student);
         let state = with_user(&user, |s| s.config.idp.session_timeout_minutes = 90).await;
-        let (_, headers, _) = post_form(&state, "/login/password", "username=stu&password=pw").await;
+        let (_, headers, _) =
+            post_form(&state, "/login/password", "username=stu&password=pw").await;
         let cookie = headers[SET_COOKIE].to_str().unwrap().to_string();
         assert!(cookie.contains("Max-Age=5400"), "{cookie}");
         let id = cookie
@@ -1508,11 +1549,12 @@ mod tests {
         let failed: Vec<_> = log.iter().filter(|e| !e.success).collect();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].username.as_deref(), Some("stu"));
+        assert!(log.iter().any(|e| e.success
+            && e.auth_method == AuthMethod::QrBadge
+            && e.user_sourced_id.as_deref() == Some("stu")));
         assert!(log
             .iter()
-            .any(|e| e.success && e.auth_method == AuthMethod::QrBadge
-                && e.user_sourced_id.as_deref() == Some("stu")));
-        assert!(log.iter().all(|e| e.user_agent.as_deref() == Some("test-agent")));
+            .all(|e| e.user_agent.as_deref() == Some("test-agent")));
     }
 
     fn saml_partner(id: &str, roles: Vec<String>) -> SsoPartner {

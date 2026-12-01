@@ -191,15 +191,14 @@ mod tests {
     fn the_answer_does_not_depend_on_listing_order() {
         let created = Utc::now();
         let at = |age: i64| created + chrono::Duration::minutes(age);
-        let mk = |id: &str, cat: Option<&str>, school: Option<&str>, tech: &str, age: i64| {
-            RoutingRule {
+        let mk =
+            |id: &str, cat: Option<&str>, school: Option<&str>, tech: &str, age: i64| RoutingRule {
                 id: id.into(),
                 category: cat.map(str::to_string),
                 school_org_sourced_id: school.map(str::to_string),
                 assignee_console_user_id: tech.into(),
                 created_at: at(age),
-            }
-        };
+            };
         let universe = [
             mk("r1", None, None, "t1", 1),
             mk("r2", Some("hw"), None, "t2", 2),
@@ -220,14 +219,17 @@ mod tests {
             let eligible = |t: &str| active.contains(&t);
             let mut answers = std::collections::BTreeSet::new();
             for order in orders {
-                let mut rules: Vec<RoutingRule> = order.iter().map(|i| universe[*i].clone()).collect();
+                let mut rules: Vec<RoutingRule> =
+                    order.iter().map(|i| universe[*i].clone()).collect();
                 rules.push(universe[3].clone());
-                answers.insert(
-                    best_match(&rules, Some("hw"), None, eligible)
-                        .map(|r| r.id.clone()),
-                );
+                answers
+                    .insert(best_match(&rules, Some("hw"), None, eligible).map(|r| r.id.clone()));
             }
-            assert_eq!(answers.len(), 1, "order-dependent for {active:?}: {answers:?}");
+            assert_eq!(
+                answers.len(),
+                1,
+                "order-dependent for {active:?}: {answers:?}"
+            );
             let expected = match active.as_slice() {
                 // r2 and r3 tie on specificity and age; r2 has the smaller id.
                 ["t1", "t2"] | ["t2"] => Some("r2".to_string()),
@@ -238,4 +240,3 @@ mod tests {
         }
     }
 }
-

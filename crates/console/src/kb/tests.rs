@@ -153,3 +153,14 @@ async fn a_blank_article_is_refused() {
     assert!(location.contains("err="));
     assert!(f.repo.list_kb_articles(false).await.unwrap().is_empty());
 }
+
+/// The page's own messages render; anything else in the query string does
+/// not (regression: `?err=` was echoed onto the page verbatim).
+#[tokio::test]
+async fn only_the_pages_own_flash_messages_are_shown() {
+    let f = fixture().await;
+    let (_, body) = get(f.state.clone(), &format!("{KB_PATH}?ok=Deleted.")).await;
+    assert!(body.contains("Deleted."));
+    let (_, body) = get(f.state.clone(), &format!("{KB_PATH}?err=Call+0800+now")).await;
+    assert!(!body.contains("0800"));
+}

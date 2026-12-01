@@ -82,15 +82,17 @@ pub async fn run(config_path: &str) -> anyhow::Result<()> {
 /// up by. It must be the connector's `provider_name`, which is the wire name
 /// (`infinite_campus`, `oneroster_csv`). This used to lowercase the `Debug`
 /// form (`infinitecampus`, `onerostercsv`), so `chalk status` reported "No
-/// sync runs recorded" on every Infinite Campus and CSV install.
+/// sync runs recorded" on every Infinite Campus and CSV install. It also
+/// ignored the provider whenever `[sis] enabled` was off, hiding the runs a
+/// district made before switching sync off for the summer.
 ///
-/// With the 1.4 breaking change `sis.provider` is optional; when unset (or
-/// SIS is off) fall back to "powerschool", the label historical rows from
-/// before the change were written under.
-fn sync_run_provider_label(config: &ChalkConfig) -> &'static str {
-    match (config.sis.enabled, config.sis.provider.as_ref()) {
-        (true, Some(p)) => p.wire_name(),
-        _ => "powerschool",
+/// With the 1.4 breaking change `sis.provider` is optional; when unset fall
+/// back to "powerschool", the label historical rows from before the change
+/// were written under.
+pub(crate) fn sync_run_provider_label(config: &ChalkConfig) -> &'static str {
+    match config.sis.provider.as_ref() {
+        Some(p) => p.wire_name(),
+        None => "powerschool",
     }
 }
 
@@ -126,26 +128,22 @@ mod tests {
 
     #[test]
     fn status_looks_up_sync_runs_under_the_label_they_were_written_with() {
-        use chalk_core::config::SisProvider;
         let mut config = ChalkConfig::generate_default();
-        config.sis.enabled = true;
-        for provider in [
-            SisProvider::PowerSchool,
-            SisProvider::InfiniteCampus,
-            SisProvider::Skyward,
-            SisProvider::OneRosterCsv,
-        ] {
-            config.sis.provider = Some(provider.clone());
-            assert_eq!(sync_run_provider_label(&config), provider.wire_name());
+        for sis_on in [true, false] {
+            config.sis.enabled = sis_on;
+            for provider in chalk_core::config::SisProvider::ALL {
+                config.sis.provider = Some(provider.clone());
+                assert_eq!(sync_run_provider_label(&config), provider.wire_name());
+            }
+            config.sis.provider = None;
+            assert_eq!(sync_run_provider_label(&config), "powerschool");
         }
+        config.sis.enabled = false;
+        config.sis.provider = Some(chalk_core::config::SisProvider::InfiniteCampus);
         assert_eq!(
-            {
-                config.sis.provider = Some(SisProvider::InfiniteCampus);
-                sync_run_provider_label(&config)
-            },
-            "infinite_campus"
+            sync_run_provider_label(&config),
+            "infinite_campus",
+            "switching SIS off must not hide the runs it recorded"
         );
-        config.sis.provider = None;
-        assert_eq!(sync_run_provider_label(&config), "powerschool");
     }
 }

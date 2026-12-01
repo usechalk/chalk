@@ -242,6 +242,25 @@ ReplyNotStranded == lastEvt = "reply" => status \in ClockRuns
 Breachable == ClockRuns
 SettledNeverBreachable == status \in Breachable => status \notin SettledStatuses \cup {"waiting"}
 
+\* ---- The site boundary: the queue's SQL and the by-id routes -------------
+\* A console principal's SiteScope is bridged to TicketScope for the queue
+\* (include_unscoped has no TicketScope form, so school-less tickets stay
+\* hidden), and the queue filters `school_org_sourced_id IN (...)`, which
+\* never matches NULL. The by-id routes (detail, status, assign,
+\* reclassify, tags, comment) and the API's single-ticket reads ask
+\* TicketScope::permits of the bridged scope. (They used to ask
+\* SiteScope::permits, which honours include_unscoped: such an account could
+\* open and change school-less tickets its queue never showed it.)
+SiteScopes == [kind : {"unrestricted", "schools"}, schools : SUBSET {"a"}, unscoped : BOOLEAN]
+TicketSchools == {"a", "b", "none"}
+QueueShows(sc, school) ==
+    sc.kind = "unrestricted" \/ (school # "none" /\ school \in sc.schools)
+ByIdPermits(sc, school) ==
+    IF sc.kind = "unrestricted" THEN TRUE ELSE school # "none" /\ school \in sc.schools
+ScopeAgreement ==
+    \A sc \in SiteScopes, school \in TicketSchools :
+        QueueShows(sc, school) <=> ByIdPermits(sc, school)
+
 \* Every in-flight console request finishes.
 RequestsFinish == \A x \in Techs : tpc[x] # "idle" ~> tpc[x] = "idle"
 =============================================================================

@@ -1,33 +1,34 @@
 ----------------------------- MODULE HelpPortalAccess -----------------------------
 (***************************************************************************)
 (* The staff help portal and what a requester may reach through it:       *)
-(* magic-link sign-in, their own tickets (listed and opened), uploads,    *)
-(* downloads, internal notes, and the knowledge base; plus the technician *)
-(* library of canned replies.                                              *)
+(* magic-link sign-in, their own tickets (listed, opened, and their files *)
+(* downloaded), uploads, internal notes, and the knowledge base; plus the *)
+(* technician library of canned replies.                                   *)
 (*                                                                         *)
 (* Models: crates/console/src/help.rs (signin_submit/verify/signed_in,    *)
-(* mine/owned_by, reply), crates/console/src/ticket_files.rs (owns,       *)
-(* read_multipart's per-message limit, may_see), crates/core/src/          *)
-(* attachments.rs (check, sniff's inline set), crates/console/src/kb.rs   *)
-(* and crates/core/src/models/kb.rs (draft/published, the portal's        *)
-(* published-only reads), crates/console/src/canned.rs and                *)
-(* crates/core/src/models/canned_response.rs (a reply template needs a    *)
-(* title and a body).                                                      *)
+(* mine/owned_by, reply), crates/console/src/ticket_files.rs (owns, which *)
+(* may_see asks for a portal session; read_multipart's per-message limit),*)
+(* crates/core/src/attachments.rs (check, sniff's inline set),            *)
+(* crates/console/src/kb.rs and crates/core/src/models/kb.rs (draft/      *)
+(* published, the portal's published-only reads), crates/console/src/    *)
+(* canned.rs and crates/core/src/models/canned_response.rs (a reply       *)
+(* template needs a title and a body).                                     *)
 (*                                                                         *)
 (* Abstractions: two requesters; three tickets — t1 linked to u1's roster *)
 (* id, t2 mailed in by u1 and carrying only the address, t3 u2's. Time    *)
 (* jumps between the instants that matter (minting, link expiry, session  *)
-(* expiry). An upload is a count of files. A technician's admin session   *)
-(* is modelled as seeing every ticket's files: that is what may_see does  *)
-(* today (any admin session, whatever its site scope), and is reported as *)
-(* a gap rather than asserted here.                                        *)
+(* expiry). An upload is a count of files. Only the requester side of     *)
+(* may_see is modelled: its admin-session branch lets any console session *)
+(* download any file, whatever that account's site scope or permissions,  *)
+(* which is a gap reported for auth.rs to close, not a property asserted  *)
+(* here.                                                                   *)
 (*                                                                         *)
-(* Properties: a sign-in link works once and not after it expires; an     *)
-(* expired session reaches nothing; the portal lists exactly the tickets  *)
-(* the requester owns (by roster id or address) and opens no others;      *)
-(* requesters never see internal notes or other requesters' files; no     *)
-(* message carries more than the attachment limit; the portal shows only  *)
-(* published articles; no canned reply is blank.                          *)
+(* Properties: a sign-in link yields at most one session and none once    *)
+(* expired; nothing is reached without a live session; the portal lists   *)
+(* exactly the tickets the requester may open (by roster id or address),  *)
+(* and they reach no others; no message carries more than the attachment  *)
+(* limit; the portal shows only published articles; no canned reply is    *)
+(* blank; nothing a browser renders inline can carry script.               *)
 (***************************************************************************)
 \* @covers crates/console/src/help.rs
 \* @covers crates/console/src/ticket_files.rs
@@ -135,7 +136,8 @@ Redeem(u) ==
     /\ issued' = [issued EXCEPT ![u] = issued[u] + 1]
     /\ UNCHANGED <<now, reached, upload, kb, portalShown, canned>>
 
-\* my_tickets lists Listed(u, .); my_ticket opens what Owns(u, .) allows
+\* my_tickets lists Listed(u, .); my_ticket opens, and download serves the
+\* files of, what Owns(u, .) allows
 \* (and its comments come from list_comments(include_internal = FALSE),
 \* filtered in SQL, so the portal cannot ask for notes at all). Both need a
 \* live session: signed_in refuses one at or past its expiry.

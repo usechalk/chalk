@@ -153,8 +153,12 @@ mod tests {
         let mut rng = rsa::rand_core::OsRng;
         let key = rsa::RsaPrivateKey::new(&mut rng, GENERATED_KEY_BITS).unwrap();
         (
-            key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap().to_string(),
-            key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string(),
+            key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                .unwrap()
+                .to_string(),
+            key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+                .unwrap()
+                .to_string(),
         )
     }
 
@@ -208,7 +212,9 @@ mod tests {
 
     #[test]
     fn unparseable_keys_are_reported_not_published() {
-        assert!(jwk_from_pem(b"-----BEGIN PRIVATE KEY-----\nxx\n-----END PRIVATE KEY-----").is_err());
+        assert!(
+            jwk_from_pem(b"-----BEGIN PRIVATE KEY-----\nxx\n-----END PRIVATE KEY-----").is_err()
+        );
         assert!(jwk_from_pem(&[0xff, 0xfe]).is_err());
     }
 

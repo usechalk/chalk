@@ -1408,7 +1408,10 @@ async fn following_the_analytics_school_link_narrows_the_queue() {
     let (status, body) = get(f.state.clone(), "/tickets?school=org-a").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Alpha projector"));
-    assert!(!body.contains("Unfiled router"), "the link narrows to its school");
+    assert!(
+        !body.contains("Unfiled router"),
+        "the link narrows to its school"
+    );
     // And the filter survives into sort and page links.
     assert!(body.contains("school=org-a"));
 }
@@ -1421,7 +1424,14 @@ async fn moving_a_closed_ticket_back_to_resolved_clears_closed_at() {
     let t = T::new("t1").create(&f).await;
     let uri = format!("/tickets/{}/status", t.id);
     post(f.state.clone(), &uri, "status=closed").await;
-    assert!(f.repo.get_ticket(&t.id).await.unwrap().unwrap().closed_at.is_some());
+    assert!(f
+        .repo
+        .get_ticket(&t.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .closed_at
+        .is_some());
 
     post(f.state.clone(), &uri, "status=resolved").await;
     let after = f.repo.get_ticket(&t.id).await.unwrap().unwrap();

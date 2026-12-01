@@ -298,7 +298,9 @@ mod generate_tests {
     #[tokio::test]
     async fn a_password_chosen_mid_run_is_not_overwritten() {
         let repo = repo().await;
-        repo.upsert_user(&user("u1", RoleType::Student)).await.unwrap();
+        repo.upsert_user(&user("u1", RoleType::Student))
+            .await
+            .unwrap();
         repo.set_password_hash("u1", "").await.unwrap();
         // The generator decided (empty means "needs one") ...
         assert!(needs_default_password(
@@ -308,13 +310,19 @@ mod generate_tests {
         // ... the user sets their own ...
         repo.set_password_hash("u1", "$chosen").await.unwrap();
         // ... and the generator's write is refused.
-        assert!(!repo.set_password_hash_if_absent("u1", "$generated").await.unwrap());
+        assert!(!repo
+            .set_password_hash_if_absent("u1", "$generated")
+            .await
+            .unwrap());
         assert_eq!(
             repo.get_password_hash("u1").await.unwrap().as_deref(),
             Some("$chosen")
         );
         repo.set_password_hash("u1", "").await.unwrap();
-        assert!(repo.set_password_hash_if_absent("u1", "$generated").await.unwrap());
+        assert!(repo
+            .set_password_hash_if_absent("u1", "$generated")
+            .await
+            .unwrap());
     }
 }
 

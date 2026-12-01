@@ -64,6 +64,30 @@ mod tests {
     use super::*;
     use chrono::Utc;
 
+    /// Regression: a named session whose role was missing or unreadable was
+    /// promoted to `Admin`. It is the least privileged role now.
+    #[test]
+    fn an_unreadable_session_role_is_not_promoted() {
+        use crate::models::console_user::ConsoleRole;
+        let mut session = AdminSession {
+            token: "t".to_string(),
+            created_at: Utc::now(),
+            expires_at: Utc::now(),
+            ip_address: None,
+            actor_id: Some("console_user:u-1".to_string()),
+            actor_label: Some("Ravi".to_string()),
+            actor_role: Some("root".to_string()),
+        };
+        assert_eq!(session.actor().role, ConsoleRole::ReadOnly);
+        session.actor_role = None;
+        assert_eq!(session.actor().role, ConsoleRole::ReadOnly);
+        session.actor_role = Some("technician".to_string());
+        assert_eq!(session.actor().role, ConsoleRole::Technician);
+        // No captured identity at all is still the shared administrator.
+        session.actor_id = None;
+        assert_eq!(session.actor().id, "console:admin");
+    }
+
     #[test]
     fn admin_session_creation() {
         let session = AdminSession {

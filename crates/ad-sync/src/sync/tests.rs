@@ -96,11 +96,10 @@ impl FakeDir {
     }
 
     fn seed_group(&self, dn: &str, members: &[&str]) {
-        self.state
-            .lock()
-            .unwrap()
-            .groups
-            .insert(normalize_dn(dn), members.iter().map(|m| m.to_string()).collect());
+        self.state.lock().unwrap().groups.insert(
+            normalize_dn(dn),
+            members.iter().map(|m| m.to_string()).collect(),
+        );
     }
 
     fn entry(&self, dn: &str) -> Option<Entry> {
@@ -445,7 +444,14 @@ fn conforms_to_tla_ad_account_lifecycle() {
         "Plans",
         Situation::ALL,
         |s| s.as_str(),
-        |s| Value::Tuple(s.plan().iter().map(|step| Value::from(step.as_str())).collect()),
+        |s| {
+            Value::Tuple(
+                s.plan()
+                    .iter()
+                    .map(|step| Value::from(step.as_str()))
+                    .collect(),
+            )
+        },
     );
     spec.assert_mapping(
         "PlanOutcome",
@@ -511,7 +517,10 @@ fn classification_matches_the_model() {
     assert_eq!(c(Some(&shouty), "h", false), Situation::Unchanged);
 
     use DeprovisionAction::*;
-    assert_eq!(classify_departed(&synced, Disable, None), Situation::DepartedDisable);
+    assert_eq!(
+        classify_departed(&synced, Disable, None),
+        Situation::DepartedDisable
+    );
     assert_eq!(
         classify_departed(&synced, MoveToOu, Some(RETIRED_OU)),
         Situation::DepartedMove
@@ -527,16 +536,22 @@ fn classification_matches_the_model() {
         Situation::DepartedDisable,
         "already moved (a retry): just disable"
     );
-    assert_eq!(classify_departed(&synced, Delete, None), Situation::DepartedDelete);
-    assert_eq!(classify_departed(&disabled, Delete, None), Situation::Retired);
+    assert_eq!(
+        classify_departed(&synced, Delete, None),
+        Situation::DepartedDelete
+    );
+    assert_eq!(
+        classify_departed(&disabled, Delete, None),
+        Situation::Retired
+    );
 }
 
 #[test]
 fn group_changes_never_touch_unmanaged_members() {
     let desired = vec!["CN=A,OU=S,DC=x".to_string(), "CN=B,OU=S,DC=x".to_string()];
     let current = vec![
-        "cn=a,ou=s,dc=x".to_string(),      // already in, different case
-        "CN=Old,OU=S,DC=x".to_string(),    // managed, departed
+        "cn=a,ou=s,dc=x".to_string(),         // already in, different case
+        "CN=Old,OU=S,DC=x".to_string(),       // managed, departed
         "CN=Helpdesk,OU=IT,DC=x".to_string(), // added by hand
     ];
     let managed = vec![
@@ -564,7 +579,10 @@ async fn a_first_sync_creates_the_account_and_records_it() {
     assert_eq!(st.sync_status, AdSyncStatus::Synced);
     let entry = dir.entry(&st.ad_dn).unwrap();
     assert!(entry.enabled);
-    assert_eq!(st.initial_password.as_deref(), Some(entry.password.as_str()));
+    assert_eq!(
+        st.initial_password.as_deref(),
+        Some(entry.password.as_str())
+    );
     let run = repo.get_latest_ad_sync_run().await.unwrap().unwrap();
     assert_eq!(run.status, AdSyncRunStatus::Completed);
     assert_eq!(run.users_created, 1);
@@ -583,14 +601,19 @@ async fn move_to_ou_disables_the_moved_account_and_records_where_it_is() {
     provisioned(&repo, &dir, &cfg, &ann).await;
     depart(&repo, &ann).await;
 
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     assert_eq!(summary.users_disabled, 1);
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.sync_status, AdSyncStatus::Disabled);
     assert_eq!(st.ad_ou, RETIRED_OU);
     assert_eq!(st.ad_dn, format!("CN=Ann Lee,{RETIRED_OU}"));
-    let entry = dir.entry(&st.ad_dn).expect("the account is in the retired OU");
+    let entry = dir
+        .entry(&st.ad_dn)
+        .expect("the account is in the retired OU");
     assert!(!entry.enabled);
 }
 
@@ -608,19 +631,29 @@ async fn an_interrupted_departure_resumes_at_the_moved_dn() {
     depart(&repo, &ann).await;
 
     dir.fail_next("disable", 1);
-    let first = engine(&repo, &dir, cfg.clone()).run_sync(false, false).await.unwrap();
+    let first = engine(&repo, &dir, cfg.clone())
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(first.errors, 1);
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.ad_ou, RETIRED_OU, "the move is recorded");
     assert_eq!(st.sync_status, AdSyncStatus::Synced, "the disable is not");
 
-    let second = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let second = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(second.errors, 0, "{:?}", second.error_details);
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.sync_status, AdSyncStatus::Disabled);
     assert!(!dir.entry(&st.ad_dn).unwrap().enabled);
     assert!(
-        !dir.log().iter().filter(|l| l.starts_with("move")).nth(1).is_some(),
+        !dir.log()
+            .iter()
+            .filter(|l| l.starts_with("move"))
+            .nth(1)
+            .is_some(),
         "moved once, not again"
     );
 }
@@ -640,15 +673,25 @@ async fn a_user_back_before_the_retry_is_moved_home() {
     provisioned(&repo, &dir, &cfg, &ann).await;
     depart(&repo, &ann).await;
     dir.fail_next("disable", 1);
-    engine(&repo, &dir, cfg.clone()).run_sync(false, false).await.unwrap();
+    engine(&repo, &dir, cfg.clone())
+        .run_sync(false, false)
+        .await
+        .unwrap();
 
     repo.upsert_user(&ann).await.unwrap(); // back, unchanged
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     assert_eq!(summary.users_updated, 1);
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.ad_ou, STUDENT_OU);
-    assert!(dir.entry(&format!("CN=Ann Lee,{STUDENT_OU}")).unwrap().enabled);
+    assert!(
+        dir.entry(&format!("CN=Ann Lee,{STUDENT_OU}"))
+            .unwrap()
+            .enabled
+    );
 }
 
 /// Regression: a user who came back after being disabled was marked synced
@@ -661,13 +704,19 @@ async fn a_returning_user_is_re_enabled() {
     let ann = student("u1", "Ann", "Lee");
     provisioned(&repo, &dir, &cfg, &ann).await;
     depart(&repo, &ann).await;
-    engine(&repo, &dir, cfg.clone()).run_sync(false, false).await.unwrap();
+    engine(&repo, &dir, cfg.clone())
+        .run_sync(false, false)
+        .await
+        .unwrap();
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.sync_status, AdSyncStatus::Disabled);
     assert!(!dir.entry(&st.ad_dn).unwrap().enabled);
 
     repo.upsert_user(&ann).await.unwrap();
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     assert_eq!(summary.users_updated, 1);
     let st = state(&repo, "u1").await.unwrap();
@@ -685,10 +734,16 @@ async fn a_user_returning_from_the_retired_ou_is_moved_back_and_enabled() {
     let ann = student("u1", "Ann", "Lee");
     provisioned(&repo, &dir, &cfg, &ann).await;
     depart(&repo, &ann).await;
-    engine(&repo, &dir, cfg.clone()).run_sync(false, false).await.unwrap();
+    engine(&repo, &dir, cfg.clone())
+        .run_sync(false, false)
+        .await
+        .unwrap();
 
     repo.upsert_user(&ann).await.unwrap();
-    engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.ad_ou, STUDENT_OU);
     assert_eq!(st.sync_status, AdSyncStatus::Synced);
@@ -707,13 +762,19 @@ async fn delete_forgets_the_account_and_a_return_recreates_it() {
     let ann = student("u1", "Ann", "Lee");
     let first = provisioned(&repo, &dir, &cfg, &ann).await;
     depart(&repo, &ann).await;
-    let summary = engine(&repo, &dir, cfg.clone()).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg.clone())
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.users_disabled, 1);
     assert!(dir.entry(&first.ad_dn).is_none());
     assert!(state(&repo, "u1").await.is_none());
 
     repo.upsert_user(&ann).await.unwrap();
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.users_created, 1);
     let st = state(&repo, "u1").await.unwrap();
     assert!(dir.entry(&st.ad_dn).unwrap().enabled);
@@ -730,7 +791,10 @@ async fn a_changed_user_is_modified_and_moved_and_a_removed_email_is_cleared() {
     ann.email = None;
     repo.upsert_user(&ann).await.unwrap();
 
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     assert_eq!(summary.users_updated, 1);
     let st = state(&repo, "u1").await.unwrap();
@@ -738,7 +802,10 @@ async fn a_changed_user_is_modified_and_moved_and_a_removed_email_is_cleared() {
     assert_eq!(st.ad_ou, grade10);
     assert_eq!(st.ad_dn, format!("CN=Ann Lee,{grade10}"));
     let entry = dir.entry(&st.ad_dn).unwrap();
-    assert!(!entry.attrs.contains_key("mail"), "the stale address is gone");
+    assert!(
+        !entry.attrs.contains_key("mail"),
+        "the stale address is gone"
+    );
     assert_eq!(st.field_hash, compute_field_hash(&ann));
 }
 
@@ -754,7 +821,10 @@ async fn a_name_with_a_comma_moves_intact() {
     assert_eq!(split_rdn(&st.ad_dn).0, "CN=Sam Hill\\, Jr.");
     jr.grades = vec!["10".into()];
     repo.upsert_user(&jr).await.unwrap();
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(
@@ -774,9 +844,16 @@ async fn a_name_with_a_comma_moves_intact() {
 async fn two_students_with_one_name_both_get_accounts() {
     let repo = repo().await;
     let dir = FakeDir::new();
-    repo.upsert_user(&student("u1", "Maria", "Garcia")).await.unwrap();
-    repo.upsert_user(&student("u2", "Maria", "Garcia")).await.unwrap();
-    let summary = engine(&repo, &dir, config()).run_sync(false, false).await.unwrap();
+    repo.upsert_user(&student("u1", "Maria", "Garcia"))
+        .await
+        .unwrap();
+    repo.upsert_user(&student("u2", "Maria", "Garcia"))
+        .await
+        .unwrap();
+    let summary = engine(&repo, &dir, config())
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     assert_eq!(summary.users_created, 2);
     let a = state(&repo, "u1").await.unwrap();
@@ -810,10 +887,18 @@ async fn a_user_gives_up_after_max_create_attempts() {
     for n in 2..=MAX_CREATE_ATTEMPTS {
         dir.seed(&format!("CN=x{n},DC=example,DC=com"), &format!("alee{n}"));
     }
-    repo.upsert_user(&student("u1", "Ann", "Lee")).await.unwrap();
-    let summary = engine(&repo, &dir, config()).run_sync(false, false).await.unwrap();
+    repo.upsert_user(&student("u1", "Ann", "Lee"))
+        .await
+        .unwrap();
+    let summary = engine(&repo, &dir, config())
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 1);
-    assert!(summary.error_details.unwrap().contains("no free account name"));
+    assert!(summary
+        .error_details
+        .unwrap()
+        .contains("no free account name"));
     assert!(state(&repo, "u1").await.is_none());
     let creates = dir.log().iter().filter(|l| l.starts_with("create")).count();
     assert_eq!(creates, MAX_CREATE_ATTEMPTS as usize);
@@ -856,7 +941,10 @@ async fn the_birth_year_comes_from_demographics() {
     })
     .await
     .unwrap();
-    engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     let st = state(&repo, "u1").await.unwrap();
     assert_eq!(st.initial_password.as_deref(), Some("Lee2011!"));
     assert_eq!(dir.entry(&st.ad_dn).unwrap().password, "Lee2011!");
@@ -872,8 +960,13 @@ async fn an_unknown_password_placeholder_fails_the_run_before_any_change() {
         pattern: "{lastname}{random4}".into(),
         min_length: 12,
     });
-    repo.upsert_user(&student("u1", "Ann", "Lee")).await.unwrap();
-    let err = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap_err();
+    repo.upsert_user(&student("u1", "Ann", "Lee"))
+        .await
+        .unwrap();
+    let err = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("{lastname}"), "{err}");
     assert!(dir.log().is_empty(), "the directory was not touched");
     let run = repo.get_latest_ad_sync_run().await.unwrap().unwrap();
@@ -904,11 +997,23 @@ async fn groups_keep_unmanaged_members_and_take_new_accounts_at_once() {
     let helpdesk = "CN=Helpdesk,OU=IT,DC=example,DC=com";
     dir.seed(helpdesk, "helpdesk");
     dir.seed_group(STUDENTS_GROUP, &[helpdesk]);
-    let st = provisioned(&repo, &dir, &with_groups(config()), &student("u1", "Ann", "Lee")).await;
+    let st = provisioned(
+        &repo,
+        &dir,
+        &with_groups(config()),
+        &student("u1", "Ann", "Lee"),
+    )
+    .await;
 
     let members = dir.members(STUDENTS_GROUP);
-    assert!(members.iter().any(|m| dn_eq(m, helpdesk)), "kept: {members:?}");
-    assert!(members.iter().any(|m| dn_eq(m, &st.ad_dn)), "added in the same run: {members:?}");
+    assert!(
+        members.iter().any(|m| dn_eq(m, helpdesk)),
+        "kept: {members:?}"
+    );
+    assert!(
+        members.iter().any(|m| dn_eq(m, &st.ad_dn)),
+        "added in the same run: {members:?}"
+    );
 }
 
 #[tokio::test]
@@ -926,7 +1031,10 @@ async fn a_departed_account_leaves_the_group_and_a_moved_one_stays() {
     ann.grades = vec!["10".into()];
     repo.upsert_user(&ann).await.unwrap();
     depart(&repo, &ben).await;
-    let summary = engine(&repo, &dir, cfg).run_sync(false, false).await.unwrap();
+    let summary = engine(&repo, &dir, cfg)
+        .run_sync(false, false)
+        .await
+        .unwrap();
     assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
     let members = dir.members(STUDENTS_GROUP);
     let ann_dn = state(&repo, "u1").await.unwrap().ad_dn;
@@ -942,13 +1050,18 @@ async fn a_departed_account_leaves_the_group_and_a_moved_one_stays() {
 async fn a_second_sync_is_refused_while_one_is_running() {
     let repo = repo().await;
     let dir = FakeDir::new();
-    repo.upsert_user(&student("u1", "Ann", "Lee")).await.unwrap();
+    repo.upsert_user(&student("u1", "Ann", "Lee"))
+        .await
+        .unwrap();
     let held = repo
         .claim_ad_sync_run(false, Utc::now() - Duration::hours(1))
         .await
         .unwrap()
         .expect("first claim");
-    let err = engine(&repo, &dir, config()).run_sync(false, false).await.unwrap_err();
+    let err = engine(&repo, &dir, config())
+        .run_sync(false, false)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("already running"), "{err}");
     assert!(dir.log().is_empty(), "the refused run touched nothing");
     let runs = repo.list_ad_sync_runs(10).await.unwrap();
@@ -960,8 +1073,14 @@ async fn a_second_sync_is_refused_while_one_is_running() {
 async fn a_stale_running_row_is_abandoned_and_the_sync_proceeds() {
     let repo = repo().await;
     let dir = FakeDir::new();
-    repo.upsert_user(&student("u1", "Ann", "Lee")).await.unwrap();
-    let crashed = repo.claim_ad_sync_run(false, Utc::now()).await.unwrap().unwrap();
+    repo.upsert_user(&student("u1", "Ann", "Lee"))
+        .await
+        .unwrap();
+    let crashed = repo
+        .claim_ad_sync_run(false, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
     // A claim that considers everything started before "the future" stale.
     let next = repo
         .claim_ad_sync_run(false, Utc::now() + Duration::hours(1))
@@ -971,10 +1090,24 @@ async fn a_stale_running_row_is_abandoned_and_the_sync_proceeds() {
     let old = repo.get_ad_sync_run(&crashed.id).await.unwrap().unwrap();
     assert_eq!(old.status, AdSyncRunStatus::Failed);
     assert_eq!(old.error_details.as_deref(), Some(ABANDONED_RUN_DETAILS));
-    repo.update_ad_sync_run(&next.id, AdSyncRunStatus::Completed, 0, 0, 0, 0, 0, 0, 0, None)
+    repo.update_ad_sync_run(
+        &next.id,
+        AdSyncRunStatus::Completed,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let summary = engine(&repo, &dir, config())
+        .run_sync(false, false)
         .await
         .unwrap();
-    let summary = engine(&repo, &dir, config()).run_sync(false, false).await.unwrap();
     assert_eq!(summary.users_created, 1);
 }
 
@@ -982,7 +1115,9 @@ async fn a_stale_running_row_is_abandoned_and_the_sync_proceeds() {
 async fn a_dry_run_counts_and_touches_nothing() {
     let repo = repo().await;
     let dir = FakeDir::new();
-    repo.upsert_user(&student("u1", "Ann", "Lee")).await.unwrap();
+    repo.upsert_user(&student("u1", "Ann", "Lee"))
+        .await
+        .unwrap();
     let summary = engine(&repo, &dir, with_groups(config()))
         .run_sync(true, false)
         .await

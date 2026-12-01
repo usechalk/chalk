@@ -451,7 +451,10 @@ pub async fn preview(
         // The derived status, so a committed set with failures reads as
         // `partial` and a dead commit as `interrupted` — the same words the
         // CLI uses — never the stored column.
-        status: counts.display_status(&set, chrono::Utc::now()).as_str().to_string(),
+        status: counts
+            .display_status(&set, chrono::Utc::now())
+            .as_str()
+            .to_string(),
         created_by: set.created_by.clone(),
         created_at: set.created_at.format("%Y-%m-%d %H:%M").to_string(),
         will_apply: page.total - counts.skipped,

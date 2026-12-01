@@ -164,6 +164,18 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// The token cookie's attributes. Strict, so no cross-site request carries
+/// it; readable by script (not HttpOnly), because HTMX echoes it in a header.
+fn token_cookie_attrs(secure: bool) -> CookieAttrs {
+    CookieAttrs {
+        same_site: SameSite::Strict,
+        http_only: false,
+        secure,
+        path: "/",
+        max_age_secs: Some(86400),
+    }
+}
+
 /// Paths that skip CSRF validation.
 const CSRF_EXEMPT_PREFIXES: &[&str] = &[
     "/health",
@@ -333,13 +345,7 @@ pub async fn csrf_middleware(
         let cookie = set_cookie(
             CSRF_COOKIE_NAME,
             &token,
-            &CookieAttrs {
-                same_site: SameSite::Strict,
-                http_only: false,
-                secure: state.config.chalk.cookies_secure(),
-                path: "/",
-                max_age_secs: Some(86400),
-            },
+            &token_cookie_attrs(state.config.chalk.cookies_secure()),
         );
         response
             .headers_mut()
@@ -352,6 +358,73 @@ pub async fn csrf_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CsrfProtection's literal facts are the code's: the safe methods, the
+    /// exempt lists, how each sample path is classified, and the cookie.
+    #[test]
+    fn conforms_to_tla_csrf_protection() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("CsrfProtection");
+        spec.assert_strings(
+            "SafeMethods",
+            crate::authz::SAFE_METHODS.iter().map(|m| m.as_str()),
+        );
+        spec.assert_strings("ExemptPrefixes", CSRF_EXEMPT_PREFIXES.iter().copied());
+        spec.assert_strings("ExemptPaths", CSRF_EXEMPT_PATHS.iter().copied());
+        for method in spec.strings("Methods") {
+            let m = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(
+                needs_token(&m, "/settings/api-tokens"),
+                !spec.strings("SafeMethods").contains(&method),
+                "{method}"
+            );
+        }
+        for (path, class) in spec.pairs("SamplePaths") {
+            let code = if is_csrf_exempt(&path) {
+                "exempt_prefix"
+            } else if CSRF_EXEMPT_PATHS.contains(&path.as_str()) {
+                "exempt_path"
+            } else {
+                assert!(needs_token(&Method::POST, &path), "{path}");
+                "protected"
+            };
+            assert_eq!(code, class, "{path}");
+        }
+        let attrs = token_cookie_attrs(false);
+        spec.assert_value(
+            "TokenCookie",
+            Value::Record(
+                [
+                    ("name".to_string(), Value::from(CSRF_COOKIE_NAME)),
+                    ("same_site".to_string(), Value::from("Strict")),
+                    ("http_only".to_string(), Value::from(attrs.http_only)),
+                    (
+                        "max_age_secs".to_string(),
+                        Value::from(attrs.max_age_secs.unwrap()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        assert_eq!(attrs.same_site, SameSite::Strict);
+    }
+
+    /// Regression (CsrfProtection `NoForgedMutation`): the token check named
+    /// POST/PUT/DELETE, so any other mutating method passed unchecked.
+    #[test]
+    fn every_mutating_method_needs_a_token() {
+        for m in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(needs_token(&m, "/settings/api-tokens"), "{m}");
+        }
+        let custom = Method::from_bytes(b"PURGE").unwrap();
+        assert!(needs_token(&custom, "/settings/api-tokens"));
+        for m in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            assert!(!needs_token(&m, "/settings/api-tokens"), "{m}");
+        }
+        assert!(!needs_token(&Method::POST, "/login"));
+        assert!(!needs_token(&Method::PATCH, "/api/oneroster/v1p1/users"));
+    }
 
     #[test]
     fn generate_csrf_token_is_64_hex_chars() {

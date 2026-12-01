@@ -2304,8 +2304,22 @@ mod tests {
         insert_teacher(&repo).await;
         insert_class(&repo, "class-1", "Math 101").await;
         insert_student(&repo, "student-1", "alice").await;
-        insert_enrollment(&repo, "enr-t1", "teacher-1", "class-1", EnrollmentRole::Teacher).await;
-        insert_enrollment(&repo, "enr-s1", "student-1", "class-1", EnrollmentRole::Student).await;
+        insert_enrollment(
+            &repo,
+            "enr-t1",
+            "teacher-1",
+            "class-1",
+            EnrollmentRole::Teacher,
+        )
+        .await;
+        insert_enrollment(
+            &repo,
+            "enr-s1",
+            "student-1",
+            "class-1",
+            EnrollmentRole::Student,
+        )
+        .await;
         let session_id = insert_portal_session(&repo, "teacher-1").await;
         let state = test_state(repo);
         let response = test_app(state.clone())

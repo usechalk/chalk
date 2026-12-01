@@ -160,6 +160,28 @@ enum WalkState {
 }
 
 impl WalkState {
+    const ALL: [WalkState; 3] = [Self::Resuming, Self::Restarted, Self::Walking];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Resuming => "resuming",
+            Self::Restarted => "restarted",
+            Self::Walking => "walking",
+        }
+    }
+
+    /// A refused fetch from this state walks from page one instead of
+    /// failing the run: only the stored resume point itself is suspect.
+    fn falls_back_on_refusal(self) -> bool {
+        self == Self::Resuming
+    }
+
+    /// A fetch failing from this state, before any page was ingested, keeps
+    /// the stored resume point rather than the token that failed.
+    fn keeps_resume_point(self) -> bool {
+        self == Self::Restarted
+    }
+
     fn starting(has_resume_point: bool) -> Self {
         if has_resume_point {
             Self::Resuming
@@ -180,9 +202,10 @@ impl WalkState {
         failed: Option<&String>,
         resume_point: Option<&String>,
     ) -> Option<String> {
-        match (self, failed) {
-            (Self::Restarted, None) => resume_point.cloned(),
-            _ => failed.cloned(),
+        if self.keeps_resume_point() && failed.is_none() {
+            resume_point.cloned()
+        } else {
+            failed.cloned()
         }
     }
 }
@@ -289,7 +312,7 @@ impl DeviceSyncEngine {
         loop {
             let page = match self.client.list_devices(page_token.as_deref(), None).await {
                 Ok(page) => page,
-                Err(e) if walk == WalkState::Resuming => {
+                Err(e) if walk.falls_back_on_refusal() => {
                     // A page token is only good for so long. One that has
                     // expired (or was mangled) fails identically on every run,
                     // so keeping it would wedge the sync forever. Walk from

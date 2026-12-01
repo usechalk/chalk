@@ -246,6 +246,32 @@ mod tests {
     }
 
     #[test]
+    fn a_page_leaves_the_cursor_running_until_the_last_one() {
+        assert_eq!(
+            DeviceSyncCursorStatus::after_page(true),
+            DeviceSyncCursorStatus::Running
+        );
+        assert_eq!(
+            DeviceSyncCursorStatus::after_page(false),
+            DeviceSyncCursorStatus::Idle
+        );
+    }
+
+    #[test]
+    fn a_run_row_ends_once() {
+        use DeviceSyncRunStatus::*;
+        assert!(!Running.is_terminal());
+        for end in [Succeeded, Failed, Cancelled] {
+            assert!(end.is_terminal());
+            assert!(Running.can_transition_to(end));
+            for next in DeviceSyncRunStatus::ALL {
+                assert!(!end.can_transition_to(*next), "{end:?} -> {next:?}");
+            }
+        }
+        assert!(!Running.can_transition_to(Running));
+    }
+
+    #[test]
     fn counters_hold_values_above_i32_max() {
         let big = i64::from(i32::MAX) + 1;
         let mut c = DeviceSyncCounters::default();

@@ -463,7 +463,10 @@ mod tests {
     fn a_set_password_is_only_overwritten_when_forced() {
         assert_eq!(ExistingPassword::of(None), ExistingPassword::None);
         assert_eq!(ExistingPassword::of(Some("")), ExistingPassword::Empty);
-        assert_eq!(ExistingPassword::of(Some("$argon2id$x")), ExistingPassword::Set);
+        assert_eq!(
+            ExistingPassword::of(Some("$argon2id$x")),
+            ExistingPassword::Set
+        );
         assert!(needs_default_password(ExistingPassword::None, false));
         assert!(needs_default_password(ExistingPassword::Empty, false));
         assert!(!needs_default_password(ExistingPassword::Set, false));

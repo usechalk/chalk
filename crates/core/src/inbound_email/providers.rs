@@ -180,10 +180,7 @@ pub fn postmark_authentication(from: &str, received_spf: &str, spam_tests: &str)
     else {
         return Authentication::Unverified;
     };
-    let spf_aligned = received_spf
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("pass")
+    let spf_aligned = received_spf.trim().to_ascii_lowercase().starts_with("pass")
         && spf_envelope_domain(received_spf).is_some_and(|d| domains_aligned(&d, &from_domain));
     let dkim_aligned = spam_tests
         .split([',', ' ', '\t'])
@@ -207,8 +204,7 @@ fn spf_envelope_domain(received_spf: &str) -> Option<String> {
         .chars()
         .take_while(|c| !matches!(c, ';' | ' ' | '\t'))
         .collect();
-    crate::email::email_domain(value.trim_matches(['<', '>', '"']))
-        .filter(|d| !d.is_empty())
+    crate::email::email_domain(value.trim_matches(['<', '>', '"'])).filter(|d| !d.is_empty())
 }
 
 /// Relaxed alignment: the same domain, or one a subdomain of the other at a

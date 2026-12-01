@@ -509,3 +509,202 @@ async fn the_inventory_links_to_adding_a_device() {
     let (_, html) = get(f.state.clone(), "/devices").await;
     assert!(html.contains("/devices/new"));
 }
+
+fn free_tier() -> chalk_core::config::ModulesConfig {
+    chalk_core::config::ModulesConfig {
+        asset_types_allowed: vec!["chromebook".into()],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn conforms_to_tla_device_register() {
+    let spec = chalk_formal::Spec::load("DeviceRegister");
+    spec.assert_strings("Types", AssetType::ALL.iter().map(|t| t.as_str()));
+    let modules = free_tier();
+    spec.assert_predicate(
+        "FreeTierTypes",
+        AssetType::ALL.iter().copied(),
+        |t| t.as_str(),
+        |t| modules.allows_asset_type(*t),
+    );
+    // A date field's input class -> what an edit does with it: refused by
+    // validation, cleared, or set.
+    let outcome = |raw: &str| {
+        let form = AssetForm {
+            serial_number: "SN".into(),
+            asset_type: "chromebook".into(),
+            status: "active".into(),
+            purchase_date: raw.into(),
+            ..Default::default()
+        };
+        if form.validate().is_err() {
+            "refuse"
+        } else if parse_date(raw).is_some() {
+            "set"
+        } else {
+            "clear"
+        }
+    };
+    spec.assert_mapping(
+        "DateOutcome",
+        [("empty", ""), ("valid", "2026-01-31"), ("garbage", "2024-13-01")],
+        |(class, _)| *class,
+        |(_, raw)| outcome(raw),
+    );
+    let writes = |p: &Patch<String>| {
+        AssetPatch {
+            notes: p.clone(),
+            ..Default::default()
+        }
+        .changes()
+        .iter()
+        .any(|(col, _)| *col == "notes")
+    };
+    spec.assert_mapping(
+        "PatchWrites",
+        [
+            ("unchanged", Patch::Unchanged),
+            ("set", Patch::Set("x".to_string())),
+            ("clear", Patch::Clear),
+        ],
+        |(kind, _)| *kind,
+        |(_, p)| writes(p),
+    );
+}
+
+/// An unreadable date used to parse as "no date", and the edit wrote a
+/// Clear: the stored purchase date silently vanished.
+#[tokio::test]
+async fn an_unreadable_date_is_refused_not_cleared() {
+    let f = fixture().await;
+    post(
+        f.state.clone(),
+        NEW_PATH,
+        "serial_number=SN-D&asset_type=laptop&status=active&purchase_date=2025-08-01",
+    )
+    .await;
+    let asset = f.repo.get_asset_by_serial("SN-D").await.unwrap().unwrap();
+    let (_, location) = post(
+        f.state.clone(),
+        &format!("/devices/{}/edit", asset.id),
+        "serial_number=SN-D&asset_type=laptop&status=active&purchase_date=2025-13-01",
+    )
+    .await;
+    assert!(location.contains("err="), "got {location}");
+    let after = f.repo.get_asset(&asset.id).await.unwrap().unwrap();
+    assert_eq!(after.purchase_date, parse_date("2025-08-01"));
+}
+
+fn scoped_to(school: &str) -> crate::authz::Principal {
+    let mut p = crate::authz::Principal::unrestricted(Actor::shared_admin());
+    p.scope = chalk_core::models::site_scope::SiteScope::Schools {
+        schools: vec![school.into()],
+        include_unscoped: false,
+    };
+    p
+}
+
+fn form(serial: &str, school: &str) -> AssetForm {
+    AssetForm {
+        serial_number: serial.into(),
+        asset_type: "chromebook".into(),
+        status: "active".into(),
+        school: school.into(),
+        ..Default::default()
+    }
+}
+
+/// A building technician can neither add a device at another school (or to
+/// the unassigned pool without the grant) nor move one of theirs there.
+#[tokio::test]
+async fn a_scoped_technician_cannot_place_a_device_outside_their_schools() {
+    let f = fixture().await;
+    f.repo
+        .upsert_org(&Org {
+            sourced_id: "org-2".into(),
+            status: Status::Active,
+            date_last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            metadata: None,
+            name: "Shelbyville High".into(),
+            org_type: OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+    let tech = scoped_to("org-1");
+    for school in ["org-2", ""] {
+        let res = create(
+            State(f.state.clone()),
+            axum::Extension(Actor::shared_admin()),
+            axum::Extension(tech.clone()),
+            axum::Form(form("SN-X", school)),
+        )
+        .await;
+        let location = res.headers()["location"].to_str().unwrap();
+        assert!(location.starts_with(NEW_PATH), "{school:?}: {location}");
+        assert!(f.repo.get_asset_by_serial("SN-X").await.unwrap().is_none());
+    }
+
+    // Inside the boundary it works, and moving it out is refused.
+    create(
+        State(f.state.clone()),
+        axum::Extension(Actor::shared_admin()),
+        axum::Extension(tech.clone()),
+        axum::Form(form("SN-Y", "org-1")),
+    )
+    .await;
+    let mine = f.repo.get_asset_by_serial("SN-Y").await.unwrap().unwrap();
+    assert_eq!(mine.school_org_sourced_id.as_deref(), Some("org-1"));
+    let res = update(
+        State(f.state.clone()),
+        Path(mine.id.clone()),
+        axum::Extension(Actor::shared_admin()),
+        axum::Extension(tech),
+        axum::Form(form("SN-Y", "org-2")),
+    )
+    .await;
+    let location = res.headers()["location"].to_str().unwrap();
+    assert!(location.contains("/edit?err="), "got {location}");
+    let after = f.repo.get_asset(&mine.id).await.unwrap().unwrap();
+    assert_eq!(after.school_org_sourced_id.as_deref(), Some("org-1"));
+}
+
+/// D8 holds on the edit door too: on the free tier a Chromebook cannot be
+/// edited into a laptop.
+#[tokio::test]
+async fn the_plan_gate_holds_when_editing_a_device_type() {
+    let f = fixture().await;
+    let mut config = ChalkConfig::generate_default();
+    config.modules = free_tier();
+    let assets: Arc<dyn AssetRepository> = f.repo.clone();
+    let events: Arc<dyn AssetEventRepository> = f.repo.clone();
+    let chalk_repo: Arc<dyn ChalkRepository> = f.repo.clone();
+    let state = Arc::new(AppState::new(chalk_repo, config).with_assets(assets, events));
+    post(
+        state.clone(),
+        NEW_PATH,
+        "serial_number=SN-CB&asset_type=chromebook&status=active",
+    )
+    .await;
+    let cb = f.repo.get_asset_by_serial("SN-CB").await.unwrap().unwrap();
+    let (_, location) = post(
+        state.clone(),
+        &format!("/devices/{}/edit", cb.id),
+        "serial_number=SN-CB&asset_type=laptop&status=active",
+    )
+    .await;
+    assert!(location.contains("err="), "got {location}");
+    let after = f.repo.get_asset(&cb.id).await.unwrap().unwrap();
+    assert_eq!(after.asset_type, AssetType::Chromebook);
+    // An edit that keeps the type is unaffected.
+    let (_, location) = post(
+        state,
+        &format!("/devices/{}/edit", cb.id),
+        "serial_number=SN-CB&asset_type=chromebook&status=storage",
+    )
+    .await;
+    assert_eq!(location, format!("/devices/{}", cb.id));
+}

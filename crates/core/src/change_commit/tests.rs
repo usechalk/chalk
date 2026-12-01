@@ -1107,7 +1107,7 @@ fn the_commit_job_payload_round_trips() {
 
 /// A committed set with a failure, ready to be re-armed.
 async fn failed_commit(f: &Fx, id: &str) -> Arc<dyn JobRepository> {
-    device(&f, "a", AssetStatus::Active, None).await;
+    device(f, "a", AssetStatus::Active, None).await;
     google_move_set(f, id, &[("a", "g-a")]).await;
     commit_with(f, Arc::new(UnavailableWriter::new("no write-back")), id, 1).await;
     f.repo.clone()
@@ -1203,6 +1203,33 @@ async fn re_arming_refuses_a_discarded_set_and_a_live_commit() {
         .unwrap()
         .expect("interrupted, and no commit job running");
     assert_eq!(done.items, 1);
+}
+
+/// The regression: `retry-failed` counted a never-committed plan's pending
+/// items as retryable and queued a commit for it — committing from the CLI a
+/// plan nobody approved in the preview. A planned set is refused, untouched.
+#[tokio::test]
+async fn re_arming_refuses_a_plan_that_was_never_committed() {
+    let f = fixture().await;
+    let jobs: Arc<dyn JobRepository> = f.repo.clone();
+    device(&f, "a", AssetStatus::Active, None).await;
+    let (id, _, _) = plan_status(&f, AssetStatus::Repair).await;
+
+    assert!(matches!(
+        rearm_for_retry(&f.sets, &jobs, &id).await.unwrap(),
+        Err(RearmRefusal::NotRearmable {
+            shown: crate::models::change_set::ChangeSetDisplayStatus::Planned
+        })
+    ));
+    let queued = jobs
+        .list_jobs(&JobFilter::default(), PageRequest::new(10, 0))
+        .await
+        .unwrap();
+    assert_eq!(queued.total, 0, "no commit job was queued");
+    assert_eq!(
+        f.sets.get_change_set(&id).await.unwrap().unwrap().status,
+        ChangeSetStatus::Planned
+    );
 }
 
 #[tokio::test]

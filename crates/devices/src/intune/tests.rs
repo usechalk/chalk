@@ -107,3 +107,75 @@ async fn a_refused_token_is_an_error_that_does_not_echo_the_secret() {
         "the client secret must never appear in an error"
     );
 }
+
+/// Regression (MdmInventoryPaging, TokenStaysOnGraph): a next link to another
+/// host would have been requested with the bearer token. It is refused, and
+/// the other host never hears from us.
+#[tokio::test]
+async fn an_off_host_next_link_is_refused_and_never_requested() {
+    let graph = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/contoso.k12.test/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "tok-123", "expires_in": 3599
+        })))
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/deviceManagement/managedDevices"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{"id": "int-1"}],
+            "@odata.nextLink": format!("{}/v1.0/deviceManagement/managedDevices?page=2", elsewhere.uri())
+        })))
+        .mount(&graph)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"value": []})))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+
+    let err = IntuneConnector::new(config(&graph.uri()))
+        .fetch_devices()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("next link"), "{err}");
+    assert!(!err.to_string().contains("page=2"), "the link itself is not echoed");
+}
+
+/// A next link back to a page already read fails rather than spinning.
+#[tokio::test]
+async fn a_next_link_loop_fails_instead_of_spinning() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/contoso.k12.test/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "tok-123", "expires_in": 3599
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/deviceManagement/managedDevices"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{"id": "int-1"}],
+            "@odata.nextLink": format!("{}/v1.0/deviceManagement/managedDevices?$top=200", server.uri())
+        })))
+        .mount(&server)
+        .await;
+    let err = IntuneConnector::new(config(&server.uri()))
+        .fetch_devices()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("looped"), "{err}");
+}
+
+#[test]
+fn next_links_are_followed_only_on_the_graph_host() {
+    let base = "https://graph.microsoft.com";
+    assert!(follows_from("https://graph.microsoft.com/v1.0/x?y=1", base));
+    assert!(follows_from("https://graph.microsoft.com/v1.0/x", "https://graph.microsoft.com/"));
+    assert!(!follows_from("https://graph.microsoft.com.evil.test/v1.0/x", base));
+    assert!(!follows_from("http://graph.microsoft.com/v1.0/x", base), "scheme matters");
+    assert!(!follows_from("https://evil.test/https://graph.microsoft.com/", base));
+}

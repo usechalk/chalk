@@ -29,20 +29,34 @@ const OUS_PATH: &str = "/admin/directory/v1/customer/my_customer/orgunits";
 
 // ---------------------------------------------------------------- fakes ---
 
+/// Someone else writing to a row in the middle of a run: applied when the
+/// engine writes that row's hardware fields, i.e. after the run's snapshot
+/// and before its guarded assignment write — the exact race window.
+type Interleave = Box<dyn Fn(&mut Asset) + Send + Sync>;
+
 #[derive(Default)]
 struct FakeAssets {
     rows: Mutex<Vec<Asset>>,
     /// Events written through the transactional compound op, kept apart from
     /// `FakeEvents` so a test can tell which path wrote a given event.
     compound_events: Mutex<Vec<NewAssetEvent>>,
+    /// `(asset id, what happens to it)` mid-run.
+    interleave: Mutex<Option<(String, Interleave)>>,
+    /// Inserting the device with this Google id fails, as a database that
+    /// has gone away does.
+    fail_insert_of: Mutex<Option<String>>,
 }
 
 impl FakeAssets {
     fn with(assets: Vec<Asset>) -> Arc<Self> {
         Arc::new(Self {
             rows: Mutex::new(assets),
-            compound_events: Mutex::new(Vec::new()),
+            ..Default::default()
         })
+    }
+
+    fn interleave(&self, id: &str, f: impl Fn(&mut Asset) + Send + Sync + 'static) {
+        *self.interleave.lock().unwrap() = Some((id.to_string(), Box::new(f)));
     }
 
     fn all(&self) -> Vec<Asset> {
@@ -118,6 +132,11 @@ impl AssetRepository for FakeAssets {
     }
 
     async fn upsert_asset(&self, asset: &Asset) -> Result<()> {
+        if self.fail_insert_of.lock().unwrap().as_deref() == asset.google_device_id.as_deref()
+            && asset.google_device_id.is_some()
+        {
+            return Err(ChalkError::Sync("database is unavailable".into()));
+        }
         let mut rows = self.rows.lock().unwrap();
         match rows.iter_mut().find(|a| a.id == asset.id) {
             Some(existing) => *existing = asset.clone(),
@@ -195,6 +214,11 @@ impl AssetRepository for FakeAssets {
         match rows.iter_mut().find(|a| a.id == id) {
             Some(asset) => {
                 apply_patch(asset, patch);
+                if let Some((target, f)) = self.interleave.lock().unwrap().as_ref() {
+                    if target == id {
+                        f(asset);
+                    }
+                }
                 Ok(true)
             }
             None => Ok(false),
@@ -1175,4 +1199,270 @@ async fn the_page_size_config_reaches_the_wire() {
         config(),
     );
     engine.run_sync(false).await.unwrap();
+}
+
+// ------------------------------------------------- regressions (TLA+) ---
+
+/// Regression (ChromeOsDeviceSync, SyncNeverWedged): an expired stored page
+/// token used to fail every later run forever. A refused resume point now
+/// falls back to a fresh walk in the same run.
+#[tokio::test]
+async fn a_refused_resume_point_falls_back_to_a_fresh_walk() {
+    let mut cursor = DeviceSyncCursor::idle(DeviceSyncResource::ChromeOsDevices);
+    cursor.page_token = Some("stale".into());
+    cursor.status = DeviceSyncCursorStatus::Error;
+    let h = harness(Vec::new(), FakeState::with_cursor(cursor)).await;
+
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .and(query_param("pageToken", "stale"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": {"code": 400, "errors": [{"reason": "invalid", "message": "Invalid Value"}]}
+        })))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [device("dev-1")]
+        })))
+        .mount(&h.server)
+        .await;
+
+    let engine = h.engine(config(), FakeRoster::new(Vec::new())).await;
+    let summary = engine.run_sync(false).await.unwrap();
+    assert_eq!(summary.counters.devices_seen, 1, "the fresh walk ran");
+    let last = h.state.writes().pop().unwrap();
+    assert_eq!(last.page_token, None);
+    assert_eq!(last.status, DeviceSyncCursorStatus::Idle);
+    assert_eq!(h.state.run().status, DeviceSyncRunStatus::Succeeded);
+}
+
+/// Regression (FailureKeepsTheResumePoint): when the fresh walk fails too,
+/// before ingesting anything, Google was the problem rather than the token,
+/// so the resume point is kept for the next run.
+#[tokio::test]
+async fn a_resume_point_survives_an_outage_on_the_fallback_walk() {
+    let mut cursor = DeviceSyncCursor::idle(DeviceSyncResource::ChromeOsDevices);
+    cursor.page_token = Some("page-9".into());
+    let h = harness(Vec::new(), FakeState::with_cursor(cursor)).await;
+
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(500).set_body_string("down"))
+        .mount(&h.server)
+        .await;
+
+    let engine = h.engine(config(), FakeRoster::new(Vec::new())).await;
+    assert!(engine.run_sync(false).await.is_err());
+    let last = h.state.writes().pop().unwrap();
+    assert_eq!(last.page_token.as_deref(), Some("page-9"));
+    assert_eq!(last.status, DeviceSyncCursorStatus::Error);
+}
+
+/// Regression (CursorRunningOnlyWhileWalking): a device that could not be
+/// written used to fail the run with the cursor still saying `running`. The
+/// failed page is now recorded so the next run retries exactly it.
+#[tokio::test]
+async fn an_ingest_failure_records_the_page_to_retry() {
+    let h = harness(Vec::new(), Arc::new(FakeState::default())).await;
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [device("dev-1")],
+            "nextPageToken": "page-2"
+        })))
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .and(query_param("pageToken", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [device("dev-2")]
+        })))
+        .mount(&h.server)
+        .await;
+
+    // Page one lands; the database goes away during page two.
+    *h.assets.fail_insert_of.lock().unwrap() = Some("dev-2".into());
+    let engine = h.engine(config(), FakeRoster::new(Vec::new())).await;
+    assert!(engine.run_sync(false).await.is_err());
+    let last = h.state.writes().pop().unwrap();
+    assert_eq!(last.status, DeviceSyncCursorStatus::Error, "never left `running`");
+    assert_eq!(last.page_token.as_deref(), Some("page-2"), "the unfinished page");
+    assert!(last.error_message.unwrap().contains("unavailable"));
+}
+
+/// Regression (LastFullNeverRegresses): a slow run persisting a page after a
+/// fast run finished used to write back the older `last_full_sync_at` it read
+/// at start. Both backends now keep the greatest.
+#[tokio::test]
+async fn last_full_sync_at_never_moves_backwards() {
+    use chalk_core::db::sqlite::SqliteRepository;
+    use chalk_core::db::DatabasePool;
+    use chrono::TimeZone;
+    let repo = match DatabasePool::new_sqlite_memory().await.unwrap() {
+        DatabasePool::Sqlite(p) => SqliteRepository::new(p),
+        DatabasePool::Postgres(_) => unreachable!("tests use sqlite memory"),
+    };
+    let newer = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+    let older = Utc.with_ymd_and_hms(2026, 11, 1, 9, 30, 15).unwrap();
+
+    let mut fast = DeviceSyncCursor::idle(DeviceSyncResource::ChromeOsDevices);
+    fast.last_full_sync_at = Some(newer);
+    repo.upsert_cursor(&fast).await.unwrap();
+
+    let mut slow = DeviceSyncCursor::idle(DeviceSyncResource::ChromeOsDevices);
+    slow.page_token = Some("page-3".into());
+    slow.status = DeviceSyncCursorStatus::Running;
+    slow.last_full_sync_at = Some(older);
+    repo.upsert_cursor(&slow).await.unwrap();
+
+    let got = repo
+        .get_cursor(DeviceSyncResource::ChromeOsDevices)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.last_full_sync_at, Some(newer));
+    assert_eq!(got.page_token.as_deref(), Some("page-3"), "the rest still lands");
+}
+
+/// Regression (DeviceMatchingLadder, HumanDecisionIsFinal): a run's write
+/// from its start-of-run snapshot used to overwrite an operator's resolve
+/// made while the run was walking.
+#[tokio::test]
+async fn a_human_decision_made_mid_run_is_never_overwritten() {
+    let mut existing = Asset::new("a-1");
+    existing.google_device_id = Some("dev-1".into());
+    existing.match_state = MatchState::Unmatched;
+    let h = harness(vec![existing], Arc::new(FakeState::default())).await;
+    h.assets.interleave("a-1", |row| {
+        row.match_state = MatchState::Manual;
+        row.assigned_user_sourced_id = Some("u-chosen".into());
+    });
+
+    let mut dev = device("dev-1");
+    dev["annotatedUser"] = serde_json::json!("jdoe@school.edu");
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [dev]
+        })))
+        .mount(&h.server)
+        .await;
+
+    let roster = FakeRoster::new(vec![user("u-jdoe", "jdoe@school.edu")]);
+    let summary = h.engine(config(), roster).await.run_sync(false).await.unwrap();
+
+    let row = h.assets.by_device_id("dev-1").unwrap();
+    assert_eq!(row.match_state, MatchState::Manual);
+    assert_eq!(row.assigned_user_sourced_id.as_deref(), Some("u-chosen"));
+    assert!(
+        h.assets.compound_events.lock().unwrap().is_empty(),
+        "a refused assignment leaves no history row behind"
+    );
+    assert_eq!(summary.counters.devices_matched, 0);
+    assert_eq!(summary.counters.devices_unmatched, 0);
+}
+
+/// Regression (NoAuditWithoutAChange): an overlapping run that assigned the
+/// row first used to be followed by a second `assigned` history row from the
+/// slower run's stale snapshot.
+#[tokio::test]
+async fn an_assignment_another_run_already_made_is_not_recorded_twice() {
+    let mut existing = Asset::new("a-1");
+    existing.google_device_id = Some("dev-1".into());
+    existing.match_state = MatchState::Unmatched;
+    let h = harness(vec![existing], Arc::new(FakeState::default())).await;
+    h.assets.interleave("a-1", |row| {
+        row.match_state = MatchState::Matched;
+        row.assigned_user_sourced_id = Some("u-jdoe".into());
+    });
+
+    let mut dev = device("dev-1");
+    dev["annotatedUser"] = serde_json::json!("jdoe@school.edu");
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [dev]
+        })))
+        .mount(&h.server)
+        .await;
+
+    let roster = FakeRoster::new(vec![user("u-jdoe", "jdoe@school.edu")]);
+    h.engine(config(), roster).await.run_sync(false).await.unwrap();
+    assert!(h.assets.compound_events.lock().unwrap().is_empty());
+    let row = h.assets.by_device_id("dev-1").unwrap();
+    assert_eq!(row.assigned_user_sourced_id.as_deref(), Some("u-jdoe"));
+}
+
+#[test]
+fn the_snapshot_guard_pins_state_and_assignee() {
+    let mut snap = Asset::new("a");
+    snap.match_state = MatchState::Matched;
+    snap.assigned_user_sourced_id = Some("u-1".into());
+    let guard = snapshot_guard(&snap);
+    assert!(guard.admits(MatchState::Matched, Some("u-1")));
+    assert!(!guard.admits(MatchState::Matched, Some("u-2")), "re-assigned meanwhile");
+    assert!(!guard.admits(MatchState::Manual, Some("u-1")), "a human decided");
+    assert!(!guard.admits(MatchState::Unmatched, None));
+}
+
+#[test]
+fn conforms_to_tla_chromeos_device_sync() {
+    let spec = chalk_formal::Spec::load("ChromeOsDeviceSync");
+    spec.assert_strings(
+        "CursorStatuses",
+        DeviceSyncCursorStatus::ALL.iter().map(|s| s.as_str()),
+    );
+    spec.assert_strings(
+        "RunStatuses",
+        DeviceSyncRunStatus::ALL.iter().map(|s| s.as_str()),
+    );
+    spec.assert_predicate(
+        "TerminalRunStatuses",
+        DeviceSyncRunStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| s.is_terminal(),
+    );
+    spec.assert_relation(
+        "RunTransitions",
+        DeviceSyncRunStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |a, b| a.can_transition_to(*b),
+    );
+    spec.assert_mapping(
+        "StatusAfterPage",
+        [true, false],
+        |more| if *more { "more" } else { "last" },
+        |more| DeviceSyncCursorStatus::after_page(*more).as_str(),
+    );
+    spec.assert_strings("WalkStates", WalkState::ALL.iter().map(|w| w.as_str()));
+    spec.assert_predicate(
+        "FallsBackFrom",
+        WalkState::ALL,
+        |w| w.as_str(),
+        |w| w.falls_back_on_refusal(),
+    );
+    spec.assert_predicate(
+        "KeepsResumePointIn",
+        WalkState::ALL,
+        |w| w.as_str(),
+        |w| w.keeps_resume_point(),
+    );
+    // token_to_keep agrees with the spec's FetchFail: the resume point only
+    // from a restarted walk that ingested nothing.
+    let resume = Some("r".to_string());
+    let failed = Some("f".to_string());
+    assert_eq!(
+        WalkState::Restarted.token_to_keep(None, resume.as_ref()),
+        resume
+    );
+    assert_eq!(
+        WalkState::Walking.token_to_keep(failed.as_ref(), resume.as_ref()),
+        failed
+    );
+    assert_eq!(WalkState::Walking.token_to_keep(None, resume.as_ref()), None);
 }

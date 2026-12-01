@@ -36,8 +36,7 @@ use chalk_core::cookies::{clear_cookie, set_cookie, CookieAttrs, SameSite};
 use chalk_core::models::page::PageRequest;
 use chalk_core::models::sso::PortalSession;
 use chalk_core::models::ticket::{
-    NewTicketComment, RequesterMatch, Ticket, TicketFilter, TicketPriority, TicketScope,
-    TicketSort,
+    NewTicketComment, RequesterMatch, Ticket, TicketFilter, TicketPriority, TicketScope, TicketSort,
 };
 use chalk_core::models::user::User;
 use chalk_core::ticket_service::NewTicket;
@@ -683,8 +682,8 @@ pub async fn reply(
     // their roster id, so on a ticket they own by address (mailed in before
     // their account synced) it is still recognised as theirs: it brings a
     // finished ticket back to IT and is never counted as IT's first response.
-    let comment = NewTicketComment::reply(&id, &user.sourced_id, &text)
-        .with_author_email(user.email.clone());
+    let comment =
+        NewTicketComment::reply(&id, &user.sourced_id, &text).with_author_email(user.email.clone());
     match tickets.append_comment(&comment).await {
         Ok(saved) => {
             crate::ticket_files::store_all(&state, &id, Some(saved.id), files).await;

@@ -1207,8 +1207,7 @@ impl ChalkConfig {
             }
 
             // token_url is required for IC and Skyward (not derivable from base_url)
-            if self.sis.enabled && provider.requires_token_url() && self.sis.token_url.is_none()
-            {
+            if self.sis.enabled && provider.requires_token_url() && self.sis.token_url.is_none() {
                 return Err(ChalkError::Config(format!(
                     "sis.token_url is required for {provider:?} provider"
                 )));
@@ -2321,7 +2320,10 @@ excluded_fields = ["demographics.birthDate"]
         let hook = &cfg.webhooks[0];
         assert_eq!(hook.security, WebhookSecurityMode::Encrypted);
         let scoping = hook.scoping().unwrap();
-        assert_eq!(scoping.entity_types, vec![EntityType::User, EntityType::Enrollment]);
+        assert_eq!(
+            scoping.entity_types,
+            vec![EntityType::User, EntityType::Enrollment]
+        );
         assert_eq!(scoping.org_sourced_ids, vec!["org-001"]);
         assert_eq!(scoping.roles, vec!["student", "teacher"]);
         assert_eq!(scoping.excluded_fields, vec!["demographics.birthDate"]);
@@ -2349,7 +2351,10 @@ excluded_fields = ["demographics.birthDate"]
             "[[webhooks]]\nname = \"A\"\nurl = \"https://a.example\"\nsecret = \"s\"\nentity_types = [\"users\"]\n",
         )
         .unwrap_err();
-        assert!(err.to_string().contains("unknown entity type 'users'"), "{err}");
+        assert!(
+            err.to_string().contains("unknown entity type 'users'"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2401,18 +2406,34 @@ excluded_fields = ["demographics.birthDate"]
     fn conforms_to_tla_chalk_config() {
         let spec = chalk_formal::Spec::load("ChalkConfig");
         spec.assert_strings("Providers", SisProvider::ALL.iter().map(|p| p.wire_name()));
-        spec.assert_predicate("NeedsBaseUrl", SisProvider::ALL, |p| p.wire_name(), |p| {
-            p.requires_base_url()
-        });
-        spec.assert_predicate("NeedsTokenUrl", SisProvider::ALL, |p| p.wire_name(), |p| {
-            p.requires_token_url()
-        });
-        spec.assert_predicate("NeedsCsvDir", SisProvider::ALL, |p| p.wire_name(), |p| {
-            p.requires_csv_dir()
-        });
-        spec.assert_strings("EntityTypeWords", EntityType::ALL.iter().map(|t| t.as_str()));
+        spec.assert_predicate(
+            "NeedsBaseUrl",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            |p| p.requires_base_url(),
+        );
+        spec.assert_predicate(
+            "NeedsTokenUrl",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            |p| p.requires_token_url(),
+        );
+        spec.assert_predicate(
+            "NeedsCsvDir",
+            SisProvider::ALL,
+            |p| p.wire_name(),
+            |p| p.requires_csv_dir(),
+        );
+        spec.assert_strings(
+            "EntityTypeWords",
+            EntityType::ALL.iter().map(|t| t.as_str()),
+        );
         for (name, slug) in spec.mapping("SlugOf") {
-            assert_eq!(chalk_formal::Value::Str(webhook_slug(&name)), slug, "{name}");
+            assert_eq!(
+                chalk_formal::Value::Str(webhook_slug(&name)),
+                slug,
+                "{name}"
+            );
         }
         for scheme in spec.strings("UrlSchemes") {
             assert!(is_http_url(&format!("{scheme}hook.example/in")), "{scheme}");
@@ -2439,9 +2460,15 @@ excluded_fields = ["demographics.birthDate"]
         }
         for key in spec.strings("ScopingKeys") {
             let block = format!("[[webhooks]]\n{base}[webhooks.scoping]\n{key} = []\n");
-            assert!(with_webhooks(&block).is_ok(), "scoping.{key} should be accepted");
+            assert!(
+                with_webhooks(&block).is_ok(),
+                "scoping.{key} should be accepted"
+            );
             let typo = format!("[[webhooks]]\n{base}[webhooks.scoping]\n{key}x = []\n");
-            assert!(with_webhooks(&typo).is_err(), "scoping.{key}x should be refused");
+            assert!(
+                with_webhooks(&typo).is_err(),
+                "scoping.{key}x should be refused"
+            );
         }
     }
 

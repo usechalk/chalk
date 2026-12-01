@@ -231,7 +231,7 @@ pub enum AuthorizeDecision {
     /// the client with `error=access_denied` and no code.
     Denied,
     /// Signed in and admitted.
-    Granted(User),
+    Granted(Box<User>),
 }
 
 /// Decide an authorize request for `partner`.
@@ -245,7 +245,7 @@ pub async fn authorize_decision(
         return Ok(AuthorizeDecision::Login);
     };
     if user_may_use_partner(repo, &user, partner).await {
-        Ok(AuthorizeDecision::Granted(user))
+        Ok(AuthorizeDecision::Granted(Box::new(user)))
     } else {
         Ok(AuthorizeDecision::Denied)
     }
@@ -717,6 +717,9 @@ mod tests {
 
     #[test]
     fn escape_html_escapes_markup() {
-        assert_eq!(escape_html(r#"<a href="x">'&'</a>"#), "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;");
+        assert_eq!(
+            escape_html(r#"<a href="x">'&'</a>"#),
+            "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;"
+        );
     }
 }

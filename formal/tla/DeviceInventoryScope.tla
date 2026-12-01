@@ -87,27 +87,29 @@ Served(n, offset, want) ==
 RecordedActor(p) == p
 
 VARIABLES resp,      \* the last response: what was shown, to whom
-          written,   \* device -> the actors recorded on its audit rows
-          writers,   \* device -> the principals who actually wrote to it
+          lastWrite, \* the last write: device, who made it, who the audit row names
           client     \* an API client's walk: rows collected, done?
 
-vars == <<resp, written, writers, client>>
+vars == <<resp, lastWrite, client>>
+
+NoWrite == [device |-> "none", writer |-> "district", recorded |-> "district"]
+\* Each step is one request; the state keeps only what that request did, so
+\* the three kinds of request add to the state space rather than multiply it.
+NoWalk  == [principal |-> "district", limit |-> 1, offset |-> 0, got |-> 0, done |-> TRUE]
 
 NoResp == [principal |-> "district", kind |-> "none", rows |-> {}, count |-> 0, found |-> FALSE]
 
 TypeOK ==
     /\ resp.principal \in Principals
     /\ resp.rows \subseteq Devices
-    /\ written \in [Devices -> SUBSET Principals]
-    /\ writers \in [Devices -> SUBSET Principals]
+    /\ lastWrite \in [device: Devices \cup {"none"}, writer: Principals, recorded: Principals]
     /\ client \in [principal: Principals, limit: 1..ApiMaxLimit, offset: 0..Cardinality(Devices) + ApiMaxLimit,
                    got: 0..Cardinality(Devices), done: BOOLEAN]
 
 Init ==
     /\ resp = NoResp
-    /\ written = [d \in Devices |-> {}]
-    /\ writers = [d \in Devices |-> {}]
-    /\ client = [principal |-> "district", limit |-> 1, offset |-> 0, got |-> 0, done |-> TRUE]
+    /\ lastWrite = NoWrite
+    /\ client = NoWalk
 
 \* ---- Listings and counts ------------------------------------------------
 List(p, l) ==
@@ -121,7 +123,7 @@ List(p, l) ==
                     ELSE Cardinality(rows)
            shown == CHOOSE S \in SUBSET rows: Cardinality(S) = k
        IN resp' = [principal |-> p, kind |-> l, rows |-> shown, count |-> Cardinality(shown), found |-> FALSE]
-    /\ UNCHANGED <<written, writers, client>>
+    /\ lastWrite' = NoWrite /\ client' = NoWalk
 
 Count(p, c) ==
     /\ c \in ScopedCounts
@@ -129,7 +131,7 @@ Count(p, c) ==
                   [] c = "inventory_unmatched" -> Cardinality(Visible(p) \ Matched)
                   [] OTHER -> Cardinality(Visible(p))
        IN resp' = [principal |-> p, kind |-> c, rows |-> {}, count |-> n, found |-> FALSE]
-    /\ UNCHANGED <<written, writers, client>>
+    /\ lastWrite' = NoWrite /\ client' = NoWalk
 
 \* ---- By id --------------------------------------------------------------
 ById(p, h, id) ==
@@ -138,16 +140,15 @@ ById(p, h, id) ==
        /\ resp' = [principal |-> p, kind |-> h, rows |-> IF found THEN {id} ELSE {},
                    count |-> 0, found |-> found]
        /\ IF found /\ h \in WritingHandlers
-          THEN /\ written' = [written EXCEPT ![id] = @ \cup {RecordedActor(p)}]
-               /\ writers' = [writers EXCEPT ![id] = @ \cup {p}]
-          ELSE UNCHANGED <<written, writers>>
-    /\ UNCHANGED client
+          THEN lastWrite' = [device |-> id, writer |-> p, recorded |-> RecordedActor(p)]
+          ELSE lastWrite' = NoWrite
+    /\ client' = NoWalk
 
 \* ---- An API client walking every page -----------------------------------
 ApiStart(p, limit) ==
     /\ client.done
     /\ client' = [principal |-> p, limit |-> limit, offset |-> 0, got |-> 0, done |-> FALSE]
-    /\ UNCHANGED <<resp, written, writers>>
+    /\ resp' = NoResp /\ lastWrite' = NoWrite
 
 \* One request: the server reads windows of Cap until it has `limit` rows;
 \* the client stops at the first short page.
@@ -157,7 +158,7 @@ ApiPage ==
            page == Served(n, client.offset, client.limit)
        IN client' = [client EXCEPT !.got = @ + page, !.offset = @ + client.limit,
                                    !.done = page < client.limit]
-    /\ UNCHANGED <<resp, written, writers>>
+    /\ resp' = NoResp /\ lastWrite' = NoWrite
 
 Next ==
     \/ \E p \in Principals:
@@ -176,8 +177,8 @@ NoCrossSiteRead == resp.rows \subseteq Visible(resp.principal)
 \* A count is a count of what the caller may see, never more.
 CountsStayInScope == resp.kind \in ScopedCounts => resp.count <= Cardinality(Visible(resp.principal))
 
-\* Only a principal who may see a device has ever written to it.
-NoCrossSiteWrite == \A d \in Devices: \A p \in writers[d]: d \in Visible(p)
+\* Only a principal who may see a device writes to it.
+NoCrossSiteWrite == lastWrite.device # "none" => lastWrite.device \in Visible(lastWrite.writer)
 
 \* An out-of-scope device answers exactly like a missing one.
 OutOfScopeIsNotFound ==
@@ -185,7 +186,7 @@ OutOfScopeIsNotFound ==
 
 \* The audit rows name the principals who made the changes, not one shared
 \* administrator for everyone.
-WritesNameTheirAuthor == \A d \in Devices: written[d] = writers[d]
+WritesNameTheirAuthor == lastWrite.recorded = lastWrite.writer
 
 ExportIsComplete ==
     resp.kind = "export" /\ Cardinality(Visible(resp.principal)) <= ExportMax

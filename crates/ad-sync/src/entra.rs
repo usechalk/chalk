@@ -574,9 +574,7 @@ impl<R: ChalkRepository + ?Sized> EntraSyncEngine<R> {
             (_, Some((user, _))) => self.upn_for(user),
             _ => String::new(),
         };
-        let mut object_id = state
-            .map(|s| s.entra_object_id.clone())
-            .unwrap_or_default();
+        let mut object_id = state.map(|s| s.entra_object_id.clone()).unwrap_or_default();
         let mut found: Option<Option<GraphUser>> = None;
 
         for call in situation.calls() {
@@ -643,7 +641,8 @@ impl<R: ChalkRepository + ?Sized> EntraSyncEngine<R> {
                         Some((user, _)) if object_id.is_empty() => self.upn_for(user),
                         _ => upn.clone(),
                     };
-                    self.save(user_id, state, &object_id, &upn, "", status).await?;
+                    self.save(user_id, state, &object_id, &upn, "", status)
+                        .await?;
                 }
                 return Ok(());
             }

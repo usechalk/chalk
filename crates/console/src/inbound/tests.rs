@@ -170,14 +170,20 @@ async fn the_door_answers_as_the_spec_says() {
     };
     let closed = fixture_with(ChalkConfig::generate_default()).await;
     assert_eq!(
-        post(&closed, INBOUND_PATH, &postmark("m1", "s", "b")).await.as_u16(),
+        post(&closed, INBOUND_PATH, &postmark("m1", "s", "b"))
+            .await
+            .as_u16(),
         code("not_configured")
     );
     let open = fixture().await;
     assert_eq!(
-        post(&open, &format!("{INBOUND_PATH}?secret=nope"), &postmark("m1", "s", "b"))
-            .await
-            .as_u16(),
+        post(
+            &open,
+            &format!("{INBOUND_PATH}?secret=nope"),
+            &postmark("m1", "s", "b")
+        )
+        .await
+        .as_u16(),
         code("wrong_secret")
     );
 }

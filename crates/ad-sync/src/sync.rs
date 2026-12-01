@@ -521,7 +521,8 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             .iter()
             .filter(|u| u.status == Status::Active && u.enabled_user)
             .collect();
-        let active_ids: HashSet<&str> = active_users.iter().map(|u| u.sourced_id.as_str()).collect();
+        let active_ids: HashSet<&str> =
+            active_users.iter().map(|u| u.sourced_id.as_str()).collect();
 
         // Load existing AD sync states
         let sync_states = self.repo.list_ad_sync_states().await?;
@@ -556,7 +557,9 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
                 user_id: user.sourced_id.clone(),
                 state: state.cloned(),
             };
-            let birth_year = birth_years.get(user.sourced_id.as_str()).map(String::as_str);
+            let birth_year = birth_years
+                .get(user.sourced_id.as_str())
+                .map(String::as_str);
             self.run_plan(
                 situation,
                 &mut working,
@@ -603,7 +606,13 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
                 self.repo.list_ad_sync_states().await?
             };
             let (created, updated) = self
-                .manage_groups(&current_states, &active_users, dry_run, &base_dn, &mut summary)
+                .manage_groups(
+                    &current_states,
+                    &active_users,
+                    dry_run,
+                    &base_dn,
+                    &mut summary,
+                )
                 .await?;
             summary.groups_created = created;
             summary.groups_updated = updated;
@@ -632,7 +641,9 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             return Ok(());
         }
         for step in plan {
-            let outcome = self.run_step(*step, working, roster, target_ou, taken).await;
+            let outcome = self
+                .run_step(*step, working, roster, target_ou, taken)
+                .await;
             match outcome {
                 Ok(()) => {}
                 Err(StepError::Directory(e)) => {
@@ -962,7 +973,11 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
                 }
             }
             for member_dn in &removes {
-                if let Err(e) = self.client.remove_user_from_group(&group_dn, member_dn).await {
+                if let Err(e) = self
+                    .client
+                    .remove_user_from_group(&group_dn, member_dn)
+                    .await
+                {
                     warn!(group = %group_name, user = %member_dn, error = %e, "failed to remove user from group");
                     record_error(summary, member_dn, &e);
                 } else {

@@ -962,11 +962,8 @@ pub async fn set_status(
     // asking for it to be wrong. The status and both stamps are one patch
     // (`TicketPatch::status_change`), and asking for the status the ticket
     // already has writes nothing.
-    let patch = chalk_core::models::ticket::TicketPatch::status_change(
-        ticket.status,
-        status,
-        Utc::now(),
-    );
+    let patch =
+        chalk_core::models::ticket::TicketPatch::status_change(ticket.status, status, Utc::now());
     let resolving = patch.status == Some(TicketStatus::Resolved);
 
     match tickets.update_ticket(&id, &patch).await {

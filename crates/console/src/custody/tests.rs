@@ -359,3 +359,183 @@ async fn a_bad_signature_refuses_the_checkout_whole() {
         );
     }
 }
+
+#[test]
+fn conforms_to_tla_custody_circulation() {
+    use chalk_core::models::asset::AssetStatus;
+    let spec = chalk_formal::Spec::load("CustodyCirculation");
+    spec.assert_strings("Statuses", AssetStatus::ALL.iter().map(|s| s.as_str()));
+    spec.assert_predicate(
+        "CheckoutStatuses",
+        AssetStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| can_check_out(*s),
+    );
+    let now = Utc::now();
+    let day = chrono::Duration::days(1);
+    let cases = [
+        ("open_past_due", true, Some(now - day)),
+        ("open_future_due", true, Some(now + day)),
+        ("open_no_due", true, None),
+        ("closed_past_due", false, Some(now - day)),
+        ("closed_future_due", false, Some(now + day)),
+        ("closed_no_due", false, None),
+    ];
+    spec.assert_mapping(
+        "OverdueTable",
+        cases,
+        |(name, _, _)| *name,
+        |(_, open, due)| loan("case", "u-lisa", *open, *due).is_overdue(now),
+    );
+}
+
+fn loan(
+    id: &str,
+    user: &str,
+    open: bool,
+    due_at: Option<chrono::DateTime<Utc>>,
+) -> CustodyRecord {
+    CustodyRecord {
+        id: id.into(),
+        asset_id: "dev-1".into(),
+        user_sourced_id: user.into(),
+        checked_out_at: Utc::now(),
+        due_at,
+        checked_in_at: (!open).then(Utc::now),
+        condition_out: None,
+        condition_in: None,
+        agreement_acknowledged: false,
+        actor: "test".into(),
+        signature_png: None,
+        signed_at: None,
+        loaner: false,
+    }
+}
+
+fn assign_to(user: &str) -> AssetPatch {
+    AssetPatch {
+        assigned_user_sourced_id: Patch::Set(user.into()),
+        match_state: Some(MatchState::Manual),
+        require_status: CHECKOUT_STATUSES.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn desk_event(kind: chalk_core::models::asset::AssetEventType) -> NewAssetEvent {
+    NewAssetEvent::simple("dev-1", "test", ActorKind::Technician, kind)
+}
+
+/// A lost, retired or in-repair device is not on the desk to hand out — and
+/// the refusal happens before any loan is written.
+#[tokio::test]
+async fn a_lost_device_cannot_be_checked_out() {
+    let f = fixture().await;
+    let lost = AssetPatch {
+        status: Some(chalk_core::models::asset::AssetStatus::Lost),
+        ..Default::default()
+    };
+    f.repo.update_asset("dev-1", &lost).await.unwrap();
+    let (_, location) = post(
+        f.state.clone(),
+        "/devices/dev-1/checkout",
+        "user=u-lisa&agreement=1",
+    )
+    .await;
+    assert!(location.contains("notice=wrong_status"), "got {location}");
+    assert!(f.repo.open_custody_for_asset("dev-1").await.unwrap().is_none());
+    // The transaction re-checks too, for a status that moves after the check.
+    let record = loan("c-x", "u-lisa", true, None);
+    assert!(!f
+        .repo
+        .check_out_custody(
+            &record,
+            &assign_to("u-lisa"),
+            &desk_event(chalk_core::models::asset::AssetEventType::Assigned)
+        )
+        .await
+        .unwrap());
+    assert!(f.repo.open_custody_for_asset("dev-1").await.unwrap().is_none());
+}
+
+/// The race the two-write check-out/check-in had: desk A reads the open loan,
+/// desk B checks it in and checks the device out to someone else, then desk
+/// A's check-in lands. It must change nothing — before, it cleared the new
+/// holder's assignment while their loan stayed open.
+#[tokio::test]
+async fn a_stale_check_in_cannot_clear_the_next_holders_assignment() {
+    use chalk_core::models::asset::AssetEventType;
+    let f = fixture().await;
+    let mut other = User::clone(&f.repo.get_user("u-lisa").await.unwrap().unwrap());
+    other.sourced_id = "u-omar".into();
+    other.email = None;
+    f.repo.upsert_user(&other).await.unwrap();
+
+    let first = loan("c-1", "u-lisa", true, None);
+    assert!(f
+        .repo
+        .check_out_custody(&first, &assign_to("u-lisa"), &desk_event(AssetEventType::Assigned))
+        .await
+        .unwrap());
+    // A second check-out while the loan is open writes nothing.
+    assert!(!f
+        .repo
+        .check_out_custody(
+            &loan("c-dup", "u-omar", true, None),
+            &assign_to("u-omar"),
+            &desk_event(AssetEventType::Assigned)
+        )
+        .await
+        .unwrap());
+
+    let unassign = AssetPatch {
+        assigned_user_sourced_id: Patch::Clear,
+        ..Default::default()
+    };
+    // Desk B: check in, then out to u-omar.
+    assert!(f
+        .repo
+        .check_in_custody("c-1", "dev-1", Some("ok"), &unassign, &desk_event(AssetEventType::Unassigned))
+        .await
+        .unwrap());
+    assert!(f
+        .repo
+        .check_out_custody(
+            &loan("c-2", "u-omar", true, None),
+            &assign_to("u-omar"),
+            &desk_event(AssetEventType::Assigned)
+        )
+        .await
+        .unwrap());
+    // Desk A's stale check-in of c-1.
+    assert!(!f
+        .repo
+        .check_in_custody("c-1", "dev-1", None, &unassign, &desk_event(AssetEventType::Unassigned))
+        .await
+        .unwrap());
+    let asset = f.repo.get_asset("dev-1").await.unwrap().unwrap();
+    assert_eq!(asset.assigned_user_sourced_id.as_deref(), Some("u-omar"));
+    let open = f.repo.open_custody_for_asset("dev-1").await.unwrap().unwrap();
+    assert_eq!(open.id, "c-2");
+    // Exactly the three writes that happened are in the history.
+    let history = f
+        .repo
+        .list_events(
+            &AssetEventFilter::for_asset("dev-1"),
+            PageRequest::new(50, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history.total, 3, "refused transactions append no event");
+}
+
+/// A second desk's check-in of the same loan lands on "not checked out",
+/// not on a failure page, and writes nothing.
+#[tokio::test]
+async fn a_double_check_in_is_refused_cleanly() {
+    let f = fixture().await;
+    post(f.state.clone(), "/devices/dev-1/checkout", "user=u-lisa").await;
+    let (_, first) = post(f.state.clone(), "/devices/dev-1/checkin", "condition=ok").await;
+    assert!(first.contains("notice=checked_in"), "got {first}");
+    let (_, second) = post(f.state.clone(), "/devices/dev-1/checkin", "condition=ok").await;
+    assert!(second.contains("notice=custody_none"), "got {second}");
+}

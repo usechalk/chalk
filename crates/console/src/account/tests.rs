@@ -120,6 +120,73 @@ fn current_code(secret: &str) -> String {
     chalk_core::totp::code_at(secret, Utc::now().timestamp() as u64).unwrap()
 }
 
+/// The code for the next time step. Still inside the skew window, and a
+/// strictly later step than [`current_code`], so it is accepted after the
+/// current code was spent (each code is accepted once).
+fn next_code(secret: &str) -> String {
+    chalk_core::totp::code_at(
+        secret,
+        Utc::now().timestamp() as u64 + chalk_core::totp::TOTP_STEP_SECONDS,
+    )
+    .unwrap()
+}
+
+fn challenge_of(step_two: &str) -> String {
+    step_two
+        .split("name=\"challenge\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// Enroll and confirm 2FA through the routes; returns (session, secret).
+async fn enrolled(f: &Fx) -> (String, String) {
+    let (session, _) = password_login(f).await;
+    let session = session.unwrap();
+    post(
+        f.state.clone(),
+        "/account/security/totp/start",
+        "",
+        Some(&session),
+    )
+    .await;
+    let secret = f
+        .repo
+        .get_console_user("cu-1")
+        .await
+        .unwrap()
+        .unwrap()
+        .totp_secret
+        .unwrap();
+    post(
+        f.state.clone(),
+        "/account/security/totp/confirm",
+        &format!("code={}", current_code(&secret)),
+        Some(&session),
+    )
+    .await;
+    assert!(
+        f.repo
+            .get_console_user("cu-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .totp_confirmed
+    );
+    (session, secret)
+}
+
+fn has_session_cookie(res: &axum::response::Response) -> bool {
+    res.headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|c| c.starts_with("chalk_session="))
+}
+
 /// The full arc: enroll (unconfirmed does not gate) → confirm with a real
 /// code → login now interposes step two → the correct code finishes login →
 /// the challenge is burned (replay fails).
@@ -238,20 +305,13 @@ async fn a_the_full_totp_arc() {
         "a burned challenge cannot be replayed with the right code"
     );
 
-    // Fresh login, correct code: session issued.
+    // Fresh login, correct (not yet used) code: session issued.
     let (_, step_two) = password_login(&f).await;
-    let challenge = step_two
-        .split("name=\"challenge\" value=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap()
-        .to_string();
+    let challenge = challenge_of(&step_two);
     let res = post(
         f.state.clone(),
         "/login/totp",
-        &format!("challenge={challenge}&code={}", current_code(&secret)),
+        &format!("challenge={challenge}&code={}", next_code(&secret)),
         None,
     )
     .await;
@@ -396,11 +456,200 @@ async fn a_disable_requires_possession() {
     post(
         f.state.clone(),
         "/account/security/totp/disable",
-        &format!("code={}", current_code(&secret)),
+        &format!("code={}", next_code(&secret)),
         Some(&session),
     )
     .await;
     let u = f.repo.get_console_user("cu-1").await.unwrap().unwrap();
     assert!(!u.totp_confirmed);
     assert!(u.totp_secret.is_none(), "torn down entirely");
+}
+
+
+/// Regression (ConsoleSession `SecondFactorOnlyRemovedWithCode`): "start"
+/// on a confirmed enrollment reset it to unconfirmed — 2FA off, with no code
+/// — so a walked-away-from session could strip it in one click. Refused now.
+#[tokio::test]
+async fn a_confirmed_enrollment_cannot_be_restarted_without_a_code() {
+    let f = fixture().await;
+    let (session, secret) = enrolled(&f).await;
+    let res = post(
+        f.state.clone(),
+        "/account/security/totp/start",
+        "",
+        Some(&session),
+    )
+    .await;
+    let loc = res
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(loc.contains("already_enrolled"), "{loc}");
+    let u = f.repo.get_console_user("cu-1").await.unwrap().unwrap();
+    assert!(u.totp_confirmed, "2FA is still on");
+    assert_eq!(u.totp_secret.as_deref(), Some(secret.as_str()), "not re-keyed");
+}
+
+/// Regression (ConsoleSession `TotpCodeAcceptedOnce`, RFC 6238 §5.2): a code
+/// was accepted any number of times inside its ~90-second window. The code
+/// that confirmed enrollment cannot then sign in; a later one can.
+#[tokio::test]
+async fn a_totp_code_is_accepted_only_once() {
+    let f = fixture().await;
+    let (_, secret) = enrolled(&f).await;
+
+    let (_, step_two) = password_login(&f).await;
+    let res = post(
+        f.state.clone(),
+        "/login/totp",
+        &format!(
+            "challenge={}&code={}",
+            challenge_of(&step_two),
+            current_code(&secret)
+        ),
+        None,
+    )
+    .await;
+    assert!(!has_session_cookie(&res), "a spent code is a replay");
+
+    let (_, step_two) = password_login(&f).await;
+    let res = post(
+        f.state.clone(),
+        "/login/totp",
+        &format!(
+            "challenge={}&code={}",
+            challenge_of(&step_two),
+            next_code(&secret)
+        ),
+        None,
+    )
+    .await;
+    assert!(has_session_cookie(&res), "a fresh code signs in");
+
+    // And that one is spent too.
+    let (_, step_two) = password_login(&f).await;
+    let res = post(
+        f.state.clone(),
+        "/login/totp",
+        &format!(
+            "challenge={}&code={}",
+            challenge_of(&step_two),
+            next_code(&secret)
+        ),
+        None,
+    )
+    .await;
+    assert!(!has_session_cookie(&res));
+}
+
+/// Regression (ConsoleSession `RecoveryCodeSpentOnce`): two sign-ins racing
+/// with the same recovery code both read the list holding it, and the plain
+/// overwrite let both in. The compare-and-swap lets exactly one through.
+#[tokio::test]
+async fn a_recovery_code_is_spent_once_even_when_raced() {
+    let f = fixture().await;
+    let (session, _) = password_login(&f).await;
+    let res = post(
+        f.state.clone(),
+        "/account/security/totp/start",
+        "",
+        Some(&session.unwrap()),
+    )
+    .await;
+    let html = body_of(res).await;
+    let code = html
+        .split("<li>")
+        .nth(1)
+        .unwrap()
+        .split("</li>")
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    // Both racers hold the same snapshot of the account.
+    let snapshot = f.repo.get_console_user("cu-1").await.unwrap().unwrap();
+    let users: &dyn chalk_core::db::repository::ConsoleUserRepository = f.repo.as_ref();
+    let (a, b) = tokio::join!(
+        crate::auth::spend_recovery_code(users, &snapshot, &code),
+        crate::auth::spend_recovery_code(users, &snapshot, &code)
+    );
+    assert!(a ^ b, "exactly one racer spends it (got {a}, {b})");
+    // The stored list lost exactly that one code.
+    let after = f.repo.get_console_user("cu-1").await.unwrap().unwrap();
+    let left: Vec<String> = serde_json::from_str(after.totp_recovery.as_deref().unwrap()).unwrap();
+    assert_eq!(left.len(), RECOVERY_CODES - 1);
+    assert!(
+        !crate::auth::spend_recovery_code(users, &after, &code).await,
+        "spent means spent"
+    );
+}
+
+/// Regression (ConsoleSession `ChallengeRedeemedOnce`): on SQLite the
+/// challenge was a SELECT then a DELETE, so concurrent redemptions all read
+/// it before any deleted it. Now exactly one redemption gets the account.
+#[tokio::test]
+async fn a_challenge_redeems_once_under_concurrency() {
+    let f = fixture().await;
+    f.repo
+        .create_totp_challenge("ch-1", "cu-1", Utc::now() + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        f.repo.take_totp_challenge("ch-1"),
+        f.repo.take_totp_challenge("ch-1")
+    );
+    let wins = [a.unwrap(), b.unwrap()]
+        .into_iter()
+        .filter(|r| r.is_some())
+        .count();
+    assert_eq!(wins, 1);
+    // An expired challenge redeems to nothing, and is gone afterwards.
+    f.repo
+        .create_totp_challenge("ch-old", "cu-1", Utc::now() - chrono::Duration::minutes(1))
+        .await
+        .unwrap();
+    assert!(f.repo.take_totp_challenge("ch-old").await.unwrap().is_none());
+}
+
+/// An account disabled between the password step and the code step does
+/// not get a session from its challenge.
+#[tokio::test]
+async fn a_disabled_account_cannot_finish_two_step_sign_in() {
+    let f = fixture().await;
+    let (_, secret) = enrolled(&f).await;
+    let (_, step_two) = password_login(&f).await;
+    let mut u = f.repo.get_console_user("cu-1").await.unwrap().unwrap();
+    u.status = ConsoleUserStatus::Disabled;
+    f.repo.update_console_user(&u).await.unwrap();
+    let res = post(
+        f.state.clone(),
+        "/login/totp",
+        &format!(
+            "challenge={}&code={}",
+            challenge_of(&step_two),
+            next_code(&secret)
+        ),
+        None,
+    )
+    .await;
+    assert!(!has_session_cookie(&res));
+}
+
+/// The recovery-code digest ignores dashes and case, and the pure removal
+/// takes out exactly the matching code.
+#[test]
+fn recovery_codes_normalise_and_remove_exactly_one() {
+    assert_eq!(recovery_digest("abcd-efgh"), recovery_digest("ABCDEFGH"));
+    let stored = serde_json::to_string(&vec![
+        recovery_digest("AAAA-BBBB"),
+        recovery_digest("CCCC-DDDD"),
+    ])
+    .unwrap();
+    let left = without_recovery_code(&stored, "cccc-dddd").unwrap();
+    let left: Vec<String> = serde_json::from_str(&left).unwrap();
+    assert_eq!(left, vec![recovery_digest("AAAA-BBBB")]);
+    assert!(without_recovery_code(&stored, "EEEE-FFFF").is_none());
+    assert!(without_recovery_code("not json", "AAAA-BBBB").is_none());
 }

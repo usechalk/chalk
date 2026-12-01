@@ -688,3 +688,95 @@ async fn history_survives_a_device_the_inventory_can_no_longer_resolve() {
     assert_eq!(view.device_label, "a-1");
     assert!(!view.summary.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// MDM wording and the site boundary
+// ---------------------------------------------------------------------------
+
+/// Regression: an Intune or Jamf assignment used to read "Matched by the
+/// Google user set on the device", because the MDM engines reuse the rule
+/// string. The sentence names the console the event came from.
+#[test]
+fn an_mdm_match_names_its_console_not_google() {
+    let jamf = event(
+        AssetEventType::Assigned,
+        "system:mdm-sync",
+        serde_json::json!({"rule": "annotated_user", "source": "jamf",
+                           "matchedEmail": "devon.price@district.test"}),
+    );
+    let (summary, _) = describe(&jamf);
+    assert_eq!(summary, "Matched by the user Jamf reports for the device");
+    assert_eq!(describe_actor(&jamf), "MDM sync");
+
+    let google = event(
+        AssetEventType::Assigned,
+        "system:google-sync",
+        serde_json::json!({"rule": "annotated_user"}),
+    );
+    assert_eq!(describe(&google).0, "Matched by the Google user set on the device");
+
+    let imported = event(
+        AssetEventType::Imported,
+        "system:mdm-sync",
+        serde_json::json!({"source": "intune", "mergeRule": "serial_number"}),
+    );
+    assert_eq!(describe(&imported).0, "Imported from Microsoft Intune");
+}
+
+/// Every actor the log can name is also one its filter offers.
+#[test]
+fn the_actor_filter_offers_every_known_actor() {
+    for (actor, label) in KNOWN_ACTORS {
+        assert_eq!(&describe_actor(&event(AssetEventType::Imported, actor, serde_json::json!({}))), label);
+    }
+    assert!(KNOWN_ACTORS.iter().any(|(a, _)| *a == "system:mdm-sync"));
+}
+
+fn principal(scope: chalk_core::models::site_scope::SiteScope) -> crate::authz::Principal {
+    let mut p = crate::authz::Principal::unrestricted(
+        chalk_core::models::console_user::Actor::shared_admin(),
+    );
+    p.scope = scope;
+    p
+}
+
+/// Regression (DeviceInventoryScope, NoCrossSiteRead): the district history
+/// had no site check. A scoped principal reads one granted school at a time.
+#[test]
+fn a_scoped_history_stays_inside_the_grant() {
+    use chalk_core::models::site_scope::SiteScope;
+    let scoped = principal(SiteScope::Schools {
+        schools: vec!["org-a".into(), "org-c".into()],
+        include_unscoped: true,
+    });
+
+    let mut q = HistoryQuery::default();
+    assert!(scope_history_query(&scoped, &mut q));
+    assert_eq!(q.school, "org-a", "no school picked: the first granted one");
+
+    let mut q = HistoryQuery {
+        school: "org-c".into(),
+        ..Default::default()
+    };
+    assert!(scope_history_query(&scoped, &mut q));
+    assert_eq!(q.school, "org-c", "a granted school is honoured");
+
+    let mut q = HistoryQuery {
+        school: "org-b".into(),
+        ..Default::default()
+    };
+    assert!(scope_history_query(&scoped, &mut q));
+    assert_eq!(q.school, "org-a", "an ungranted school is replaced, not obeyed");
+
+    let nobody = principal(SiteScope::Schools {
+        schools: vec![],
+        include_unscoped: false,
+    });
+    let mut q = HistoryQuery::default();
+    assert!(!scope_history_query(&nobody, &mut q), "an empty grant sees nothing");
+
+    let district = principal(SiteScope::Unrestricted);
+    let mut q = HistoryQuery::default();
+    assert!(scope_history_query(&district, &mut q));
+    assert_eq!(q.school, "", "the district is not narrowed");
+}

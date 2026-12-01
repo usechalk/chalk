@@ -8377,6 +8377,125 @@ mod tests {
         assert_eq!(repo.list_repair_parts("rep-1").await.unwrap().len(), 1);
     }
 
+    /// A desk move is a compare-and-set: the guarded UPDATE writes nothing,
+    /// and `apply_patch_with_event` appends no event, when the device is not
+    /// in one of the move's starting statuses.
+    #[tokio::test]
+    async fn a_status_guarded_patch_writes_nothing_outside_its_from_statuses() {
+        use crate::models::asset::{
+            ActorKind, Asset, AssetEventFilter, AssetEventType, AssetStatus, DeskAction,
+            NewAssetEvent,
+        };
+        let repo = setup().await;
+        let mut a = Asset::new("dev-g");
+        a.status = AssetStatus::Retired;
+        repo.create_asset(&a).await.unwrap();
+        let event = NewAssetEvent::simple(
+            "dev-g",
+            "test",
+            ActorKind::Technician,
+            AssetEventType::StatusChanged,
+        );
+        assert!(!repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkFound.patch(), &event)
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get_asset("dev-g").await.unwrap().unwrap().status,
+            AssetStatus::Retired
+        );
+        assert!(repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkLost.patch(), &event)
+            .await
+            .unwrap());
+        // The second "mark lost" (a double-click) is refused.
+        assert!(!repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkLost.patch(), &event)
+            .await
+            .unwrap());
+        assert!(repo
+            .apply_patch_with_event("dev-g", &DeskAction::MarkFound.patch(), &event)
+            .await
+            .unwrap());
+        let a = repo.get_asset("dev-g").await.unwrap().unwrap();
+        assert_eq!(a.status, AssetStatus::Active);
+        let events = repo
+            .list_events(&AssetEventFilter::for_asset("dev-g"), PageRequest::new(10, 0))
+            .await
+            .unwrap();
+        assert_eq!(events.total, 2, "only the two moves that happened");
+    }
+
+    /// One pending ask per open loan, decided inside the insert's own
+    /// transaction; a returned loan gets none.
+    #[tokio::test]
+    async fn attestations_are_one_per_open_loan() {
+        use crate::models::asset::Asset;
+        use crate::models::attestation::Attestation;
+        use crate::models::custody::CustodyRecord;
+        use crate::models::user::User;
+        let repo = setup().await;
+        repo.upsert_user(&User {
+            sourced_id: "u-att".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: "att".into(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "A".into(),
+            family_name: "T".into(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        })
+        .await
+        .unwrap();
+        repo.create_asset(&Asset::new("dev-att")).await.unwrap();
+        repo.create_custody(&CustodyRecord {
+            id: "loan-att".into(),
+            asset_id: "dev-att".into(),
+            user_sourced_id: "u-att".into(),
+            checked_out_at: Utc::now(),
+            due_at: None,
+            checked_in_at: None,
+            condition_out: None,
+            condition_in: None,
+            agreement_acknowledged: false,
+            actor: "test".into(),
+            signature_png: None,
+            signed_at: None,
+            loaner: false,
+        })
+        .await
+        .unwrap();
+        let ask = |id: &str| Attestation {
+            id: id.into(),
+            custody_id: "loan-att".into(),
+            token: format!("tok-{id}"),
+            requested_at: Utc::now(),
+            responded_at: None,
+            has_item: None,
+            condition: None,
+            note: None,
+            actor: "test".into(),
+        };
+        assert!(repo.create_attestation(&ask("a1")).await.unwrap());
+        assert!(!repo.create_attestation(&ask("a2")).await.unwrap(), "pending");
+        assert!(repo.close_custody("loan-att", None, "test").await.unwrap());
+        repo.respond_attestation("tok-a1", true, crate::models::attestation::AttestCondition::Good, None)
+            .await
+            .unwrap();
+        assert!(!repo.create_attestation(&ask("a3")).await.unwrap(), "returned");
+        assert_eq!(repo.list_attestations().await.unwrap().len(), 1);
+    }
+
     /// Stock movements are atomic against the shelf: issuing, adjusting and
     /// deleting all check availability inside the transaction that writes,
     /// and a holding is returned only through its own item.

@@ -410,7 +410,10 @@ fn classification_matches_the_model() {
     assert_eq!(entra_situation(Some(&errored), true, "h"), Update);
     assert_eq!(entra_situation(Some(&disabled), true, "h"), Reenable);
     assert_eq!(entra_situation(Some(&known), false, ""), Disable);
-    assert_eq!(entra_situation(Some(&errored_create), false, ""), DisableUnknown);
+    assert_eq!(
+        entra_situation(Some(&errored_create), false, ""),
+        DisableUnknown
+    );
     assert_eq!(entra_situation(Some(&disabled), false, ""), Retired);
     assert_eq!(entra_situation(None, false, ""), Retired);
 }
@@ -488,7 +491,11 @@ async fn a_lost_create_response_is_adopted_on_the_retry() {
     let state = repo.get_entra_sync_state("u-1").await.unwrap().unwrap();
     assert_eq!(state.entra_object_id, "obj-7");
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests_to(&requests, "POST", "/v1.0/users"), 0, "not created twice");
+    assert_eq!(
+        requests_to(&requests, "POST", "/v1.0/users"),
+        0,
+        "not created twice"
+    );
 }
 
 /// Regression: a user who came back after Chalk disabled them had their
@@ -536,9 +543,14 @@ async fn a_failed_re_enable_is_retried_as_a_re_enable() {
     let repo = repo().await;
     let u = roster_user("u-1", "maya.chen", "Maya", "Chen");
     repo.upsert_user(&u).await.unwrap();
-    repo.upsert_entra_sync_state(&seeded_state("u-1", "obj-1", EntraSyncStatus::Disabled, "h"))
-        .await
-        .unwrap();
+    repo.upsert_entra_sync_state(&seeded_state(
+        "u-1",
+        "obj-1",
+        EntraSyncStatus::Disabled,
+        "h",
+    ))
+    .await
+    .unwrap();
     let server = MockServer::start().await;
     mount_token(&server).await;
     Mock::given(method("PATCH"))
@@ -601,7 +613,11 @@ async fn a_departure_with_no_object_id_looks_the_upn_up_first() {
     assert_eq!(maya.sync_status, EntraSyncStatus::Disabled);
     assert_eq!(maya.entra_object_id, "obj-9");
     let devon = repo.get_entra_sync_state("u-2").await.unwrap().unwrap();
-    assert_eq!(devon.sync_status, EntraSyncStatus::Disabled, "nothing to disable");
+    assert_eq!(
+        devon.sync_status,
+        EntraSyncStatus::Disabled,
+        "nothing to disable"
+    );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests_to(&requests, "PATCH", "/v1.0/users/"), 0);
 }

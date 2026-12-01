@@ -32,8 +32,10 @@ pub enum WebhookSecurityMode {
 }
 
 impl WebhookSecurityMode {
-    pub const ALL: [WebhookSecurityMode; 2] =
-        [WebhookSecurityMode::SignOnly, WebhookSecurityMode::Encrypted];
+    pub const ALL: [WebhookSecurityMode; 2] = [
+        WebhookSecurityMode::SignOnly,
+        WebhookSecurityMode::Encrypted,
+    ];
 
     /// The serde spelling, also sent as the `X-Chalk-Security-Mode` header.
     pub fn as_str(&self) -> &'static str {
@@ -570,5 +572,45 @@ mod tests {
         assert_eq!(parsed.id, delivery.id);
         assert_eq!(parsed.webhook_endpoint_id, delivery.webhook_endpoint_id);
         assert_eq!(parsed.status, delivery.status);
+    }
+
+    /// Every hand-written `as_str` must be the serde spelling, which is what
+    /// the database, TOML, forms, and payloads use.
+    #[test]
+    fn as_str_is_the_serde_spelling() {
+        fn same<T: Serialize>(v: &T, s: &str) {
+            assert_eq!(serde_json::to_value(v).unwrap(), s);
+        }
+        WebhookMode::ALL.iter().for_each(|v| same(v, v.as_str()));
+        WebhookSecurityMode::ALL
+            .iter()
+            .for_each(|v| same(v, v.as_str()));
+        WebhookSource::ALL.iter().for_each(|v| same(v, v.as_str()));
+        EntityType::ALL.iter().for_each(|v| same(v, v.as_str()));
+        ChangeAction::ALL.iter().for_each(|v| same(v, v.as_str()));
+        DeliveryStatus::ALL.iter().for_each(|v| same(v, v.as_str()));
+        assert_eq!(EntityType::parse("users"), None);
+    }
+
+    #[test]
+    fn only_console_created_endpoints_are_console_managed() {
+        let managed: Vec<_> = WebhookSource::ALL
+            .iter()
+            .filter(|s| s.is_ui_managed())
+            .collect();
+        assert_eq!(managed, vec![&WebhookSource::Database]);
+    }
+
+    #[test]
+    fn terminal_delivery_statuses_have_no_way_out() {
+        for from in DeliveryStatus::ALL {
+            for to in DeliveryStatus::ALL {
+                if from.is_terminal() || to == DeliveryStatus::Pending {
+                    assert!(!from.can_transition_to(&to), "{from:?} -> {to:?}");
+                }
+            }
+        }
+        assert!(DeliveryStatus::Retrying.can_transition_to(&DeliveryStatus::Retrying));
+        assert!(DeliveryStatus::Pending.can_transition_to(&DeliveryStatus::Delivered));
     }
 }

@@ -693,11 +693,7 @@ fn secret_reveal(
         new_secret: secret.into_string(),
         csrf_token,
     };
-    (
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        page,
-    )
-        .into_response()
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], page).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -850,7 +846,11 @@ mod tests {
         let opts = entity_type_options(&[]);
         assert_eq!(opts.len(), EntityType::ALL.len());
         for o in &opts {
-            assert!(EntityType::parse(o.value).is_some(), "unparseable {}", o.value);
+            assert!(
+                EntityType::parse(o.value).is_some(),
+                "unparseable {}",
+                o.value
+            );
         }
     }
 
@@ -997,12 +997,21 @@ mod tests {
     #[tokio::test]
     async fn creating_a_webhook_shows_its_secret_once() {
         let fx = fixture().await;
-        let reply = send(&fx, "POST", "/webhooks/new", "name=LMS&url=https%3A%2F%2Flms.example%2Fin&enabled=true").await;
+        let reply = send(
+            &fx,
+            "POST",
+            "/webhooks/new",
+            "name=LMS&url=https%3A%2F%2Flms.example%2Fin&enabled=true",
+        )
+        .await;
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
         let saved = fx.repo.list_webhook_endpoints().await.unwrap();
         assert_eq!(saved.len(), 1);
-        assert!(reply.body.contains(&saved[0].secret), "the new secret is shown");
+        assert!(
+            reply.body.contains(&saved[0].secret),
+            "the new secret is shown"
+        );
         assert!(reply.body.contains("shown once"));
 
         let detail = send(&fx, "GET", &format!("/webhooks/{}", saved[0].id), "").await;
@@ -1079,7 +1088,12 @@ mod tests {
         fx.repo.delete_webhook_endpoint(&ep.id).await.unwrap();
         // The write a slow edit tab makes after another tab deleted the row.
         assert!(!fx.repo.update_webhook_endpoint(&ep).await.unwrap());
-        assert!(fx.repo.get_webhook_endpoint(&ep.id).await.unwrap().is_none());
+        assert!(fx
+            .repo
+            .get_webhook_endpoint(&ep.id)
+            .await
+            .unwrap()
+            .is_none());
         // And it never touches a row that is not console-managed.
         let toml = endpoint_from(WebhookSource::Toml);
         fx.repo.upsert_webhook_endpoint(&toml).await.unwrap();
@@ -1091,8 +1105,17 @@ mod tests {
     #[tokio::test]
     async fn a_missing_webhook_is_a_404() {
         let fx = fixture().await;
-        assert_eq!(send(&fx, "GET", "/webhooks/nope", "").await.status, StatusCode::NOT_FOUND);
-        let edit = send(&fx, "POST", "/webhooks/nope/edit", "name=A&url=https%3A%2F%2Fa.example").await;
+        assert_eq!(
+            send(&fx, "GET", "/webhooks/nope", "").await.status,
+            StatusCode::NOT_FOUND
+        );
+        let edit = send(
+            &fx,
+            "POST",
+            "/webhooks/nope/edit",
+            "name=A&url=https%3A%2F%2Fa.example",
+        )
+        .await;
         assert_eq!(edit.status, StatusCode::NOT_FOUND);
     }
 

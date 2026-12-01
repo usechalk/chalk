@@ -19,6 +19,7 @@
 //! links to the export, because an operator who builds a file from scratch is
 //! the one who ends up with a rejected column list.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use askama::Template;
@@ -26,6 +27,9 @@ use axum::extract::{Multipart, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chalk_core::asset_csv::{self, IMPORTABLE_COLUMNS, REFERENCE_COLUMNS};
 use chalk_core::csv_import::plan_csv_import;
+use chalk_core::db::repository::{AssetRepository, ChangeSetRepository};
+use chalk_core::models::asset::Asset;
+use chalk_core::models::change_set::ChangeSetOp;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -90,6 +94,9 @@ impl ErrQuery {
                 .to_string(),
             "unreadable" => "That file could not be read as a CSV.".to_string(),
             "failed" => "Could not work out what the file would change.".to_string(),
+            "changed" => "A device that file names moved to another school while it was \
+                          being read. Upload it again to see what it would do now."
+                .to_string(),
             _ => String::new(),
         }
     }
@@ -189,21 +196,26 @@ pub async fn import_submit(
 
     // The plan records who uploaded it — the person, not a shared label.
     match plan_csv_import(&assets, &sets, &rows, &errors, &actor.audit_actor()).await {
-        Ok(plan) => {
-            tracing::info!(
-                "csv import planned {} items ({} new, {} updated, {} rejected)",
-                plan.item_count,
-                plan.created_count,
-                plan.updated_count,
-                plan.rejected.len()
-            );
-            Redirect::to(&format!(
-                "{}/{}",
-                crate::preview::PREVIEW_PATH,
-                plan.change_set_id
-            ))
-            .into_response()
+        Ok(plan) if principal.scope.schools().is_some() => {
+            // The boundary once more, against the devices the planner itself
+            // matched. The per-row check and the planner each look a device
+            // up; one moved to another school (or enrolled there under a
+            // serial the file names) between the two lookups would otherwise
+            // be planned on the strength of the first answer.
+            match plan_leaves_boundary(&assets, &sets, &principal, &plan.change_set_id).await {
+                Ok(false) => preview(&plan),
+                verdict => {
+                    if let Err(e) = &verdict {
+                        tracing::error!("could not re-check a CSV import plan: {e}");
+                    }
+                    if let Err(e) = sets.discard_change_set(&plan.change_set_id).await {
+                        tracing::error!("could not discard an out-of-bounds CSV plan: {e}");
+                    }
+                    back(if verdict.is_ok() { "changed" } else { "failed" })
+                }
+            }
         }
+        Ok(plan) => preview(&plan),
         Err(e) => {
             tracing::error!("could not plan a CSV import: {e}");
             back("failed")
@@ -211,17 +223,79 @@ pub async fn import_submit(
     }
 }
 
+/// Log a planned import and send the operator to its preview.
+fn preview(plan: &chalk_core::csv_import::CsvImportPlan) -> Response {
+    tracing::info!(
+        "csv import planned {} items ({} new, {} updated, {} rejected)",
+        plan.item_count,
+        plan.created_count,
+        plan.updated_count,
+        plan.rejected.len()
+    );
+    Redirect::to(&format!(
+        "{}/{}",
+        crate::preview::PREVIEW_PATH,
+        plan.change_set_id
+    ))
+    .into_response()
+}
+
+/// The site rule for one import target, stated once for the per-row check
+/// and the plan re-check: an existing device is inside the boundary when its
+/// school is; a new one — which a CSV places at no school — only with the
+/// unassigned-pool grant.
+pub(crate) fn target_in_boundary(principal: &crate::authz::Principal, target: Option<&Asset>) -> bool {
+    principal.permits_school(target.and_then(|a| a.school_org_sourced_id.as_deref()))
+}
+
+/// Whether the plan the planner produced touches anything outside the
+/// principal's boundary, judged by [`target_in_boundary`] against the devices
+/// as they are now.
+async fn plan_leaves_boundary(
+    assets: &Arc<dyn AssetRepository>,
+    sets: &Arc<dyn ChangeSetRepository>,
+    principal: &crate::authz::Principal,
+    change_set_id: &str,
+) -> chalk_core::error::Result<bool> {
+    let items = chalk_core::db::repository::fetch_window(
+        0,
+        chalk_core::change_plan::MAX_PLAN_ITEMS,
+        |page| sets.list_items(change_set_id, None, page),
+    )
+    .await?
+    .items;
+    let mut checked: HashSet<&str> = HashSet::new();
+    for item in &items {
+        let inside = match (&item.op, item.asset_id.as_deref()) {
+            (ChangeSetOp::Create, _) | (_, None) => target_in_boundary(principal, None),
+            (_, Some(id)) => {
+                if !checked.insert(id) {
+                    continue;
+                }
+                match assets.get_asset(id).await? {
+                    Some(device) => target_in_boundary(principal, Some(&device)),
+                    None => false,
+                }
+            }
+        };
+        if !inside {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Why a row falls outside the principal's site boundary, or `None` when it
 /// is inside. Looks the row up the way the plan will (serial first, then
 /// every device carrying the tag), so the boundary and the plan agree about
 /// which device a row means.
 async fn out_of_scope_reason(
-    assets: &Arc<dyn chalk_core::db::repository::AssetRepository>,
+    assets: &Arc<dyn AssetRepository>,
     principal: &crate::authz::Principal,
     row: &asset_csv::AssetCsvRow,
 ) -> Option<String> {
     let (field, value) = row.match_key()?;
-    let matches: Vec<chalk_core::models::asset::Asset> = match field {
+    let matches: Vec<Asset> = match field {
         "serial_number" => match assets.get_asset_by_serial(value).await {
             Ok(found) => found.into_iter().collect(),
             Err(_) => return Some("could not be checked against your schools".into()),
@@ -232,13 +306,13 @@ async fn out_of_scope_reason(
         },
     };
     if matches.is_empty() {
-        return (!principal.permits_school(None)).then(|| {
+        return (!target_in_boundary(principal, None)).then(|| {
             "would add a new device with no school, which your access does not cover".into()
         });
     }
     matches
         .iter()
-        .any(|a| !principal.permits_school(a.school_org_sourced_id.as_deref()))
+        .any(|a| !target_in_boundary(principal, Some(a)))
         .then(|| format!("{value:?} is a device at a school outside your access"))
 }
 

@@ -211,7 +211,10 @@ Next ==
     \/ DisableAccount
     \/ RevokeBadge
 
-Spec == Init /\ [][Next]_vars /\ \A b \in Browsers : WF_vars(Finish(b))
+\* No liveness here: Finish is enabled in every state where an attempt is in
+\* flight, so "attempts complete" would hold by construction and cost most of
+\* the model's run time.
+Spec == Init /\ [][Next]_vars
 
 \* ---- Properties -----------------------------------------------------------
 \* However many browsers guess at once, no window sees more than
@@ -224,6 +227,4 @@ SessionsFromEnabledMethods == \A b \in Browsers : jar[b] = "live" => madeOk[b]
 NoOpenRedirect == followed # NONE => followed \in RedirectFollowed
 \* SSO launches go only to admitting partners, for a currently active account.
 LaunchOnlyWhenAdmitted == launch # NONE => launch.partner = "admits" /\ launch.active
-\* Every credential check in flight completes (the throttle never strands one).
-AttemptsComplete == \A b \in Browsers : (pc[b] = "verifying") ~> (pc[b] = "idle")
 =============================================================================

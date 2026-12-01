@@ -79,11 +79,7 @@ fn is_public_path(path: &str) -> bool {
 /// time. Plaintext tokens are never compared directly — we only ever see the
 /// digest server-side.
 pub(crate) fn hash_token(plaintext: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(plaintext.as_bytes());
-    let bytes = hasher.finalize();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    chalk_core::models::api_token::token_digest(plaintext)
 }
 
 /// Extract a `Bearer <token>` header value. Returns the token portion only.
@@ -1293,7 +1289,7 @@ pub async fn login_totp_submit(
 /// racing with the same code both match it, and only the first swap lands
 /// (ConsoleSession `RecoveryCodeSpentOnce`). A failed write is a failed
 /// sign-in, never a login with a code that stays usable.
-async fn spend_recovery_code(
+pub(crate) async fn spend_recovery_code(
     users: &dyn chalk_core::db::repository::ConsoleUserRepository,
     user: &chalk_core::models::console_user::ConsoleUser,
     code: &str,
@@ -1858,6 +1854,74 @@ mod tests {
             .get(header::RETRY_AFTER)
             .expect("Retry-After header set");
         assert_eq!(retry.to_str().unwrap(), "42");
+    }
+
+    /// ConsoleSession's literal facts are the code's.
+    #[test]
+    fn conforms_to_tla_console_session() {
+        let spec = chalk_formal::Spec::load("ConsoleSession");
+        spec.assert_strings("TotpStates", TotpState::ALL.iter().map(|s| s.as_str()));
+        spec.assert_relation(
+            "Transitions",
+            TotpState::ALL.iter().copied(),
+            |s| s.as_str(),
+            |from, to| from.can_become(*to),
+        );
+        spec.assert_predicate(
+            "GatingStates",
+            TotpState::ALL.iter().copied(),
+            |s| s.as_str(),
+            |s| s.gates_login(),
+        );
+        spec.assert_int("SessionHours", SESSION_DURATION_HOURS);
+        spec.assert_int("ChallengeTtlMinutes", TOTP_CHALLENGE_TTL_MINUTES);
+        spec.assert_int("MagicLinkTtlMinutes", MAGIC_LINK_TTL_MINUTES);
+        spec.assert_int("RecoveryCodeCount", crate::account::RECOVERY_CODES as i64);
+        spec.assert_int(
+            "TotpStepSeconds",
+            chalk_core::totp::TOTP_STEP_SECONDS as i64,
+        );
+        spec.assert_int("TotpDigits", chalk_core::totp::TOTP_DIGITS);
+        spec.assert_int("TotpSkewSteps", chalk_core::totp::TOTP_SKEW_STEPS as i64);
+    }
+
+    /// The middleware's gate is ConsoleAuthorization's `Allowed`, row by row
+    /// of the spec's RouteTable, for a principal holding everything and one
+    /// holding nothing.
+    #[test]
+    fn the_route_gate_is_the_specs_allowed() {
+        use chalk_core::models::console_user::Actor;
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("ConsoleAuthorization");
+        let safe = spec.strings("SafeMethods");
+        let everything = crate::authz::Principal::unrestricted(Actor::shared_admin());
+        let nothing = crate::authz::Principal::denied(Actor::shared_admin());
+        let Value::Set(rows) = spec.value("RouteTable") else {
+            panic!("RouteTable is a set")
+        };
+        for row in rows {
+            let Value::Tuple(cols) = row else { panic!() };
+            let [Value::Str(method), Value::Str(path), Value::Str(kind), Value::Str(perm)] =
+                cols.as_slice()
+            else {
+                panic!()
+            };
+            let m = axum::http::Method::from_bytes(method.as_bytes()).unwrap();
+            for principal in [&everything, &nothing] {
+                let holds = principal.permissions.iter().any(|p| p.as_str() == perm);
+                let allowed = match kind.as_str() {
+                    "public" | "self" => true,
+                    "read" | "write" => holds,
+                    _ => safe.contains(method),
+                };
+                assert_eq!(
+                    route_gate(&m, Some(path), principal).is_ok(),
+                    allowed,
+                    "{method} {path} with {} permissions",
+                    principal.permissions.len()
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

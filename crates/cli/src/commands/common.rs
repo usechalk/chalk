@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::{bail, Result};
 use chalk_core::config::DatabaseDriver;
 use chalk_core::db::DatabasePool;
@@ -12,6 +14,17 @@ pub fn assert_sqlite_only(driver: &DatabaseDriver) -> Result<()> {
             "this CLI subcommand only supports the SQLite driver; \
              Postgres is supported by `chalk serve` and `chalk-hosted` only"
         ),
+    }
+}
+
+/// Make a rename or link into `path`'s directory durable. Best effort: the
+/// file is already in place, and a failure here only widens the window in
+/// which a power cut could undo the rename.
+pub fn sync_parent_dir(path: &Path) {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
 }
 

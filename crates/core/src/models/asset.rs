@@ -1010,6 +1010,50 @@ mod tests {
     }
 
     #[test]
+    fn conforms_to_tla_device_service_lifecycle() {
+        let spec = chalk_formal::Spec::load("DeviceServiceLifecycle");
+        spec.assert_strings("Statuses", AssetStatus::ALL.iter().map(|s| s.as_str()));
+        spec.assert_strings("DeskActions", DeskAction::ALL.iter().map(|a| a.as_str()));
+        for (def, action) in [
+            ("OpenRepairFrom", DeskAction::OpenRepair),
+            ("CloseRepairFrom", DeskAction::CloseRepair),
+            ("MarkLostFrom", DeskAction::MarkLost),
+            ("MarkFoundFrom", DeskAction::MarkFound),
+        ] {
+            spec.assert_predicate(
+                def,
+                AssetStatus::ALL.iter().copied(),
+                |s| s.as_str(),
+                |s| action.allowed_from(*s),
+            );
+        }
+        spec.assert_mapping(
+            "Target",
+            DeskAction::ALL.iter().copied(),
+            |a| a.as_str(),
+            |a| a.to_status().as_str(),
+        );
+    }
+
+    #[test]
+    fn a_desk_action_patch_is_a_compare_and_set_on_its_from_statuses() {
+        let p = DeskAction::MarkFound.patch();
+        assert_eq!(p.status, Some(AssetStatus::Active));
+        assert_eq!(p.status_guard_sql(), " AND status IN ('lost')");
+        assert!(p.guard_admits(AssetStatus::Lost));
+        assert!(!p.guard_admits(AssetStatus::Retired));
+        assert_eq!(
+            DeskAction::OpenRepair.patch().status_guard_sql(),
+            " AND status IN ('active', 'storage')"
+        );
+        let unguarded = AssetPatch::default();
+        assert_eq!(unguarded.status_guard_sql(), "");
+        assert!(unguarded.guard_admits(AssetStatus::Retired));
+        // The guard is not a column: it never appears in the SET list.
+        assert!(!p.changes().iter().any(|(c, _)| *c == "require_status"));
+    }
+
+    #[test]
     fn asset_serializes_camel_case() {
         let a = Asset::new("asset-1");
         let json = serde_json::to_value(&a).unwrap();

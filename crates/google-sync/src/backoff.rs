@@ -34,7 +34,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chalk_core::error::ChalkError;
 use rand::RngExt;
@@ -42,6 +42,9 @@ use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Mutex;
+// tokio's clock, not std's: identical in production, and it lets the
+// paused-clock tests observe refills as well as sleeps.
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::token::TokenProvider;

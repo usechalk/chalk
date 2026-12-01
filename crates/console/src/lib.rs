@@ -2559,29 +2559,11 @@ async fn api_tokens_create(
         ));
     }
 
-    // 32 random bytes → 64 hex chars, prefixed with `chk_` so admins can spot
-    // it as one of ours when grepping logs or env vars.
-    let plaintext = format!("chk_{}", random_hex(32));
-    // The same digest the bearer middleware looks tokens up by: one
-    // function, so minting and verifying cannot disagree.
-    let token_hash = auth::hash_token(&plaintext);
-    // The 8-char prefix excludes the `chk_` marker so the UI displays
-    // something compact while still being recognizable.
-    let token_prefix: String = plaintext.chars().skip(4).take(8).collect();
-
-    let now = chrono::Utc::now();
-    let token = chalk_core::models::api_token::ApiToken {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: name.to_string(),
-        token_hash,
-        token_prefix,
-        created_at: now,
-        last_used_at: None,
-        revoked_at: None,
-        // Admin-minted console tokens are unrestricted. The hosted marketplace
-        // mints scoped tokens directly via `create_api_token`.
-        scope: None,
-    };
+    // Admin-minted console tokens are unrestricted. The hosted marketplace
+    // mints scoped tokens directly via `create_api_token`. Only the digest
+    // is stored; the plaintext exists in this one response.
+    let chalk_core::models::api_token::NewApiToken { token, plaintext } =
+        chalk_core::models::api_token::ApiToken::mint(name, None, chrono::Utc::now());
 
     if let Err(e) = state.repo.create_api_token(&token).await {
         tracing::error!("create_api_token failed: {e}");
@@ -6467,6 +6449,234 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let html = get_body(response).await;
         assert!(html.contains("Tenant config storage not wired up"));
+    }
+
+    // -----------------------------------------------------------------------
+    // ConsoleSyncTrigger, CSRF method coverage, and handler regressions
+    // -----------------------------------------------------------------------
+
+    /// ConsoleSyncTrigger's literal statuses are the ones a run row carries.
+    #[test]
+    fn conforms_to_tla_console_sync_trigger() {
+        use chalk_core::models::sync::SyncStatus;
+        let spec = chalk_formal::Spec::load("ConsoleSyncTrigger");
+        let all = [
+            SyncStatus::Pending,
+            SyncStatus::Running,
+            SyncStatus::Completed,
+            SyncStatus::Failed,
+        ];
+        // An exhaustive match: a new status will not compile until it is
+        // placed in `all` above and in the spec.
+        for s in &all {
+            match s {
+                SyncStatus::Pending
+                | SyncStatus::Running
+                | SyncStatus::Completed
+                | SyncStatus::Failed => {}
+            }
+        }
+        let name = |s: &SyncStatus| serde_json::to_value(s).unwrap().as_str().unwrap().to_string();
+        spec.assert_strings("RunStatuses", all.iter().map(name));
+        spec.assert_strings(
+            "TerminalStatuses",
+            [SyncStatus::Completed, SyncStatus::Failed].iter().map(name),
+        );
+    }
+
+    /// Regression (ConsoleSyncTrigger `GuardEventuallyReleased`): the guard
+    /// was released by the task's last line, which never ran after a panic,
+    /// so one crashing connector disabled the button until a restart.
+    #[tokio::test]
+    async fn the_sync_guard_is_released_even_when_the_task_panics() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = SyncInFlight::claim(&flag).expect("free");
+        assert!(SyncInFlight::claim(&flag).is_none(), "one at a time");
+        let crashed = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("connector blew up");
+        })
+        .await;
+        assert!(crashed.unwrap_err().is_panic());
+        assert!(
+            SyncInFlight::claim(&flag).is_some(),
+            "released by the unwinding task"
+        );
+    }
+
+    /// Regression (ConsoleSyncTrigger `NoOrphanRun`): a failure after the run
+    /// row existed returned through `?` and left the row Running forever,
+    /// while the caller recorded a second, Failed row. Exactly one row now,
+    /// and it is Failed.
+    #[tokio::test]
+    async fn a_failed_sync_leaves_exactly_one_failed_run() {
+        use chalk_core::models::sync::SyncStatus;
+        let state = test_state().await;
+        let mut config = state.config.clone();
+        config.sis.provider = None; // fails before any connector exists
+        let err = run_admin_console_sync(state.repo.as_ref(), &config, "powerschool").await;
+        assert!(err.is_err());
+        let run = state
+            .repo
+            .get_latest_sync_run("powerschool")
+            .await
+            .unwrap()
+            .expect("the failure is on record");
+        assert_eq!(run.status, SyncStatus::Failed);
+        assert_eq!(run.id, 1, "one row, not a Running one plus a Failed one");
+    }
+
+    /// A crashed sync's Running row is settled by the watcher.
+    #[tokio::test]
+    async fn an_abandoned_run_is_settled() {
+        use chalk_core::models::sync::SyncStatus;
+        let state = test_state().await;
+        state.repo.create_sync_run("powerschool").await.unwrap();
+        settle_abandoned_sync_run(state.repo.as_ref(), "powerschool").await;
+        let run = state
+            .repo
+            .get_latest_sync_run("powerschool")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, SyncStatus::Failed);
+    }
+
+    /// Regression (CsrfProtection `NoForgedMutation`): a PATCH carried no
+    /// token check at all. It is refused by the CSRF layer now.
+    #[tokio::test]
+    async fn a_patch_without_a_token_is_refused() {
+        let res = router(test_state().await)
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/settings/api-tokens")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Regression: the CSRF layer surfaced the form token on GET only, and
+    /// axum answers HEAD with the GET handler, so HEAD on any form page
+    /// failed with a missing-extension 500.
+    #[tokio::test]
+    async fn head_on_a_form_page_is_served() {
+        let res = router(test_state().await)
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/settings/api-tokens")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Regression: editing a partner reset fields the form does not carry.
+    /// A marketplace app's audience went to None, widening its tile from the
+    /// covered sections to every student, and a link tile lost its target
+    /// and became SAML.
+    #[tokio::test]
+    async fn editing_a_partner_keeps_what_the_form_does_not_carry() {
+        use chalk_core::models::sso::{SsoAudience, SsoPartner, SsoPartnerSource, SsoProtocol};
+        let state = test_state().await;
+        let partner = SsoPartner {
+            id: "mkt-app".to_string(),
+            name: "Reading App".to_string(),
+            logo_url: None,
+            protocol: SsoProtocol::Link,
+            enabled: true,
+            source: SsoPartnerSource::Marketplace,
+            tenant_id: None,
+            roles: vec![],
+            audience: Some(SsoAudience {
+                classes: vec!["sec-7".to_string()],
+                orgs: vec![],
+                grades: vec![],
+            }),
+            saml_entity_id: None,
+            saml_acs_url: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_redirect_uris: vec![],
+            launch_url: Some("https://reading.example.com".to_string()),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        state.repo.upsert_sso_partner(&partner).await.unwrap();
+
+        let csrf = test_csrf_token();
+        let res = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/sso-partners/mkt-app/edit")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("cookie", format!("chalk_csrf={csrf}"))
+                    .header("x-csrf-token", &csrf)
+                    // A link tile has no protocol radio, so none is sent.
+                    .body(Body::from("name=Reading+App+Renamed&enabled=true"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let after = state.repo.get_sso_partner("mkt-app").await.unwrap().unwrap();
+        assert_eq!(after.name, "Reading App Renamed");
+        assert_eq!(after.protocol, SsoProtocol::Link, "still a link tile");
+        assert_eq!(after.audience, partner.audience, "audience kept");
+        assert_eq!(after.launch_url, partner.launch_url, "destination kept");
+    }
+
+    #[test]
+    fn partner_protocols_parse_from_the_form_values() {
+        use chalk_core::models::sso::SsoProtocol;
+        assert_eq!(parse_partner_protocol("saml"), Some(SsoProtocol::Saml));
+        assert_eq!(parse_partner_protocol("oidc"), Some(SsoProtocol::Oidc));
+        assert_eq!(
+            parse_partner_protocol("clever_compat"),
+            Some(SsoProtocol::CleverCompat)
+        );
+        assert_eq!(
+            parse_partner_protocol("classlink_compat"),
+            Some(SsoProtocol::ClassLinkCompat)
+        );
+        assert_eq!(parse_partner_protocol("link"), Some(SsoProtocol::Link));
+        assert_eq!(parse_partner_protocol(""), None);
+        assert_eq!(parse_partner_protocol("bogus"), None);
+    }
+
+    /// A minted console token is stored only as its digest, and that digest
+    /// is what the bearer gate admits.
+    #[tokio::test]
+    async fn a_minted_token_authenticates_by_its_digest_only() {
+        let state = test_state().await;
+        let minted = chalk_core::models::api_token::ApiToken::mint("ci", None, chrono::Utc::now());
+        state.repo.create_api_token(&minted.token).await.unwrap();
+        let stored = state.repo.list_api_tokens().await.unwrap();
+        assert!(stored.iter().all(|t| t.token_hash != minted.plaintext));
+        assert!(state
+            .repo
+            .find_active_api_token_by_hash(&auth::hash_token(&minted.plaintext))
+            .await
+            .unwrap()
+            .is_some());
+        state.repo.revoke_api_token(&minted.token.id).await.unwrap();
+        state.repo.touch_api_token(&minted.token.id).await.unwrap();
+        assert!(
+            state
+                .repo
+                .find_active_api_token_by_hash(&auth::hash_token(&minted.plaintext))
+                .await
+                .unwrap()
+                .is_none(),
+            "a touch after a revoke does not resurrect it"
+        );
     }
 }
 

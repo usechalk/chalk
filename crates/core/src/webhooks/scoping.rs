@@ -94,7 +94,8 @@ fn matches_entity_type(scoping: &WebhookScoping, change: &EntityChange) -> bool 
 
 /// Whether `value` (a string, or an array of strings) names an allowed id.
 fn names_one_of(value: Option<&serde_json::Value>, allowed: &[String]) -> bool {
-    let allowed_str = |v: &serde_json::Value| v.as_str().is_some_and(|s| allowed.iter().any(|a| a == s));
+    let allowed_str =
+        |v: &serde_json::Value| v.as_str().is_some_and(|s| allowed.iter().any(|a| a == s));
     match value {
         Some(serde_json::Value::Array(items)) => items.iter().any(allowed_str),
         Some(v) => allowed_str(v),
@@ -514,7 +515,10 @@ mod tests {
     #[test]
     fn a_type_prefixed_exclusion_strips_that_type_only() {
         let scoping = WebhookScoping {
-            excluded_fields: vec!["demographics.birthDate".to_string(), "user.familyName".to_string()],
+            excluded_fields: vec![
+                "demographics.birthDate".to_string(),
+                "user.familyName".to_string(),
+            ],
             ..WebhookScoping::default()
         };
         let mut user = make_user_change("u1", "student", vec!["org-1"]);
@@ -540,7 +544,10 @@ mod tests {
             (Some(EntityType::AcademicSession), "title")
         );
         assert_eq!(exclusion_target("email"), (None, "email"));
-        assert_eq!(exclusion_target("metadata.custom"), (None, "metadata.custom"));
+        assert_eq!(
+            exclusion_target("metadata.custom"),
+            (None, "metadata.custom")
+        );
         assert_eq!(exclusion_target("user."), (None, "user."));
     }
 
@@ -552,30 +559,52 @@ mod tests {
             .into_iter()
             .filter(|t| matches!(org_association(t), OrgAssociation::Field(_)))
             .collect();
-        spec.assert_mapping("OrgFields", org_fields, |t| t.as_str(), |t| match org_association(t) {
-            OrgAssociation::Field(f) => f,
-            _ => unreachable!(),
-        });
-        spec.assert_predicate("OrgAgnostic", EntityType::ALL, |t| t.as_str(), |t| {
-            org_association(t) == OrgAssociation::Agnostic
-        });
-        spec.assert_predicate("OrgUnknown", EntityType::ALL, |t| t.as_str(), |t| {
-            org_association(t) == OrgAssociation::Unknown
-        });
+        spec.assert_mapping(
+            "OrgFields",
+            org_fields,
+            |t| t.as_str(),
+            |t| match org_association(t) {
+                OrgAssociation::Field(f) => f,
+                _ => unreachable!(),
+            },
+        );
+        spec.assert_predicate(
+            "OrgAgnostic",
+            EntityType::ALL,
+            |t| t.as_str(),
+            |t| org_association(t) == OrgAssociation::Agnostic,
+        );
+        spec.assert_predicate(
+            "OrgUnknown",
+            EntityType::ALL,
+            |t| t.as_str(),
+            |t| org_association(t) == OrgAssociation::Unknown,
+        );
         let role_fields: Vec<EntityType> = EntityType::ALL
             .into_iter()
             .filter(|t| matches!(role_association(t), RoleAssociation::Field(_)))
             .collect();
-        spec.assert_mapping("RoleFields", role_fields, |t| t.as_str(), |t| match role_association(t) {
-            RoleAssociation::Field(f) => f,
-            _ => unreachable!(),
-        });
-        spec.assert_predicate("RoleAgnostic", EntityType::ALL, |t| t.as_str(), |t| {
-            role_association(t) == RoleAssociation::Agnostic
-        });
-        spec.assert_predicate("RoleUnknown", EntityType::ALL, |t| t.as_str(), |t| {
-            role_association(t) == RoleAssociation::Unknown
-        });
+        spec.assert_mapping(
+            "RoleFields",
+            role_fields,
+            |t| t.as_str(),
+            |t| match role_association(t) {
+                RoleAssociation::Field(f) => f,
+                _ => unreachable!(),
+            },
+        );
+        spec.assert_predicate(
+            "RoleAgnostic",
+            EntityType::ALL,
+            |t| t.as_str(),
+            |t| role_association(t) == RoleAssociation::Agnostic,
+        );
+        spec.assert_predicate(
+            "RoleUnknown",
+            EntityType::ALL,
+            |t| t.as_str(),
+            |t| role_association(t) == RoleAssociation::Unknown,
+        );
         // Each type is named by its serde spelling, which is what a TOML
         // `entity_types` entry and an exclusion prefix are matched against.
         for t in EntityType::ALL {

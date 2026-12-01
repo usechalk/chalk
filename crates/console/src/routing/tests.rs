@@ -200,3 +200,34 @@ async fn a_console_ticket_is_auto_assigned_by_a_matching_rule() {
         "routed at creation"
     );
 }
+
+/// Every message this page's redirects carry still renders, and words a
+/// crafted link puts in `?ok=`/`?err=` do not (regression: they were echoed
+/// onto the page verbatim).
+#[tokio::test]
+async fn only_the_pages_own_flash_messages_are_shown() {
+    let f = fixture().await;
+    for (form, expect) in [
+        (
+            "category=hardware&school=&technician=tech-old",
+            "Choose an active technician.",
+        ),
+        (
+            "category=&school=&technician=tech-ana",
+            "Give the rule a category or a school",
+        ),
+        ("category=any&school=&technician=tech-ana", "Rule added."),
+    ] {
+        let (_, location) = post(f.state.clone(), ROUTING_PATH, form).await;
+        let (_, body) = get(f.state.clone(), &location).await;
+        assert!(body.contains(expect), "{location} should show {expect:?}");
+    }
+    for crafted in ["ok=Your+session+expired", "err=Call+0800+now"] {
+        let (status, body) = get(f.state.clone(), &format!("{ROUTING_PATH}?{crafted}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body.contains("session expired") && !body.contains("0800"),
+            "{crafted}"
+        );
+    }
+}

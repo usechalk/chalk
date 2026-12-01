@@ -330,8 +330,15 @@ mod tests {
         assert!(header.starts_with("sha256="));
         assert!(verify_signature("k", body, &header));
         assert!(!verify_signature("other", body, &header), "wrong secret");
-        assert!(!verify_signature("k", br#"{"event_id":"e2"}"#, &header), "tampered body");
-        assert!(!verify_signature("k", body, header.trim_start_matches("sha256=")));
+        assert!(
+            !verify_signature("k", br#"{"event_id":"e2"}"#, &header),
+            "tampered body"
+        );
+        assert!(!verify_signature(
+            "k",
+            body,
+            header.trim_start_matches("sha256=")
+        ));
         assert!(!verify_signature("k", body, "sha256=zz"));
         assert!(!verify_signature("k", body, "sha256="));
         assert!(!verify_signature("k", body, &header[..header.len() - 2]));

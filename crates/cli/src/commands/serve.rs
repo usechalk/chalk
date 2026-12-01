@@ -69,8 +69,15 @@ fn assert_the_console_is_not_wide_open(config: &ChalkConfig) -> anyhow::Result<(
     );
 }
 
+/// How long a supervisor waits before restarting a background task that
+/// ended, so one that dies at once does not spin.
+const RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Run the `serve` command: start the admin console web server.
-pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
+///
+/// `shutdown` is installed by `main` before anything else happens (see
+/// [`ShutdownSignals`]); the server drains and returns when it fires.
+pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> anyhow::Result<()> {
     let config = ChalkConfig::load(Path::new(config_path))?;
     config.validate()?;
     assert_the_console_is_not_wide_open(&config)?;
@@ -290,7 +297,7 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     // behaviour: settings pages say "not configured" and TOML remains the only
     // source. That is a degraded mode, not a failure, so it warns rather than
     // refusing to start a server that otherwise works.
-    let key_path = std::path::Path::new(&config.chalk.data_dir).join("chalk.key");
+    let key_path = super::init::master_key_path(&config);
     let sealing: Option<Arc<dyn chalk_core::db::repository::TenantConfigRepo>> =
         match chalk_core::db::sealing::SealingConfigRepo::load_key(&key_path) {
             Ok(master_key) => {
@@ -392,11 +399,14 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     // price for zero new machinery.
     if config.chalk.daily_digest {
         let digest_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
-                if chalk_console::dashboard::send_digest(&digest_state).await {
-                    tracing::info!("fleet digest sent");
+        supervise("fleet_digest", RESTART_DELAY, move || {
+            let digest_state = digest_state.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+                    if chalk_console::dashboard::send_digest(&digest_state).await {
+                        tracing::info!("fleet digest sent");
+                    }
                 }
             }
         });
@@ -416,19 +426,23 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
         || config.mdm.intune.is_configured()
         || config.mdm.jamf.is_configured()
     {
-        let runner = crate::jobs::build_runner(
-            config.clone(),
-            jobs_repo,
-            (
-                assets_for_jobs,
-                events_for_jobs,
-                state_for_jobs,
-                roster_for_jobs,
-            ),
-            sealing_for_jobs,
-            change_sets_for_jobs,
-        );
-        tokio::spawn(runner.run_forever());
+        let config = config.clone();
+        // Rebuilt on every (re)start: `run_forever` consumes the runner.
+        supervise("job_worker", RESTART_DELAY, move || {
+            crate::jobs::build_runner(
+                config.clone(),
+                jobs_repo.clone(),
+                (
+                    assets_for_jobs.clone(),
+                    events_for_jobs.clone(),
+                    state_for_jobs.clone(),
+                    roster_for_jobs.clone(),
+                ),
+                sealing_for_jobs.clone(),
+                change_sets_for_jobs.clone(),
+            )
+            .run_forever()
+        });
         info!("Background job worker started");
     } else {
         info!("Device sync disabled — background job worker not started");
@@ -438,7 +452,10 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     // failed sat in `retrying` until someone ran `chalk webhook
     // retry-pending` by hand, although the partner docs promise automatic
     // retries. Claims make it safe beside that command.
-    spawn_webhook_retry_worker(repo.clone());
+    let retry_repo = repo.clone();
+    supervise("webhook_retry", RESTART_DELAY, move || {
+        webhook_retry_loop(retry_repo.clone())
+    });
     info!("Webhook retry worker started");
 
     let mut app = chalk_console::router(state);
@@ -615,7 +632,6 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     println!("Chalk admin console listening on http://{}", addr);
     info!("Starting server on {}", addr);
 
-    let shutdown = ShutdownSignals::install()?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let name = shutdown.wait().await;
@@ -627,20 +643,47 @@ pub async fn run(config_path: &str, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keep a background task running for the life of the server.
+///
+/// Every long-running task `serve` starts goes through here. A bare
+/// `tokio::spawn` whose task panics (a handler bug, an `expect` on a bad
+/// row) or returns just ends: the panic lands in a `JoinHandle` nobody
+/// holds, and the job queue, webhook retries or digest stop until the next
+/// restart while the console keeps accepting work for them. The supervisor
+/// logs the death at error level and starts a fresh instance after `delay`.
+/// It stops only when the runtime shuts down and cancels it.
+fn supervise<F, Fut>(name: &'static str, delay: std::time::Duration, mut start: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            match tokio::spawn(start()).await {
+                Ok(()) => tracing::error!("background task {name} stopped; restarting it"),
+                Err(e) if e.is_panic() => {
+                    tracing::error!("background task {name} panicked; restarting it")
+                }
+                // Cancelled: the runtime is going down with the server.
+                Err(_) => return,
+            }
+            tokio::time::sleep(delay).await;
+        }
+    });
+}
+
 /// Drain the webhook retry queue forever, on the engine's poll interval. A
 /// failed pass (the database briefly unreachable) is logged and the loop
 /// carries on — the queue is durable, so the next pass picks up the rest.
-fn spawn_webhook_retry_worker(repo: Arc<dyn ChalkRepository>) -> tokio::task::JoinHandle<()> {
+async fn webhook_retry_loop(repo: Arc<dyn ChalkRepository>) {
     let engine = chalk_core::webhooks::delivery::WebhookDeliveryEngine::new();
     let interval = engine.poll_interval();
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = engine.process_pending_retries(repo.as_ref()).await {
-                warn!("webhook retry pass failed: {e}");
-            }
-            tokio::time::sleep(interval).await;
+    loop {
+        if let Err(e) = engine.process_pending_retries(repo.as_ref()).await {
+            warn!("webhook retry pass failed: {e}");
         }
-    })
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// Resolve SSO partners from TOML config, database, and legacy Google config.
@@ -806,7 +849,14 @@ fn load_signing_cert(config: &ChalkConfig) -> Option<String> {
 /// `exec`s it), where a signal with no handler is *ignored*: every
 /// `docker stop` waited out its timeout and ended in SIGKILL, cutting off
 /// in-flight requests instead of draining them.
-struct ShutdownSignals {
+///
+/// `main` installs these before it does anything else for `serve`. They
+/// used to be installed after the listener bound, so a stop request during
+/// startup (migrations can take a while) was ignored the same way, and the
+/// server came up and ran until it was killed.
+pub(crate) struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
 }
@@ -818,25 +868,30 @@ impl ShutdownSignals {
     #[cfg(not(unix))]
     const NAMES: [&'static str; 1] = ["SIGINT"];
 
-    /// Install the handlers now, before the server binds, so a signal that
-    /// arrives at any point after startup is caught.
-    fn install() -> std::io::Result<Self> {
-        Ok(Self {
-            #[cfg(unix)]
-            terminate: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
-        })
+    /// Install the handlers now. A signal delivered any time after this is
+    /// held until [`wait`](Self::wait) collects it.
+    pub(crate) fn install() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Ok(Self {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
     }
 
     /// Resolve when a shutdown signal arrives, naming it.
     async fn wait(self) -> &'static str {
         #[cfg(unix)]
         {
-            let mut terminate = self.terminate;
+            let (mut interrupt, mut terminate) = (self.interrupt, self.terminate);
             tokio::select! {
-                r = tokio::signal::ctrl_c() => {
-                    r.expect("failed to install CTRL+C handler");
-                    Self::NAMES[0]
-                }
+                _ = interrupt.recv() => Self::NAMES[0],
                 _ = terminate.recv() => Self::NAMES[1],
             }
         }
@@ -945,7 +1000,6 @@ mod tests {
     /// retried unless an operator ran `chalk webhook retry-pending`.
     #[tokio::test]
     async fn the_webhook_retry_worker_finishes_due_deliveries() {
-        use chalk_core::db::repository::{WebhookDeliveryRepository, WebhookEndpointRepository};
         use chalk_core::webhooks::models::{
             DeliveryStatus, WebhookDelivery, WebhookEndpoint, WebhookMode, WebhookSecurityMode,
             WebhookSource,
@@ -990,7 +1044,7 @@ mod tests {
         .await
         .unwrap();
 
-        let worker = spawn_webhook_retry_worker(repo.clone());
+        let worker = tokio::spawn(webhook_retry_loop(repo.clone()));
         let mut settled = false;
         for _ in 0..50 {
             let rows = repo.list_deliveries_by_webhook("wh", 10).await.unwrap();

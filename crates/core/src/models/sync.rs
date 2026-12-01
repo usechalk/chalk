@@ -43,7 +43,8 @@ impl SyncStatus {
     pub fn can_transition_to(&self, to: &SyncStatus) -> bool {
         matches!(
             (self, to),
-            (SyncStatus::Running, SyncStatus::Completed) | (SyncStatus::Running, SyncStatus::Failed)
+            (SyncStatus::Running, SyncStatus::Completed)
+                | (SyncStatus::Running, SyncStatus::Failed)
         )
     }
 }

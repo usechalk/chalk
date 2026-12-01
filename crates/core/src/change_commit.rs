@@ -83,7 +83,10 @@ impl CommitJobPayload {
     /// Read a commit job's payload, or say which part is missing.
     pub fn from_job(job: &Job) -> Result<Self> {
         serde_json::from_value(job.payload.clone()).map_err(|e| {
-            ChalkError::Sync(format!("commit job {} has a malformed payload: {e}", job.id))
+            ChalkError::Sync(format!(
+                "commit job {} has a malformed payload: {e}",
+                job.id
+            ))
         })
     }
 }
@@ -265,11 +268,15 @@ pub enum RearmRefusal {
     NothingToRetry,
     /// Planned or discarded (nothing to come back from), or `committing`
     /// inside the liveness window.
-    NotRearmable { shown: ChangeSetDisplayStatus },
+    NotRearmable {
+        shown: ChangeSetDisplayStatus,
+    },
     /// A commit job for this set is still `running`. If its worker died, the
     /// job queue fails it once its lease lapses, and the re-arm is then
     /// allowed.
-    CommitStillRunning { job_id: String },
+    CommitStillRunning {
+        job_id: String,
+    },
 }
 
 /// `chalk devices changeset retry-failed`: move the failed, unknown and
@@ -327,7 +334,9 @@ pub async fn rearm_for_retry(
 
     // The hash and count are unchanged by a re-arm (items are re-armed, not
     // added), so the payload approves exactly the plan that was approved.
-    let job = jobs.enqueue(&CommitJobPayload::for_set(&after).job()).await?;
+    let job = jobs
+        .enqueue(&CommitJobPayload::for_set(&after).job())
+        .await?;
     Ok(Ok(Rearmed {
         items,
         indeterminate: before.indeterminate,
@@ -349,9 +358,11 @@ async fn running_commit_job(
         let page = jobs
             .list_jobs(&filter, PageRequest::new(BATCH, offset))
             .await?;
-        if let Some(job) = page.items.iter().find(|j| {
-            CommitJobPayload::from_job(j).is_ok_and(|p| p.change_set_id == change_set_id)
-        }) {
+        if let Some(job) = page
+            .items
+            .iter()
+            .find(|j| CommitJobPayload::from_job(j).is_ok_and(|p| p.change_set_id == change_set_id))
+        {
             return Ok(Some(job.id.clone()));
         }
         if page.items.len() < BATCH as usize {

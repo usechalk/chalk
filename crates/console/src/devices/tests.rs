@@ -1337,3 +1337,20 @@ async fn the_same_routes_are_served_when_the_module_is_on() {
         );
     }
 }
+
+/// Regression (DeviceInventoryScope, ExportIsComplete): the export asked the
+/// repository for 50,000 rows in one listing, which is clamped to 500, so
+/// every export of a real fleet silently stopped at row 500.
+#[tokio::test]
+async fn the_csv_export_carries_more_than_one_listing() {
+    let f = fixture().await;
+    let total = chalk_core::models::page::MAX_PAGE_LIMIT as usize + 3;
+    for i in 0..total {
+        let mut a = Asset::new(format!("bulk-{i:04}"));
+        a.asset_tag = Some(format!("T-{i:04}"));
+        f.spy.create_asset(&a).await.unwrap();
+    }
+    let (status, csv) = get_raw(f.state.clone(), "/devices/export.csv").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(csv.lines().count(), total + 1, "every row plus the header");
+}

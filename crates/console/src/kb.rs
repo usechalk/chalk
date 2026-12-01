@@ -38,6 +38,15 @@ struct Flash {
     message: String,
 }
 
+/// The only messages this page's own redirects carry; see
+/// [`crate::canned::known_message`].
+const OK_MESSAGES: &[&str] = &["Saved.", "Deleted."];
+const ERR_MESSAGES: &[&str] = &[
+    "A title and a body are both required.",
+    "That could not be saved.",
+    "That could not be deleted.",
+];
+
 #[derive(Template, askama_web::WebTemplate)]
 #[template(path = "kb/index.html")]
 struct KbIndexTemplate {
@@ -106,14 +115,13 @@ pub async fn index(
             updated: a.updated_at.format("%Y-%m-%d %H:%M").to_string(),
         })
         .collect();
-    let flash = flash_q
-        .ok
+    let flash = crate::canned::known_message(flash_q.ok, OK_MESSAGES)
         .map(|m| Flash {
             kind: "success".to_string(),
             message: m,
         })
         .or_else(|| {
-            flash_q.err.map(|m| Flash {
+            crate::canned::known_message(flash_q.err, ERR_MESSAGES).map(|m| Flash {
                 kind: "warning".to_string(),
                 message: m,
             })

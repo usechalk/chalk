@@ -21,6 +21,9 @@ use crate::AppState;
 pub const DASHBOARD_PATH: &str = "/devices/dashboard";
 pub const SHARE_PREFIX: &str = "/share/dashboard/";
 
+/// The "warranty ends soon" window, in days from today.
+pub const WARRANTY_SOON_DAYS: i64 = 90;
+
 pub struct StatCard {
     pub label: &'static str,
     pub value: i64,
@@ -83,13 +86,29 @@ pub async fn collect(
             href: "/devices?assigned=unassigned",
             alarm: false,
         });
-        let expiring = assets
-            .count_assets(&scope_filter(AssetFilter {
-                warranty_before: Some(Utc::now().date_naive() + chrono::Duration::days(90)),
+        // Ends within the window, not "ended at any point before its end":
+        // `warranty_before` is an upper bound, and alone it counted every
+        // warranty that lapsed years ago, so any fleet with an old device
+        // showed this card in alarm forever. Same subtraction as the
+        // reports page's bands.
+        let today = Utc::now().date_naive();
+        let warranty_before = |day| {
+            scope_filter(AssetFilter {
+                warranty_before: Some(day),
                 ..Default::default()
-            }))
+            })
+        };
+        let by_window_end = assets
+            .count_assets(&warranty_before(
+                today + chrono::Duration::days(WARRANTY_SOON_DAYS),
+            ))
             .await
             .unwrap_or(0);
+        let already_ended = assets
+            .count_assets(&warranty_before(today))
+            .await
+            .unwrap_or(0);
+        let expiring = (by_window_end - already_ended).max(0);
         stats.push(StatCard {
             label: "Warranty ends within 90 days",
             value: expiring,

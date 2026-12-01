@@ -215,7 +215,10 @@ fn build_authorize_return_url(public_url: &str, params: &AuthorizeParams) -> Str
         &[
             ("client_id", &params.client_id),
             ("redirect_uri", &params.redirect_uri),
-            ("response_type", params.response_type.as_deref().unwrap_or("")),
+            (
+                "response_type",
+                params.response_type.as_deref().unwrap_or(""),
+            ),
             ("state", params.state.as_deref().unwrap_or("")),
             ("scope", params.scope.as_deref().unwrap_or("")),
         ],
@@ -405,7 +408,8 @@ pub(crate) enum Relation {
 
 #[cfg(test)]
 impl Relation {
-    pub(crate) const ALL: [Relation; 3] = [Relation::SelfUser, Relation::Related, Relation::Unrelated];
+    pub(crate) const ALL: [Relation; 3] =
+        [Relation::SelfUser, Relation::Related, Relation::Unrelated];
 
     pub(crate) fn as_str(&self) -> &'static str {
         match self {
@@ -1118,7 +1122,9 @@ mod tests {
     use chalk_core::db::repository::{AccessTokenRepository, OidcCodeRepository};
     use chalk_core::db::sqlite::SqliteRepository;
     use chalk_core::models::access_token::AccessToken;
-    use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol};
+    use chalk_core::models::sso::{
+        OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol,
+    };
     use chrono::Utc;
     use rsa::pkcs1::EncodeRsaPrivateKey;
     use tower::ServiceExt;
@@ -1228,7 +1234,13 @@ mod tests {
     }
 
     async fn create_access_token(repo: &SqliteRepository) -> String {
-        token_for(repo, "test-access-token-123abc", "test-clever-client", "user-1").await
+        token_for(
+            repo,
+            "test-access-token-123abc",
+            "test-clever-client",
+            "user-1",
+        )
+        .await
     }
 
     async fn token_for(repo: &SqliteRepository, token: &str, client: &str, user: &str) -> String {
@@ -1271,17 +1283,17 @@ mod tests {
         assert_eq!(doc["issuer"], "https://chalk.school.edu");
         assert_eq!(
             doc["authorization_endpoint"],
-            "https://chalk.school.edu/idp/clever/oauth/authorize"
+            "https://chalk.school.edu/oauth/authorize"
         );
         assert_eq!(
             doc["token_endpoint"],
-            "https://chalk.school.edu/idp/clever/oauth/tokens"
+            "https://chalk.school.edu/oauth/tokens"
         );
         assert_eq!(
             doc["userinfo_endpoint"],
-            "https://chalk.school.edu/idp/clever/userinfo"
+            "https://chalk.school.edu/userinfo"
         );
-        assert_eq!(doc["jwks_uri"], "https://chalk.school.edu/idp/clever/jwks");
+        assert_eq!(doc["jwks_uri"], "https://chalk.school.edu/jwks");
     }
 
     #[tokio::test]
@@ -1904,7 +1916,11 @@ mod tests {
         test_state(repo, vec![])
     }
 
-    async fn get(state: &Arc<CleverCompatState>, token: &str, uri: &str) -> (StatusCode, serde_json::Value) {
+    async fn get(
+        state: &Arc<CleverCompatState>,
+        token: &str,
+        uri: &str,
+    ) -> (StatusCode, serde_json::Value) {
         let resp = test_app(state.clone())
             .oneshot(
                 Request::builder()
@@ -1919,7 +1935,10 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
     }
 
     #[test]
@@ -2040,7 +2059,10 @@ mod tests {
         create_test_user(&repo).await;
         let token = create_access_token(&repo).await;
         let state = test_state(repo, vec![]);
-        let (a, b) = tokio::join!(get(&state, &token, "/v3.0/me"), get(&state, &token, "/v3.1/me"));
+        let (a, b) = tokio::join!(
+            get(&state, &token, "/v3.0/me"),
+            get(&state, &token, "/v3.1/me")
+        );
         let id_a = a.1["data"]["id"].as_str().unwrap().to_string();
         let id_b = b.1["data"]["id"].as_str().unwrap().to_string();
         assert_eq!(id_a, id_b);
@@ -2083,10 +2105,11 @@ mod tests {
         let return_url = urlencoding::decode(login.split("redirect=").nth(1).unwrap())
             .unwrap()
             .into_owned();
-        let mut urls: Vec<(String, &str)> = ["authorization_endpoint", "userinfo_endpoint", "jwks_uri"]
-            .iter()
-            .map(|k| (doc[*k].as_str().unwrap().to_string(), "GET"))
-            .collect();
+        let mut urls: Vec<(String, &str)> =
+            ["authorization_endpoint", "userinfo_endpoint", "jwks_uri"]
+                .iter()
+                .map(|k| (doc[*k].as_str().unwrap().to_string(), "GET"))
+                .collect();
         urls.push((doc["token_endpoint"].as_str().unwrap().to_string(), "POST"));
         urls.push((return_url, "GET"));
         for (url, method) in urls {
@@ -2104,7 +2127,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_ne!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
-            assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+            assert_ne!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
         }
     }
 

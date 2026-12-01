@@ -152,8 +152,8 @@ pub fn generate_password(
     result
 }
 
-/// Generate a random password of the given length using alphanumeric chars
-/// + symbols, with at least one character of every [`CharClass`] when the
+/// Generate a random password of the given length using letters, digits and
+/// symbols, with at least one character of every [`CharClass`] when the
 /// length allows (one of each first, the rest from the whole charset, then
 /// shuffled).
 pub fn generate_random_password(length: usize) -> String {
@@ -296,9 +296,18 @@ mod tests {
         let pw = policy_password("José", "Núñez", None, None, Some(&config));
         assert!(pw.starts_with("JoséNúñez"));
         assert_eq!(pw.chars().count(), 12);
-        let long = policy_password("Bartholomew", "Featherstonehaugh", None, None, Some(&config));
+        let long = policy_password(
+            "Bartholomew",
+            "Featherstonehaugh",
+            None,
+            None,
+            Some(&config),
+        );
         assert_eq!(long, "BartholomewFeatherstonehaugh", "never truncated");
-        assert_eq!(policy_password("A", "B", None, None, None).len(), DEFAULT_RANDOM_LENGTH);
+        assert_eq!(
+            policy_password("A", "B", None, None, None).len(),
+            DEFAULT_RANDOM_LENGTH
+        );
     }
 
     /// Regression: an unknown placeholder stayed in the password literally.
@@ -307,7 +316,9 @@ mod tests {
         assert!(validate_pattern("{lastName}{birthYear}!").is_ok());
         assert!(validate_pattern("Welcome-{random6}").is_ok());
         assert!(validate_pattern("no placeholders").is_ok());
-        let err = validate_pattern("{lastname}{random4}").unwrap_err().to_string();
+        let err = validate_pattern("{lastname}{random4}")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("{lastname}"), "{err}");
         assert!(validate_pattern("{lastName").is_err());
     }

@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use crate::compat_common::{
     append_query, authorize_decision, client_secret_matches, extract_client_credentials,
     find_client, generate_random_hex, issue_access_token, mint_authorization_code,
-    portal_session_user, redeem_authorization_code, resolve_bearer, role_name,
-    AuthorizeDecision, ACCESS_TOKEN_TTL_SECS, GRANT_TYPE_AUTHORIZATION_CODE,
+    portal_session_user, redeem_authorization_code, resolve_bearer, role_name, AuthorizeDecision,
+    ACCESS_TOKEN_TTL_SECS, GRANT_TYPE_AUTHORIZATION_CODE,
 };
 
 /// The console's own first-party OIDC client id (SS-6). Registered at serve
@@ -204,10 +204,9 @@ async fn oidc_authorize(
             let login_url = format!("/idp/login?redirect={}", urlencoding::encode(&return_path));
             Ok(Redirect::temporary(&login_url).into_response())
         }
-        AuthorizeDecision::Denied => Ok(access_denied(
-            &params.redirect_uri,
-            params.state.as_deref(),
-        )),
+        AuthorizeDecision::Denied => {
+            Ok(access_denied(&params.redirect_uri, params.state.as_deref()))
+        }
         // First-party console client: the person already authenticated to
         // this very server — issue the code without a consent page.
         AuthorizeDecision::Granted(user) if params.client_id == CONSOLE_CLIENT_ID => {
@@ -387,7 +386,10 @@ struct IdTokenClaims {
 }
 
 /// Sign `claims` as an RS256 JWT whose `kid` names the published key.
-pub(crate) fn sign_id_token<T: Serialize>(signing_key: &[u8], claims: &T) -> Result<String, String> {
+pub(crate) fn sign_id_token<T: Serialize>(
+    signing_key: &[u8],
+    claims: &T,
+) -> Result<String, String> {
     let kid = crate::certs::jwk_from_pem(signing_key)?.kid;
     let encoding_key =
         EncodingKey::from_rsa_pem(signing_key).map_err(|e| format!("signing key error: {e}"))?;
@@ -1114,7 +1116,6 @@ mod tests {
     /// page in between. A third-party client still gets the consent page.
     #[tokio::test]
     async fn console_client_skips_consent_but_third_parties_do_not() {
-
         let key = test_signing_key();
         let repo = test_repo().await;
         // The roster user the portal session belongs to.

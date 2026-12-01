@@ -246,3 +246,39 @@ async fn repair_parts_consume_stock_and_alert_on_low() {
     let (_, html) = get_html(&fx, "/items").await;
     assert!(html.contains("Low stock"), "1 left with threshold 2");
 }
+
+#[test]
+fn conforms_to_tla_procurement_records() {
+    let spec = chalk_formal::Spec::load("ProcurementRecords");
+    // Every code the handlers send renders a sentence, and nothing else does
+    // (a crafted ?notice= cannot put words on the page).
+    spec.assert_predicate(
+        "Notices",
+        [
+            "created", "deleted", "in_use", "duplicate", "bad_input", "failed", "nope", "",
+        ],
+        |c| *c,
+        |c| !notice_message(c).is_empty(),
+    );
+}
+
+/// The repository answers `false` both for "still referenced" and "no such
+/// row"; only the first is "in use". A stale page's second delete used to
+/// claim devices still referenced a record that was already gone.
+#[tokio::test]
+async fn deleting_what_is_already_gone_does_not_claim_it_is_in_use() {
+    let fx = fixture().await;
+    let loc = post(&fx, "/devices/purchase-orders/no-such-po/delete", "").await;
+    assert!(loc.contains("notice=failed"), "got {loc}");
+    let loc = post(&fx, "/settings/funding-sources/no-such-source/delete", "").await;
+    assert!(loc.contains("notice=failed"), "got {loc}");
+
+    // A referenced one is still "in use".
+    post(&fx, "/devices/purchase-orders", "po_number=PO-9").await;
+    let id = fx.repo.list_purchase_orders().await.unwrap()[0].po.id.clone();
+    let mut a = chalk_core::models::asset::Asset::new("dev-po");
+    a.po_number = Some("PO-9".into());
+    fx.repo.create_asset(&a).await.unwrap();
+    let loc = post(&fx, &format!("/devices/purchase-orders/{id}/delete"), "").await;
+    assert!(loc.contains("notice=in_use"), "got {loc}");
+}

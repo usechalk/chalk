@@ -7,9 +7,18 @@ use aes_gcm::{
 
 use crate::error::{ChalkError, Result};
 
+/// AES-256 key length.
+pub const KEY_BYTES: usize = 32;
+/// GCM nonce length, stored in front of every ciphertext.
+pub const NONCE_BYTES: usize = 12;
+/// GCM authentication tag length, appended to every ciphertext.
+pub const TAG_BYTES: usize = 16;
+/// The shortest real sealed value: a nonce and a tag around nothing.
+pub const MIN_SEALED_BYTES: usize = NONCE_BYTES + TAG_BYTES;
+
 /// Generate a new random 256-bit encryption key.
-pub fn generate_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
+pub fn generate_key() -> [u8; KEY_BYTES] {
+    let mut key = [0u8; KEY_BYTES];
     use rand::Rng;
     rand::rng().fill_bytes(&mut key);
     key
@@ -32,7 +41,7 @@ pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
         .encrypt(&nonce, plaintext)
         .map_err(|e| ChalkError::Crypto(format!("encryption failed: {e}")))?;
 
-    let mut result = Vec::with_capacity(12 + ciphertext.len());
+    let mut result = Vec::with_capacity(NONCE_BYTES + ciphertext.len());
     result.extend_from_slice(&nonce);
     result.extend_from_slice(&ciphertext);
     Ok(result)
@@ -42,13 +51,13 @@ pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
 ///
 /// Expects input format: nonce (12 bytes) || ciphertext.
 pub fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() < 12 {
+    if data.len() < NONCE_BYTES {
         return Err(ChalkError::Crypto(
             "ciphertext too short: missing nonce".to_string(),
         ));
     }
 
-    let (nonce_bytes, ciphertext) = data.split_at(12);
+    let (nonce_bytes, ciphertext) = data.split_at(NONCE_BYTES);
     // `from_slice` is deprecated in favour of `TryFrom`, which is the better
     // shape anyway: the length guard above and this conversion now agree by
     // construction instead of by a hand-checked constant.

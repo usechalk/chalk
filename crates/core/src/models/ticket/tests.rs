@@ -484,8 +484,10 @@ fn asking_for_the_current_status_writes_nothing() {
         let patch = TicketPatch::status_change(*status, *status, Utc::now());
         assert!(patch.is_empty(), "{status:?} -> itself must be a no-op");
     }
-    assert!(!TicketPatch::status_change(TicketStatus::Open, TicketStatus::Closed, Utc::now())
-        .is_empty());
+    assert!(
+        !TicketPatch::status_change(TicketStatus::Open, TicketStatus::Closed, Utc::now())
+            .is_empty()
+    );
 }
 
 // ---- comment rules, against the spec's model of who wrote what ----------
@@ -535,7 +537,12 @@ fn comment_effects_match_the_spec_for_every_author() {
     let sources = spec.strings("FirstResponseSources");
     let after = spec.mapping("AfterRequesterReply");
     let now = Utc::now();
-    for kind in ["staff", "requester_portal", "requester_email", "third_party_email"] {
+    for kind in [
+        "staff",
+        "requester_portal",
+        "requester_email",
+        "third_party_email",
+    ] {
         for authenticated in [false, true] {
             for email_only in [false, true] {
                 let c = comment_of(kind, authenticated);
@@ -581,9 +588,14 @@ fn the_requesters_emailed_follow_up_is_not_a_first_response() {
 fn a_console_reply_on_a_mailed_in_ticket_is_the_first_response() {
     let c = comment_of("staff", false);
     assert!(c.is_first_response(&requester(true), false));
-    assert!(!c.is_first_response(&requester(true), true), "only the first");
     assert!(
-        !c.clone().internal().is_first_response(&requester(true), false),
+        !c.is_first_response(&requester(true), true),
+        "only the first"
+    );
+    assert!(
+        !c.clone()
+            .internal()
+            .is_first_response(&requester(true), false),
         "an internal note never counts"
     );
 }
@@ -595,14 +607,20 @@ fn a_console_reply_on_a_mailed_in_ticket_is_the_first_response() {
 fn a_requester_reply_brings_a_finished_ticket_back() {
     let now = Utc::now();
     let c = comment_of("requester_portal", false);
-    for status in [TicketStatus::Resolved, TicketStatus::Closed, TicketStatus::Waiting] {
+    for status in [
+        TicketStatus::Resolved,
+        TicketStatus::Closed,
+        TicketStatus::Waiting,
+    ] {
         let patch = c.ticket_patch(&requester(false), status, true, now);
         assert_eq!(patch.status, Some(TicketStatus::Open), "{status:?}");
         assert_eq!(patch.resolved_at, super::super::asset::Patch::Clear);
         assert_eq!(patch.closed_at, super::super::asset::Patch::Clear);
     }
     for status in [TicketStatus::Open, TicketStatus::InProgress] {
-        assert!(c.ticket_patch(&requester(false), status, true, now).is_empty());
+        assert!(c
+            .ticket_patch(&requester(false), status, true, now)
+            .is_empty());
     }
     // A colleague's mail does not reopen somebody else's ticket.
     let other = comment_of("third_party_email", true);

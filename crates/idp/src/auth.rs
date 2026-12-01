@@ -243,7 +243,10 @@ mod tests {
         for _ in 0..MAX_FAILED_LOGINS {
             drop(t.try_begin("Stu", now).expect("under the limit"));
         }
-        assert!(t.try_begin("stu", now).is_none(), "locked, case-insensitively");
+        assert!(
+            t.try_begin("stu", now).is_none(),
+            "locked, case-insensitively"
+        );
         assert!(t.try_begin("other", now).is_some(), "per username");
         let later = now + Duration::minutes(LOCKOUT_WINDOW_MINUTES);
         assert!(t.try_begin("stu", later).is_some(), "a new window");
@@ -286,12 +289,18 @@ mod tests {
     }
 
     async fn repo_with_user(enabled: bool) -> chalk_core::db::sqlite::SqliteRepository {
-        use chalk_core::db::repository::{OrgRepository, PicturePasswordRepository, UserRepository};
+        use chalk_core::db::repository::{
+            OrgRepository, PicturePasswordRepository, UserRepository,
+        };
         use chalk_core::models::common::{OrgType, RoleType, Status};
         use chalk_core::models::idp::PicturePassword;
-        let pool = chalk_core::db::DatabasePool::new_sqlite_memory().await.unwrap();
+        let pool = chalk_core::db::DatabasePool::new_sqlite_memory()
+            .await
+            .unwrap();
         let repo = match pool {
-            chalk_core::db::DatabasePool::Sqlite(p) => chalk_core::db::sqlite::SqliteRepository::new(p),
+            chalk_core::db::DatabasePool::Sqlite(p) => {
+                chalk_core::db::sqlite::SqliteRepository::new(p)
+            }
             chalk_core::db::DatabasePool::Postgres(_) => unreachable!(),
         };
         repo.upsert_org(&chalk_core::models::org::Org {
@@ -342,7 +351,9 @@ mod tests {
     #[tokio::test]
     async fn an_empty_picture_password_never_authenticates() {
         let repo = repo_with_user(true).await;
-        let err = authenticate_picture_password(&repo, "kid", &[]).await.unwrap_err();
+        let err = authenticate_picture_password(&repo, "kid", &[])
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("no picture password"), "{err}");
     }
 
@@ -353,8 +364,13 @@ mod tests {
         repo.set_password_hash("u1", &hash_password("pw").unwrap())
             .await
             .unwrap();
-        let wrong = authenticate_password(&repo, "kid", "nope").await.unwrap_err();
-        assert!(wrong.to_string().contains("invalid credentials"), "no hint without the secret");
+        let wrong = authenticate_password(&repo, "kid", "nope")
+            .await
+            .unwrap_err();
+        assert!(
+            wrong.to_string().contains("invalid credentials"),
+            "no hint without the secret"
+        );
         let right = authenticate_password(&repo, "kid", "pw").await.unwrap_err();
         assert!(right.to_string().contains("disabled"), "{right}");
     }

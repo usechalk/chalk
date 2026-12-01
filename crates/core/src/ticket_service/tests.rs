@@ -567,5 +567,8 @@ async fn a_suspended_technicians_rule_is_passed_over() {
     let mut new = request("Cracked screen");
     new.category = Some("hardware".into());
     let t = svc.prepare_at("t2", new, at(9)).await.unwrap();
-    assert_eq!(t.assignee_console_user_id, None, "nobody eligible: unassigned");
+    assert_eq!(
+        t.assignee_console_user_id, None,
+        "nobody eligible: unassigned"
+    );
 }

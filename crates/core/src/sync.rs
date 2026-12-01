@@ -194,15 +194,11 @@ impl<R: ChalkRepository> SyncEngine<R> {
                     error!(sync_id, error = %record, "Could not record the sync failure");
                     return Err(e);
                 }
-                Ok(self
-                    .repo
-                    .get_sync_run(sync_id)
-                    .await?
-                    .unwrap_or(SyncRun {
-                        status: SyncStatus::Failed,
-                        error_message: Some(message),
-                        ..opened
-                    }))
+                Ok(self.repo.get_sync_run(sync_id).await?.unwrap_or(SyncRun {
+                    status: SyncStatus::Failed,
+                    error_message: Some(message),
+                    ..opened
+                }))
             }
         }
     }
@@ -955,7 +951,11 @@ mod tests {
         let (run, changeset) = engine.run_with_webhooks(&connector, None).await.unwrap();
         assert_eq!(changeset.sync_run_id, run.id);
         let rank = |e: &EntityType| PERSIST_ORDER.iter().position(|x| x == e).unwrap();
-        let ranks: Vec<usize> = changeset.changes.iter().map(|c| rank(&c.entity_type)).collect();
+        let ranks: Vec<usize> = changeset
+            .changes
+            .iter()
+            .map(|c| rank(&c.entity_type))
+            .collect();
         let mut sorted = ranks.clone();
         sorted.sort();
         assert_eq!(ranks, sorted);
@@ -977,7 +977,10 @@ mod tests {
         let settled = engine.settle(run.clone(), Ok(())).await.unwrap();
         assert_eq!(settled.status, SyncStatus::Completed);
 
-        let vanished = SyncRun { id: run.id + 100, ..run };
+        let vanished = SyncRun {
+            id: run.id + 100,
+            ..run
+        };
         assert!(engine.settle(vanished, Ok(())).await.is_err());
     }
 

@@ -27,8 +27,8 @@ use crate::error::{ChalkError, Result};
 
 use super::crypto::{encrypt_payload, signature_header};
 use super::models::{
-    DeliveryOutcome, DeliveryStatus, EntityChange, SyncChangeset, WebhookDelivery,
-    WebhookEndpoint, WebhookEvent, WebhookEventData, WebhookMode, WebhookSource,
+    DeliveryOutcome, DeliveryStatus, EntityChange, SyncChangeset, WebhookDelivery, WebhookEndpoint,
+    WebhookEvent, WebhookEventData, WebhookMode, WebhookSource,
 };
 use super::scoping::apply_scoping;
 
@@ -119,22 +119,24 @@ pub fn status_after_attempt(class: AttemptClass, attempt: i32) -> DeliveryStatus
 pub fn retry_delay_secs(schedule: &[i64], attempt: i32) -> i64 {
     let last = schedule.len().saturating_sub(1);
     let idx = usize::try_from(attempt.max(1) - 1).unwrap_or(0).min(last);
-    schedule.get(idx).copied().unwrap_or(DEFAULT_BACKOFF_SECONDS[0])
+    schedule
+        .get(idx)
+        .copied()
+        .unwrap_or(DEFAULT_BACKOFF_SECONDS[0])
 }
 
 /// `event_type` of a per-entity delivery: `<entity_type>.<action>`, e.g.
 /// `user.created`, as the partner docs specify.
 pub fn entity_event_type(change: &EntityChange) -> String {
-    format!(
-        "{}.{}",
-        change.entity_type.as_str(),
-        change.action.as_str()
-    )
+    format!("{}.{}", change.entity_type.as_str(), change.action.as_str())
 }
 
 /// The body bytes for an endpoint's security mode, and the
 /// `X-Chalk-Signature` value when the mode signs.
-pub fn seal_body(endpoint: &WebhookEndpoint, event_json: &[u8]) -> Result<(Vec<u8>, Option<String>)> {
+pub fn seal_body(
+    endpoint: &WebhookEndpoint,
+    event_json: &[u8],
+) -> Result<(Vec<u8>, Option<String>)> {
     if endpoint.security_mode.is_signed() {
         return Ok((
             event_json.to_vec(),
@@ -350,7 +352,10 @@ impl WebhookDeliveryEngine {
             .record_delivery_outcome(id, expected_attempts, outcome)
             .await?
         {
-            debug!(delivery_id = id, "delivery outcome superseded by a concurrent worker");
+            debug!(
+                delivery_id = id,
+                "delivery outcome superseded by a concurrent worker"
+            );
             return Ok(());
         }
         match outcome.status {
@@ -414,7 +419,9 @@ impl WebhookDeliveryEngine {
                 )],
                 WebhookMode::PerEntity => scoped_changes
                     .into_iter()
-                    .map(|change| event(entity_event_type(&change), WebhookEventData::Single(change)))
+                    .map(|change| {
+                        event(entity_event_type(&change), WebhookEventData::Single(change))
+                    })
                     .collect(),
             };
             for event in &events {
@@ -456,7 +463,11 @@ impl WebhookDeliveryEngine {
     ) -> Result<()> {
         let attempt = delivery.attempt_count + 1;
         if !repo
-            .claim_delivery_attempt(delivery.id, delivery.attempt_count, self.lease_until(attempt))
+            .claim_delivery_attempt(
+                delivery.id,
+                delivery.attempt_count,
+                self.lease_until(attempt),
+            )
             .await?
         {
             return Ok(()); // another worker holds it
@@ -976,7 +987,6 @@ mod tests {
         assert_eq!(all.len(), 2);
     }
 
-
     #[tokio::test]
     async fn with_backoff_overrides_schedule_and_retries_succeed() {
         // Verifies the exponential-backoff machinery end-to-end with a
@@ -1096,7 +1106,10 @@ mod tests {
     }
 
     async fn only_delivery(repo: &SqliteRepository) -> WebhookDelivery {
-        let mut all = repo.list_deliveries_by_webhook("wh-test", 10).await.unwrap();
+        let mut all = repo
+            .list_deliveries_by_webhook("wh-test", 10)
+            .await
+            .unwrap();
         assert_eq!(all.len(), 1, "expected exactly one delivery row");
         all.remove(0)
     }
@@ -1231,7 +1244,10 @@ mod tests {
             .await;
 
         let engine = WebhookDeliveryEngine::new().with_backoff(vec![0]);
-        engine.deliver(&endpoint, &sample_event(), &repo).await.unwrap();
+        engine
+            .deliver(&endpoint, &sample_event(), &repo)
+            .await
+            .unwrap();
         assert_eq!(only_delivery(&repo).await.status, DeliveryStatus::Retrying);
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         engine.process_pending_retries(&repo).await.unwrap();
@@ -1239,7 +1255,10 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
         let (first, retry) = (&requests[0], &requests[1]);
-        assert_eq!(first.body, retry.body, "the retry must carry the same event");
+        assert_eq!(
+            first.body, retry.body,
+            "the retry must carry the same event"
+        );
         let event: WebhookEvent = serde_json::from_slice(&retry.body).unwrap();
         assert_eq!(event, sample_event_with_timestamp(event.timestamp));
         let header = |name: &str| {
@@ -1255,7 +1274,10 @@ mod tests {
         ));
         assert_eq!(header("X-Chalk-Retry-Attempt").as_deref(), Some("2"));
         assert!(header("X-Chalk-Timestamp").is_some());
-        assert_eq!(header("X-Chalk-Security-Mode").as_deref(), Some("sign_only"));
+        assert_eq!(
+            header("X-Chalk-Security-Mode").as_deref(),
+            Some("sign_only")
+        );
         assert!(first.headers.get("X-Chalk-Retry-Attempt").is_none());
 
         let row = only_delivery(&repo).await;
@@ -1346,7 +1368,10 @@ mod tests {
         let row = only_delivery(&repo).await;
         assert_eq!(row.status, DeliveryStatus::Failed);
         assert_eq!(row.response_body.as_deref(), Some("endpoint disabled"));
-        assert_eq!(row.attempt_count, 1, "no attempt was made, so none is counted");
+        assert_eq!(
+            row.attempt_count, 1,
+            "no attempt was made, so none is counted"
+        );
     }
 
     #[tokio::test]
@@ -1390,7 +1415,10 @@ mod tests {
             next_retry_at: None,
             attempted: true,
         };
-        assert!(repo.record_delivery_outcome(id, 1, &delivered).await.unwrap());
+        assert!(repo
+            .record_delivery_outcome(id, 1, &delivered)
+            .await
+            .unwrap());
 
         let stale = DeliveryOutcome {
             status: DeliveryStatus::Retrying,
@@ -1448,7 +1476,10 @@ mod tests {
         let endpoint = sample_endpoint("http://127.0.0.1:1/webhook");
         repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
         let engine = WebhookDeliveryEngine::new().with_backoff(vec![60]);
-        engine.deliver(&endpoint, &sample_event(), &repo).await.unwrap();
+        engine
+            .deliver(&endpoint, &sample_event(), &repo)
+            .await
+            .unwrap();
 
         let row = only_delivery(&repo).await;
         assert_eq!(row.status, DeliveryStatus::Retrying);
@@ -1483,7 +1514,11 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .map(|r| serde_json::from_slice::<WebhookEvent>(&r.body).unwrap().event_type)
+            .map(|r| {
+                serde_json::from_slice::<WebhookEvent>(&r.body)
+                    .unwrap()
+                    .event_type
+            })
             .collect();
         assert_eq!(types, vec!["sync.completed", "user.created"]);
     }
@@ -1524,7 +1559,10 @@ mod tests {
             .collect();
         assert!(ids.contains(&"toml-vendor-a".to_string()));
         assert!(!ids.contains(&"toml-vendor-b".to_string()));
-        assert!(ids.contains(&"wh-test".to_string()), "console endpoints are untouched");
+        assert!(
+            ids.contains(&"wh-test".to_string()),
+            "console endpoints are untouched"
+        );
     }
 
     #[tokio::test]

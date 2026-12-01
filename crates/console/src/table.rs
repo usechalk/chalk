@@ -385,13 +385,23 @@ impl TableNav {
         self.page >= self.total_pages()
     }
 
+    /// True when the requested page lies past the last one: a stale bookmark,
+    /// or a result that shrank under the operator (they bulk-ignored rows on
+    /// the last page). The SQL window for it is empty, because the query runs
+    /// before the total is known and nothing caps the page.
+    pub fn is_past_end(&self) -> bool {
+        self.page.max(1) > self.total_pages()
+    }
+
+    /// One page back, or — from past the end — the last page there is,
+    /// rather than another empty one.
     pub fn prev_href(&self) -> String {
-        self.href(
-            &self.sort,
-            &self.direction,
-            (self.page - 1).max(1),
-            self.per_page,
-        )
+        let target = if self.is_past_end() {
+            self.total_pages()
+        } else {
+            (self.page - 1).max(1)
+        };
+        self.href(&self.sort, &self.direction, target, self.per_page)
     }
 
     pub fn next_href(&self) -> String {
@@ -485,27 +495,33 @@ impl TableNav {
             .collect()
     }
 
-    /// 1-based index of the first row on this page, or 0 when empty.
+    /// 1-based index of the first row on this page, or 0 when the page holds
+    /// none (nothing matches, or the page is past the end).
     pub fn range_start(&self) -> i64 {
-        if self.total == 0 {
+        if self.total == 0 || self.is_past_end() {
             0
         } else {
             (self.displayed_page() - 1) * self.per_page + 1
         }
     }
 
-    /// 1-based index of the last row on this page.
+    /// 1-based index of the last row on this page, or 0 when it holds none.
     pub fn range_end(&self) -> i64 {
-        (self.displayed_page() * self.per_page).min(self.total)
+        if self.total == 0 || self.is_past_end() {
+            0
+        } else {
+            (self.displayed_page() * self.per_page).min(self.total)
+        }
     }
 
     /// The page these ranges describe, held inside the table's real bounds.
     ///
-    /// Handlers clamp before they query, so `page` is normally already in
-    /// range. This is the floor under that: without it the struct will happily
-    /// report `51–1 of 1` for page 2 of a single result — a reversed range that
-    /// reads as data loss — and the guarantee would live in every caller rather
-    /// than in the type that does the describing.
+    /// Handlers floor the page at 1 but cannot cap it (they query before the
+    /// total is known), so this is the guard: without it the struct would
+    /// report `51–1 of 1` for page 2 of a single result — a reversed range
+    /// that reads as data loss. A page past the end is reported as such (see
+    /// [`Self::is_past_end`]) rather than as the last page's rows, which it
+    /// did not fetch.
     fn displayed_page(&self) -> i64 {
         self.page.clamp(1, self.total_pages())
     }
@@ -515,6 +531,9 @@ impl TableNav {
     pub fn range_summary(&self) -> String {
         if self.total == 0 {
             return "0 devices".to_string();
+        }
+        if self.is_past_end() {
+            return format!("Past the last page — {} in all", thousands(self.total));
         }
         format!(
             "{}–{} of {}",
@@ -841,6 +860,13 @@ mod tests {
 
                     if total == 0 {
                         assert_eq!(nav.range_summary(), "0 devices", "{where_}");
+                        continue;
+                    }
+                    // Past the end the SQL window is empty, and the summary
+                    // says so instead of describing the last page's rows.
+                    if nav.is_past_end() {
+                        assert_eq!((start, end), (0, 0), "{where_}");
+                        assert!(nav.range_summary().starts_with("Past the last page"));
                         continue;
                     }
                     // An out-of-range page is the case that produced

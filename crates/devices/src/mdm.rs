@@ -48,6 +48,10 @@ use crate::sync::{
 /// Who the audit log names for every row this engine writes.
 pub const MDM_SYNC_ACTOR: &str = "system:mdm-sync";
 
+/// The identities a console device is joined to a row by, in the order they
+/// are tried. The strings are the `mergeRule` an `imported` event records.
+pub const RESOLUTION_ORDER: [&str; 3] = ["external_id", "serial_number", "asset_tag"];
+
 /// Which console a connector talks to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdmSource {
@@ -162,17 +166,18 @@ impl MdmAssetIndex {
     /// external_id → serial → tag, returning how the row was found so a merge
     /// can say which identity joined it.
     fn resolve(&self, device: &MdmDevice, tag: Option<&str>) -> Option<(&Asset, &'static str)> {
+        let [by_external, by_serial, by_tag] = RESOLUTION_ORDER;
         if let Some(id) = self.by_external.get(&device.external_id) {
-            return self.rows.get(id).map(|a| (a, "external_id"));
+            return self.rows.get(id).map(|a| (a, by_external));
         }
         if let Some(serial) = device.serial_number.as_deref() {
             if let Some(id) = self.by_serial.get(&serial.to_ascii_lowercase()) {
-                return self.rows.get(id).map(|a| (a, "serial_number"));
+                return self.rows.get(id).map(|a| (a, by_serial));
             }
         }
         if let Some(tag) = tag {
             if let Some(id) = self.by_tag.get(tag) {
-                return self.rows.get(id).map(|a| (a, "asset_tag"));
+                return self.rows.get(id).map(|a| (a, by_tag));
             }
         }
         None
@@ -390,7 +395,7 @@ impl MdmSyncEngine {
 
         // Merging into a row that did not come from this console is the
         // moment two identities became one — worth a record.
-        if existing.external_id.is_none() && found_by != "external_id" {
+        if existing.external_id.is_none() && found_by != RESOLUTION_ORDER[0] {
             events.push(NewAssetEvent {
                 asset_id: existing.id.clone(),
                 actor: MDM_SYNC_ACTOR.to_string(),

@@ -634,7 +634,12 @@ mod tests {
     fn openldap_adds_carry_no_ad_only_attributes() {
         let attrs = user_add_attributes(AdSchemaFlavor::OpenLdap, &attrs_for("Jo"), "pw");
         let names: Vec<&str> = attrs.iter().map(|(n, _)| *n).collect();
-        for ad_only in ["sAMAccountName", "userAccountControl", "unicodePwd", "userPrincipalName"] {
+        for ad_only in [
+            "sAMAccountName",
+            "userAccountControl",
+            "unicodePwd",
+            "userPrincipalName",
+        ] {
             assert!(!names.contains(&ad_only), "{ad_only}");
         }
         assert!(names.contains(&"uid") && names.contains(&"userPassword"));

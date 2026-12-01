@@ -218,7 +218,14 @@ mod tests {
     #[test]
     fn a_shared_display_name_gets_a_disambiguated_cn() {
         let ou = "OU=09,DC=x";
-        let first = allocate_dn(AdSchemaFlavor::ActiveDirectory, "mgarcia", "Maria Garcia", ou, &[], false);
+        let first = allocate_dn(
+            AdSchemaFlavor::ActiveDirectory,
+            "mgarcia",
+            "Maria Garcia",
+            ou,
+            &[],
+            false,
+        );
         assert_eq!(first, "CN=Maria Garcia,OU=09,DC=x");
         let second = allocate_dn(
             AdSchemaFlavor::ActiveDirectory,
@@ -229,9 +236,23 @@ mod tests {
             false,
         );
         assert_eq!(second, "CN=Maria Garcia (mgarcia2),OU=09,DC=x");
-        let refused = allocate_dn(AdSchemaFlavor::ActiveDirectory, "jsmith2", "Jane Smith", ou, &[], true);
+        let refused = allocate_dn(
+            AdSchemaFlavor::ActiveDirectory,
+            "jsmith2",
+            "Jane Smith",
+            ou,
+            &[],
+            true,
+        );
         assert_eq!(refused, "CN=Jane Smith (jsmith2),OU=09,DC=x");
-        let ldap = allocate_dn(AdSchemaFlavor::OpenLdap, "mgarcia2", "Maria Garcia", ou, &[first], true);
+        let ldap = allocate_dn(
+            AdSchemaFlavor::OpenLdap,
+            "mgarcia2",
+            "Maria Garcia",
+            ou,
+            &[first],
+            true,
+        );
         assert_eq!(ldap, "uid=mgarcia2,OU=09,DC=x");
     }
 

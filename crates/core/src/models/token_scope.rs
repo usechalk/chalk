@@ -49,6 +49,37 @@ pub enum OneRosterResource {
     Tickets,
 }
 
+impl OneRosterResource {
+    /// Every family, in declaration order. `index` below matches on every
+    /// variant, so a new one does not compile until it is listed here too.
+    pub const ALL: [OneRosterResource; 9] = [
+        OneRosterResource::Orgs,
+        OneRosterResource::AcademicSessions,
+        OneRosterResource::Users,
+        OneRosterResource::Courses,
+        OneRosterResource::Classes,
+        OneRosterResource::Enrollments,
+        OneRosterResource::Demographics,
+        OneRosterResource::Devices,
+        OneRosterResource::Tickets,
+    ];
+
+    /// Position in [`Self::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            OneRosterResource::Orgs => 0,
+            OneRosterResource::AcademicSessions => 1,
+            OneRosterResource::Users => 2,
+            OneRosterResource::Courses => 3,
+            OneRosterResource::Classes => 4,
+            OneRosterResource::Enrollments => 5,
+            OneRosterResource::Demographics => 6,
+            OneRosterResource::Devices => 7,
+            OneRosterResource::Tickets => 8,
+        }
+    }
+}
+
 /// A token's read scope over OneRoster data.
 ///
 /// Every list field is an allow-list: **empty means "no restriction on this
@@ -249,6 +280,13 @@ mod tests {
 
     fn ids(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn all_lists_every_family_at_its_index() {
+        for (i, r) in OneRosterResource::ALL.iter().enumerate() {
+            assert_eq!(r.index(), i, "{r:?}");
+        }
     }
 
     #[test]

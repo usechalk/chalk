@@ -195,7 +195,10 @@ pub const SUBJECT_TAG_CLOSE: &str = "]";
 /// [`ticket_number_in_subject`]. One formatter beside the one parser, rather
 /// than a `format!` per sender that could drift from it.
 pub fn subject_for_ticket(number: i64, rest: &str) -> String {
-    format!("{SUBJECT_TAG_OPEN}{number}{SUBJECT_TAG_CLOSE} {}", rest.trim())
+    format!(
+        "{SUBJECT_TAG_OPEN}{number}{SUBJECT_TAG_CLOSE} {}",
+        rest.trim()
+    )
 }
 
 /// Extract a ticket number from a subject like `Re: [#412] Broken screen`.
@@ -290,7 +293,11 @@ impl EmailIngestor {
             if let Some(t) = self.tickets.get_ticket_by_message_id(parent).await? {
                 return Ok(Some(t));
             }
-            if let Some(id) = self.tickets.ticket_id_for_comment_message_id(parent).await? {
+            if let Some(id) = self
+                .tickets
+                .ticket_id_for_comment_message_id(parent)
+                .await?
+            {
                 if let Some(t) = self.tickets.get_ticket(&id).await? {
                     return Ok(Some(t));
                 }

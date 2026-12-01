@@ -378,6 +378,62 @@ mod tests {
     }
 
     #[test]
+    fn conforms_to_tla_device_matching_ladder() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("DeviceMatchingLadder");
+        spec.assert_strings("MatchStates", MatchState::ALL.iter().map(|s| s.as_str()));
+        spec.assert_predicate(
+            "AutomaticStates",
+            MatchState::ALL.iter().copied(),
+            |s| s.as_str(),
+            |s| !is_human_owned(*s),
+        );
+        spec.assert_predicate(
+            "HumanOwned",
+            MatchState::ALL.iter().copied(),
+            |s| s.as_str(),
+            |s| is_human_owned(*s),
+        );
+        spec.assert_strings(
+            "AutomaticStates",
+            AUTOMATIC_MATCH_STATES.iter().map(|s| s.as_str()),
+        );
+
+        // LadderOrder is the priority match_device_to_user applies: with both
+        // person rules resolving (to different people), the first one wins.
+        spec.assert_value(
+            "LadderOrder",
+            Value::Tuple(vec![
+                MatchRule::AnnotatedUser.as_str().into(),
+                MatchRule::RecentUser.as_str().into(),
+            ]),
+        );
+        let both = ChromeOsDevice {
+            annotated_user: Some("jdoe@school.edu".into()),
+            recent_users: vec![managed("mrivera@school.edu")],
+            ..ChromeOsDevice::default()
+        };
+        assert_eq!(
+            match_device_to_user(&both, &roster(), None).unwrap().rule,
+            MatchRule::AnnotatedUser
+        );
+        // ...and an ambiguous rule-1 address falls through to rule 2, as the
+        // spec's Verdict does.
+        let shared = RosterIndex::build(&[
+            user("u-a", Some("shared@school.edu")),
+            user("u-b", Some("shared@school.edu")),
+            user("u-mrivera", Some("mrivera@school.edu")),
+        ]);
+        let fallthrough = ChromeOsDevice {
+            annotated_user: Some("shared@school.edu".into()),
+            recent_users: vec![managed("mrivera@school.edu")],
+            ..ChromeOsDevice::default()
+        };
+        let m = match_device_to_user(&fallthrough, &shared, None).unwrap();
+        assert_eq!((m.rule, m.sourced_id.as_str()), (MatchRule::RecentUser, "u-mrivera"));
+    }
+
+    #[test]
     fn a_human_owned_row_is_never_planned_over() {
         for state in [MatchState::Manual, MatchState::Ignored] {
             let (change, patch) = plan_assignment(state, Some("u-x"), Some("u-y"));

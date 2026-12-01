@@ -113,3 +113,95 @@ fn print_summary(source: MdmSource, dry_run: bool, s: &MdmSyncSummary) {
     println!("  matched:   {}", s.matched);
     println!("  unmatched: {}", s.unmatched);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A config with both consoles pointing at a closed local port, so every
+    /// connector fails fast without touching the network.
+    fn unreachable_config(dir: &std::path::Path) -> String {
+        let db = dir.join("chalk.db");
+        let path = dir.join("chalk.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[chalk]\ninstance_name = \"Test\"\ndata_dir = \"{dir}\"\n\
+                 [chalk.database]\ndriver = \"sqlite\"\npath = \"{db}\"\n\
+                 [mdm.intune]\nenabled = true\ntenant_id = \"t\"\nclient_id = \"c\"\n\
+                 client_secret = \"s\"\nbase_url = \"http://127.0.0.1:9\"\n\
+                 [mdm.jamf]\nenabled = true\nurl = \"http://127.0.0.1:9\"\n\
+                 client_id = \"c\"\nclient_secret = \"s\"\n",
+                dir = dir.display(),
+                db = db.display()
+            ),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Regression (MdmFleetMerge, EveryRequestedConsoleRuns): `--source all`
+    /// used to stop at the first console that failed, so an Intune outage
+    /// also skipped the Jamf sync. Every console runs; the command fails at
+    /// the end and names each failure.
+    #[tokio::test]
+    async fn one_failing_console_does_not_skip_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = unreachable_config(dir.path());
+        let err = sync(&config, "all", true).await.unwrap_err().to_string();
+        assert!(err.contains("intune:"), "{err}");
+        assert!(err.contains("jamf:"), "the second console still ran: {err}");
+    }
+
+    #[test]
+    fn sources_resolve_from_the_flag_and_the_config() {
+        let mut config = ChalkConfig::generate_default();
+        assert!(requested_sources(&config, "all").is_err(), "nothing configured");
+        assert!(requested_sources(&config, "kandji").is_err());
+        assert_eq!(
+            requested_sources(&config, " Intune ").unwrap(),
+            vec![MdmSource::Intune]
+        );
+        assert!(
+            connector_for(&config, MdmSource::Jamf).is_err(),
+            "an unconfigured console is refused before any sync runs"
+        );
+        config.mdm.jamf = chalk_core::config::JamfConfig {
+            enabled: true,
+            url: "https://district.jamfcloud.com".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+        };
+        assert_eq!(
+            requested_sources(&config, "all").unwrap(),
+            vec![MdmSource::Jamf]
+        );
+        assert!(connector_for(&config, MdmSource::Jamf).is_ok());
+    }
+
+    #[test]
+    fn conforms_to_tla_mdm_fleet_merge_command() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("MdmFleetMerge");
+        let mut config = ChalkConfig::generate_default();
+        config.mdm.intune = chalk_core::config::IntuneConfig {
+            enabled: true,
+            tenant_id: "t".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+            base_url: None,
+        };
+        config.mdm.jamf = chalk_core::config::JamfConfig {
+            enabled: true,
+            url: "https://district.jamfcloud.com".into(),
+            client_id: "c".into(),
+            client_secret: "s".into(),
+        };
+        let order: Vec<Value> = requested_sources(&config, "all")
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().into())
+            .collect();
+        spec.assert_value("AllOrder", Value::Tuple(order));
+    }
+}

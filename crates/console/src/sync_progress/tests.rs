@@ -420,7 +420,10 @@ async fn a_disabled_stored_connection_queues_nothing() {
     );
 
     let (_, body) = get(state.clone(), SYNC_PATH).await;
-    assert!(body.contains("/devices/connect"), "the button points at setup");
+    assert!(
+        body.contains("/devices/connect"),
+        "the button points at setup"
+    );
     trigger(state.clone()).await;
     let all = f
         .repo

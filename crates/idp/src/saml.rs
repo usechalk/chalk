@@ -1039,7 +1039,10 @@ mod tests {
             for a in e.attributes() {
                 let a = a.unwrap();
                 let key = a.key.as_ref().to_string();
-                let value = a.normalized_value(XmlVersion::Implicit1_0).unwrap().into_owned();
+                let value = a
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .unwrap()
+                    .into_owned();
                 if key == "xmlns" {
                     decls.push((String::new(), value));
                 } else if let Some(p) = key.strip_prefix("xmlns:") {
@@ -1058,7 +1061,9 @@ mod tests {
             );
             let mut ns: Vec<(String, String)> = Vec::new();
             for prefix in used {
-                let Some(uri) = lookup(declared, &prefix) else { continue };
+                let Some(uri) = lookup(declared, &prefix) else {
+                    continue;
+                };
                 let already = lookup(rendered, &prefix).as_deref() == Some(uri.as_str());
                 if !already && !ns.iter().any(|(p, _)| *p == prefix) {
                     ns.push((prefix, uri));
@@ -1081,7 +1086,11 @@ mod tests {
             out.push('<');
             out.push_str(&name);
             for (prefix, uri) in &ns {
-                let attr = if prefix.is_empty() { "xmlns".to_string() } else { format!("xmlns:{prefix}") };
+                let attr = if prefix.is_empty() {
+                    "xmlns".to_string()
+                } else {
+                    format!("xmlns:{prefix}")
+                };
                 out.push_str(&format!(" {attr}=\"{}\"", c14n_attr(uri)));
             }
             for (_, k, v) in keyed {
@@ -1223,7 +1232,10 @@ mod tests {
         let mut in_response_to = Vec::new();
         let mut names = Vec::new();
         loop {
-            match reader.read_event().expect("the response must stay well-formed") {
+            match reader
+                .read_event()
+                .expect("the response must stay well-formed")
+            {
                 Event::Start(e) | Event::Empty(e) => {
                     names.push(e.name().as_ref().to_string());
                     for a in e.attributes() {
@@ -1242,7 +1254,11 @@ mod tests {
             }
         }
         assert!(!names.iter().any(|n| n == "saml:Attribute"), "{names:?}");
-        assert_eq!(in_response_to, [evil, evil], "Response and SubjectConfirmationData");
+        assert_eq!(
+            in_response_to,
+            [evil, evil],
+            "Response and SubjectConfirmationData"
+        );
         assert!(xml.contains("a&lt;b&gt;&amp;\"c\"@example.com"));
     }
 }

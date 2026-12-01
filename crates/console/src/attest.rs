@@ -362,6 +362,15 @@ pub struct AttestAnswerForm {
     pub csrf_token: String,
 }
 
+/// The form's one question: `"yes"` / `"no"`, nothing else.
+pub(crate) fn parse_have(raw: &str) -> Option<bool> {
+    match raw {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// `POST /attest/{token}` — record the one answer. First answer wins.
 pub async fn attest_submit(
     State(state): State<Arc<AppState>>,
@@ -371,10 +380,8 @@ pub async fn attest_submit(
     let Some(attest) = state.attestations.clone() else {
         return page("This link is not active here.");
     };
-    let has_item = match form.have.as_str() {
-        "yes" => true,
-        "no" => false,
-        _ => return page("Pick yes or no — that is the whole question."),
+    let Some(has_item) = parse_have(&form.have) else {
+        return page("Pick yes or no — that is the whole question.");
     };
     let Some(condition) = AttestCondition::parse(form.condition.trim()) else {
         return page("Pick a condition from the list.");

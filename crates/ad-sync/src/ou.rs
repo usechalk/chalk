@@ -348,7 +348,10 @@ mod tests {
     #[test]
     fn ou_chain_lists_every_missing_parent_outermost_first() {
         assert_eq!(
-            ou_chain("OU=09,OU=Lincoln HS,OU=Students,DC=example,DC=com", "DC=example,DC=com"),
+            ou_chain(
+                "OU=09,OU=Lincoln HS,OU=Students,DC=example,DC=com",
+                "DC=example,DC=com"
+            ),
             vec![
                 "OU=Students,DC=example,DC=com".to_string(),
                 "OU=Lincoln HS,OU=Students,DC=example,DC=com".to_string(),
@@ -360,7 +363,10 @@ mod tests {
             vec!["OU=Students,dc=example,dc=com".to_string()]
         );
         assert!(ou_chain("DC=example,DC=com", "DC=example,DC=com").is_empty());
-        assert_eq!(ou_chain("OU=X,DC=other", "DC=example,DC=com"), vec!["OU=X,DC=other".to_string()]);
+        assert_eq!(
+            ou_chain("OU=X,DC=other", "DC=example,DC=com"),
+            vec!["OU=X,DC=other".to_string()]
+        );
     }
 
     #[test]

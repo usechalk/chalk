@@ -556,7 +556,10 @@ fn alignment_is_the_same_domain_or_a_subdomain_at_a_label_boundary() {
     assert!(domains_aligned("district.org", "District.ORG"));
     assert!(domains_aligned("bounces.district.org", "district.org"));
     assert!(domains_aligned("district.org", "mail.district.org"));
-    assert!(!domains_aligned("district.org.evil.example", "district.org"));
+    assert!(!domains_aligned(
+        "district.org.evil.example",
+        "district.org"
+    ));
     assert!(!domains_aligned("notdistrict.org", "district.org"));
     assert!(!domains_aligned("", "district.org"));
 }
@@ -716,7 +719,6 @@ async fn a_redelivered_reply_is_recognised_rather_than_erroring() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // InboundEmailThreading (formal/tla/InboundEmailThreading.tla)
 // ---------------------------------------------------------------------------
@@ -728,15 +730,20 @@ fn conforms_to_tla_inbound_email_threading() {
     spec.assert_strings("AutomaticHeaders", AUTOMATIC_HEADERS.iter().copied());
     spec.assert_predicate(
         "AutomaticPrecedence",
-        ["bulk", "junk", "auto_reply", "list", "normal", "first-class", ""],
+        [
+            "bulk",
+            "junk",
+            "auto_reply",
+            "list",
+            "normal",
+            "first-class",
+            "",
+        ],
         |v| *v,
         |v| precedence_is_automatic(v),
     );
     spec.assert_strings("DropReasons", DropReason::ALL.iter().map(|r| r.as_str()));
-    spec.assert_value(
-        "DkimAlignedTest",
-        super::providers::DKIM_ALIGNED_TEST,
-    );
+    spec.assert_value("DkimAlignedTest", super::providers::DKIM_ALIGNED_TEST);
 }
 
 /// The spec's `NoSpoofedAttribution` and `GenuineSendersAttributed`, over
@@ -770,13 +777,21 @@ fn postmark_attribution_matches_the_spec_scenarios() {
                     } else {
                         String::new()
                     };
-                    let got = postmark_authentication(&format!("Name <someone@{from}>"), &spf, &tests);
+                    let got =
+                        postmark_authentication(&format!("Name <someone@{from}>"), &spf, &tests);
                     let genuine = from == controls;
                     if got == Authentication::Passed {
-                        assert!(genuine, "spoof attributed: from={from} controls={controls} env={env} sig={sig}");
+                        assert!(
+                            genuine,
+                            "spoof attributed: from={from} controls={controls} env={env} sig={sig}"
+                        );
                     }
                     if genuine && (env == from || sig) {
-                        assert_eq!(got, Authentication::Passed, "genuine sender refused: env={env} sig={sig}");
+                        assert_eq!(
+                            got,
+                            Authentication::Passed,
+                            "genuine sender refused: env={env} sig={sig}"
+                        );
                     }
                 }
             }
@@ -792,21 +807,31 @@ async fn a_reply_to_an_earlier_mailed_reply_threads_onto_the_same_ticket() {
     let repo = repo().await;
     let ing = ingestor(repo.clone());
 
-    let Ingested::Raised(id) = ing.ingest(message("root@x", "Wifi down", "No signal.")).await.unwrap() else {
+    let Ingested::Raised(id) = ing
+        .ingest(message("root@x", "Wifi down", "No signal."))
+        .await
+        .unwrap()
+    else {
         panic!("the first message raises a ticket");
     };
     let mut follow_up = message("second@x", "Wifi still down", "Any news?");
     follow_up.in_reply_to = vec!["root@x".into()];
-    assert_eq!(ing.ingest(follow_up).await.unwrap(), Ingested::Replied(id.clone()));
+    assert_eq!(
+        ing.ingest(follow_up).await.unwrap(),
+        Ingested::Replied(id.clone())
+    );
 
     // References trimmed to the direct parent only, and no [#N] in the subject.
     let mut third = message("third@x", "Wifi", "It is back now, thanks.");
     third.in_reply_to = vec!["second@x".into()];
     assert_eq!(ing.ingest(third).await.unwrap(), Ingested::Replied(id));
     assert_eq!(
-        repo.count_tickets(&Default::default(), &crate::models::ticket::TicketScope::Unrestricted)
-            .await
-            .unwrap(),
+        repo.count_tickets(
+            &Default::default(),
+            &crate::models::ticket::TicketScope::Unrestricted
+        )
+        .await
+        .unwrap(),
         1
     );
 }
@@ -841,11 +866,21 @@ async fn the_requesters_mailed_reply_reopens_but_is_not_a_first_response() {
     again.from = "Parent <Parent@Home.example>".into();
     again.authentication = Authentication::Unverified;
     again.in_reply_to = vec!["p1@x".into()];
-    assert_eq!(ing.ingest(again).await.unwrap(), Ingested::Replied(id.clone()));
+    assert_eq!(
+        ing.ingest(again).await.unwrap(),
+        Ingested::Replied(id.clone())
+    );
 
     let t = repo.get_ticket(&id).await.unwrap().unwrap();
-    assert!(t.first_response_at.is_none(), "the requester answering themselves is not IT answering");
-    assert_eq!(t.status, crate::models::ticket::TicketStatus::Open, "it came back to IT");
+    assert!(
+        t.first_response_at.is_none(),
+        "the requester answering themselves is not IT answering"
+    );
+    assert_eq!(
+        t.status,
+        crate::models::ticket::TicketStatus::Open,
+        "it came back to IT"
+    );
     assert!(t.resolved_at.is_none());
 }
 
@@ -855,7 +890,11 @@ async fn the_requesters_mailed_reply_reopens_but_is_not_a_first_response() {
 async fn a_third_partys_mailed_reply_neither_reopens_nor_counts_as_an_answer() {
     let repo = repo().await;
     let ing = ingestor(repo.clone());
-    let Ingested::Raised(id) = ing.ingest(message("q1@x", "Printer", "Jammed.")).await.unwrap() else {
+    let Ingested::Raised(id) = ing
+        .ingest(message("q1@x", "Printer", "Jammed."))
+        .await
+        .unwrap()
+    else {
         panic!("raised");
     };
     repo.update_ticket(
@@ -883,7 +922,12 @@ fn every_outbound_subject_threads_back_to_its_ticket() {
     spec.assert_value("SubjectTagOpen", SUBJECT_TAG_OPEN);
     spec.assert_value("SubjectTagClose", SUBJECT_TAG_CLOSE);
     for n in [1, 42, 412, 99_999] {
-        for rest in ["Broken screen", "How did we do?", "  padded  ", "[#7] nested"] {
+        for rest in [
+            "Broken screen",
+            "How did we do?",
+            "  padded  ",
+            "[#7] nested",
+        ] {
             let subject = subject_for_ticket(n, rest);
             assert_eq!(ticket_number_in_subject(&subject), Some(n), "{subject}");
             assert_eq!(ticket_number_in_subject(&format!("Re: {subject}")), Some(n));

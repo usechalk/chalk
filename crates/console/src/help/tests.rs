@@ -875,14 +875,18 @@ fn conforms_to_tla_help_portal_access() {
     );
 
     // The refusal codes the upload redirect carries.
-    let codes: Vec<String> = [UploadError::Empty, UploadError::TooLarge, UploadError::TooMany]
-        .into_iter()
-        .map(|e| {
-            let res = crate::ticket_files::upload_refused("t", HELP_PATH, e);
-            let loc = res.headers()["location"].to_str().unwrap().to_string();
-            loc.split("notice=").nth(1).unwrap().to_string()
-        })
-        .collect();
+    let codes: Vec<String> = [
+        UploadError::Empty,
+        UploadError::TooLarge,
+        UploadError::TooMany,
+    ]
+    .into_iter()
+    .map(|e| {
+        let res = crate::ticket_files::upload_refused("t", HELP_PATH, e);
+        let loc = res.headers()["location"].to_str().unwrap().to_string();
+        loc.split("notice=").nth(1).unwrap().to_string()
+    })
+    .collect();
     spec.assert_strings("UploadRefusals", codes);
 
     // The per-message limit is the one check() enforces.
@@ -909,7 +913,10 @@ async fn the_list_shows_a_ticket_the_requester_mailed_in() {
     let s = session_for(&f, "u-lisa").await;
     let (status, body, _) = get_as(&f, Some(&s), HELP_PATH).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("Sent from my phone"), "the mailed-in ticket is listed");
+    assert!(
+        body.contains("Sent from my phone"),
+        "the mailed-in ticket is listed"
+    );
     assert!(!body.contains("Not Lisa"), "and nobody else's");
     let (status, _, _) = get_as(&f, Some(&s), &format!("{HELP_PATH}/t-mailed")).await;
     assert_eq!(status, StatusCode::OK, "list and detail agree");

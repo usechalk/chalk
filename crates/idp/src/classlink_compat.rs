@@ -434,7 +434,9 @@ mod tests {
     use chalk_core::models::access_token::AccessToken;
     use chalk_core::models::common::{OrgType, RoleType, Status};
     use chalk_core::models::org::Org;
-    use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol};
+    use chalk_core::models::sso::{
+        OidcAuthorizationCode, SsoPartner, SsoPartnerSource, SsoProtocol,
+    };
     use chalk_core::models::user::User;
     use chrono::{Duration, Utc};
     use tower::ServiceExt;
@@ -958,7 +960,10 @@ mod tests {
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
         };
         let (status, json) = send(state.clone()).await;
         assert_eq!(status, StatusCode::OK);

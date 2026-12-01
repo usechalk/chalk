@@ -251,6 +251,111 @@ impl Actor {
 mod tests {
     use super::*;
 
+    /// ConsoleUserLifecycle's literal facts are the code's.
+    #[test]
+    fn conforms_to_tla_console_user_lifecycle() {
+        let spec = chalk_formal::Spec::load("ConsoleUserLifecycle");
+        spec.assert_strings("Roles", ConsoleRole::ALL.iter().map(|r| r.as_str()));
+        spec.assert_mapping(
+            "RoleRank",
+            ConsoleRole::ALL.iter().copied(),
+            |r| r.as_str(),
+            |r| i64::from(r.rank()),
+        );
+        spec.assert_predicate(
+            "WriteRoles",
+            ConsoleRole::ALL.iter().copied(),
+            |r| r.as_str(),
+            |r| r.can_write(),
+        );
+        spec.assert_predicate(
+            "ManageRoles",
+            ConsoleRole::ALL.iter().copied(),
+            |r| r.as_str(),
+            |r| r.can_manage_console_users(),
+        );
+        spec.assert_strings(
+            "Statuses",
+            ConsoleUserStatus::ALL.iter().map(|s| s.as_str()),
+        );
+        spec.assert_relation(
+            "StatusTransitions",
+            ConsoleUserStatus::ALL.iter().copied(),
+            |s| s.as_str(),
+            |from, to| from.toggled() == *to,
+        );
+        spec.assert_predicate(
+            "SignInStatuses",
+            ConsoleUserStatus::ALL.iter().copied(),
+            |s| s.as_str(),
+            |s| s.may_sign_in(),
+        );
+        spec.assert_value("FallbackRole", ConsoleRole::from_stored("root").as_str());
+        spec.assert_value(
+            "FallbackStatus",
+            ConsoleUserStatus::from_stored("suspended").as_str(),
+        );
+        spec.assert_int("MinPasswordChars", MIN_CONSOLE_PASSWORD_CHARS as i64);
+    }
+
+    /// Regression: both drivers decoded an unknown status as `Active` and an
+    /// unknown role as `Technician`, so a hand-edited or future value could
+    /// sign in. They fail closed now.
+    #[test]
+    fn unreadable_stored_values_fail_closed() {
+        assert_eq!(ConsoleUserStatus::from_stored("suspended"), ConsoleUserStatus::Disabled);
+        assert_eq!(ConsoleUserStatus::from_stored("active"), ConsoleUserStatus::Active);
+        assert_eq!(ConsoleRole::from_stored("superuser"), ConsoleRole::ReadOnly);
+        assert_eq!(ConsoleRole::from_stored("admin"), ConsoleRole::Admin);
+    }
+
+    /// Regression: the CLI bootstrap accepted any non-empty password, and the
+    /// console counted bytes, crediting multi-byte passwords with length
+    /// they do not have.
+    #[test]
+    fn the_password_rule_counts_characters() {
+        assert!(validate_console_password("1234567").is_err());
+        assert!(validate_console_password("12345678").is_ok());
+        // Seven characters, fourteen bytes.
+        assert!(validate_console_password("ééééééé").is_err());
+    }
+
+    #[test]
+    fn emails_are_folded_and_checked_once() {
+        assert_eq!(
+            normalize_console_email("  Tech@District.ORG ").unwrap(),
+            "tech@district.org"
+        );
+        assert!(normalize_console_email("").is_err());
+        assert!(normalize_console_email("not-an-address").is_err());
+    }
+
+    #[test]
+    fn totp_state_is_derived_from_the_fields() {
+        let mut u = ConsoleUser {
+            id: "u".into(),
+            email: "u@d.test".into(),
+            display_name: "U".into(),
+            password_hash: None,
+            role: ConsoleRole::Technician,
+            status: ConsoleUserStatus::Active,
+            totp_secret: None,
+            totp_confirmed: false,
+            totp_recovery: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        assert_eq!(TotpState::of(&u), TotpState::Off);
+        // Confirmed without a secret cannot gate: there is nothing to verify.
+        u.totp_confirmed = true;
+        assert_eq!(TotpState::of(&u), TotpState::Off);
+        u.totp_secret = Some("ABC".into());
+        assert_eq!(TotpState::of(&u), TotpState::On);
+        u.totp_confirmed = false;
+        assert_eq!(TotpState::of(&u), TotpState::Pending);
+        assert!(!TotpState::On.can_become(TotpState::Pending));
+    }
+
     #[test]
     fn role_privilege_is_ordered_by_rank_not_declaration() {
         assert!(ConsoleRole::Admin.rank() > ConsoleRole::Technician.rank());
