@@ -38,6 +38,27 @@
    that on its own. New lints should arrive in a reviewed commit, never as a
    surprise failure on someone else's PR.
 
+## Formal Verification (TLA+) is required
+ - **Every behavioural change ships with its TLA+ spec.** All shipped code is
+   modelled in `formal/tla/` (conventions: `formal/README.md`, how-to: the
+   `formal-spec` skill). A new feature, a new module, or a change to how an
+   existing one behaves is not done until its spec is written or updated,
+   model-checks clean, and a conformance test ties it to the code.
+ - Three guards enforce this, so none of it depends on remembering:
+   `scripts/formal-coverage-lint.sh` fails on any `.rs` file under
+   `crates/*/src` that no spec claims with `\* @covers` (the list is derived
+   from the tree); `scripts/tla-check.sh` fails on any TLC violation; and the
+   `chalk_formal::Spec::load` conformance tests in `cargo test` fail when a
+   spec's states, transitions or limits disagree with the code.
+ - **Write the spec first for anything with state or concurrency.** Model the
+   change, let TLC find the interleaving you did not think of, then write the
+   code. A counterexample costs minutes in TLC and an incident in production.
+ - **Never weaken an invariant to get green.** If TLC finds a counterexample
+   the code also exhibits, that is a bug: fix the code, add a regression unit
+   test, keep the invariant.
+ - Run `scripts/formal-coverage-lint.sh && scripts/tla-check.sh` before
+   pushing, next to clippy and fmt. Needs Java 11+.
+
  ## Code Quality
  - Always unit test code that we write ALWAYS.
  - Always ensure the code is linted and or type checked

@@ -91,7 +91,7 @@ jobs:
         run: python3 scripts/contrast.py
 
       - name: Shell script lint
-        run: shellcheck docker/entrypoint.sh install.sh scripts/install-test.sh
+        run: shellcheck docker/entrypoint.sh install.sh scripts/install-test.sh scripts/tla-check.sh scripts/formal-coverage-lint.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -125,3 +125,36 @@ jobs:
 
       - name: Build release
         run: cargo build --release
+
+  # TLA+ formal verification (formal/README.md). Its own job so TLC runs in
+  # parallel with the Rust build instead of behind it. The conformance tests
+  # that tie each spec to the code run in `cargo test --all` above; this job
+  # owns the other two guards.
+  formal:
+    name: Formal verification (TLA+)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # No setup-java: the runner image ships a JDK and TLC needs only 11+.
+      - name: Java version
+        run: java -version
+
+      # The jar is pinned by version and sha256 inside tla-check.sh, so the
+      # script's hash is the right cache key: bumping the pin busts the cache.
+      - name: Cache TLA+ tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/chalk
+          key: tla2tools-${{ hashFiles('scripts/tla-check.sh') }}
+
+      # Every shipped .rs file is claimed by a spec, every claim resolves,
+      # every cfg checks something, and every spec is loaded by a Rust test.
+      # The file list is derived from the tree, so a new module without a
+      # spec fails here. ~1s, so it runs before the model checker.
+      - name: Formal coverage lint
+        run: ./scripts/formal-coverage-lint.sh
+
+      - name: Model-check every spec with TLC
+        run: ./scripts/tla-check.sh
