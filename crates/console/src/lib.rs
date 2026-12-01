@@ -1337,6 +1337,10 @@ struct UsersListTemplate {
     users: Vec<UserView>,
     query: String,
     role_filter: String,
+    /// The role filter's options, derived from the one role list so a new
+    /// OneRoster role cannot be filterable by URL yet missing from the menu
+    /// (as `relative` was).
+    roles: &'static [RoleType],
 }
 
 #[derive(Template, askama_web::WebTemplate)]
@@ -2313,6 +2317,7 @@ async fn users_list(
         users,
         query: params.q,
         role_filter: params.role,
+        roles: &RoleType::ALL,
     }
 }
 
@@ -4129,6 +4134,30 @@ pub(crate) mod tests {
         let html = get_body(response).await;
         assert!(html.contains("Users"));
         assert!(html.contains("No users found."));
+    }
+
+    #[tokio::test]
+    async fn the_role_filter_offers_every_roster_role() {
+        let state = test_state().await;
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/users?role=relative")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = get_body(response).await;
+        for role in RoleType::ALL {
+            assert!(
+                html.contains(&format!("<option value=\"{}\"", role.as_str())),
+                "the role menu is missing {}",
+                role.as_str()
+            );
+        }
+        assert!(html.contains("<option value=\"relative\" selected>"));
     }
 
     #[tokio::test]

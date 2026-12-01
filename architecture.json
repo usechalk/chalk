@@ -471,11 +471,6 @@
       "reason": "ChalkError::Database / ::Migration wrap sqlx errors via #[from], so the foundation tier links sqlx. Fix (when splitting core): give persistence its own error type, or carry the sqlx error as a boxed source, and convert at the db boundary."
     },
     {
-      "from": "chalk-core::models",
-      "to": "extern:sqlx",
-      "reason": "models::access_token derives sqlx::FromRow, so the types tier links sqlx. Fix: map the row in db (as every other model already does) and drop the derive."
-    },
-    {
       "from": "chalk-idp::portal",
       "to": "chalk-idp::routes",
       "reason": "IdpState (the IdP's shared handler state) is defined in routes.rs, so the portal endpoint module depends on the main router module. Fix: move IdpState into a shell module (src/state.rs, tier:shell), the same refactor as console's AppState."

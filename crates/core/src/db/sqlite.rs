@@ -3633,12 +3633,23 @@ impl AccessTokenRepository for SqliteRepository {
     }
 
     async fn get_access_token(&self, token: &str) -> Result<Option<AccessToken>> {
-        let row: Option<AccessToken> =
-            sqlx::query_as("SELECT * FROM access_tokens WHERE token = ?1")
-                .bind(token)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(row)
+        // Mapped by hand like every other row (and like the Postgres driver),
+        // so sqlx's derive macros are not needed anywhere in the workspace.
+        let row = sqlx::query(
+            "SELECT token, client_id, user_sourced_id, scopes, created_at, expires_at, revoked_at FROM access_tokens WHERE token = ?1",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| AccessToken {
+            token: r.get("token"),
+            client_id: r.get("client_id"),
+            user_sourced_id: r.get("user_sourced_id"),
+            scopes: r.get("scopes"),
+            created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
+            revoked_at: r.get("revoked_at"),
+        }))
     }
 
     async fn revoke_access_token(&self, token: &str) -> Result<()> {

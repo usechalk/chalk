@@ -139,11 +139,20 @@ anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "postgres", "chrono", "uuid", "migrate", "json"] }
+# default-features off: the defaults add `macros` (compile-time query and
+# derive macros, which build a second copy of the sqlx stack for the host on
+# every clean build) and `any` (the runtime-polymorphic driver). Chalk uses
+# neither; every row is mapped by hand in db/sqlite.rs and db/postgres.rs.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "uuid", "migrate", "json"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"] }
+# No `rustls-tls`: with reqwest's default `default-tls` (native-tls) also on,
+# every Client uses native-tls (nothing calls use_rustls_tls()), so the
+# rustls feature only compiled hyper-rustls and a root store into the binary
+# for nothing. SMTP's rustls is unaffected: lettre's tokio1-rustls-tls
+# enables its own `ring` provider.
+reqwest = { version = "0.12", features = ["json", "stream"] }
 futures-util = "0.3"
 async-trait = "0.1"
 axum = "0.8"
