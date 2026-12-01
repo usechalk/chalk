@@ -447,11 +447,6 @@
     },
     {
       "from": "chalk-console::fees",
-      "to": "chalk-console::custody",
-      "reason": "fees calls custody::console_actor_kind to stamp the audit actor, while custody calls fees::notify_family: a cycle inside scope:circulation. Fix: console_actor_kind maps the session principal to an audit actor, which is a shell concern; move it into auth (or authz)."
-    },
-    {
-      "from": "chalk-console::fees",
       "to": "chalk-console::items",
       "reason": "fees calls items::alert_on_low_stock_crossing when a repair consumes stock, while items reaches into fees and custody for helpers: a second cycle inside scope:circulation. Fix: the low-stock rule is domain logic, not a page; move it into chalk-core beside the item repository so both pages call the domain."
     },

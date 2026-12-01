@@ -439,6 +439,14 @@ pub enum Resolution {
     Unavailable,
 }
 
+/// Whether a roster user may hold a magic-link console session: an active,
+/// enabled Administrator. Checked when the link is redeemed and again on
+/// every request, so the two can never disagree.
+pub(crate) fn roster_admin_may_sign_in(user: &chalk_core::models::user::User) -> bool {
+    use chalk_core::models::common::{RoleType, Status};
+    user.role == RoleType::Administrator && user.status == Status::Active && user.enabled_user
+}
+
 impl crate::AppState {
     /// Resolve what this actor may do and where, live on every request.
     ///
@@ -448,7 +456,11 @@ impl crate::AppState {
     /// the one captured in the session is only a label.
     ///
     /// The ladder (`formal/tla/ConsoleAuthorization.tla` models it):
-    /// - no console-user id (shared admin, magic link, CLI): unrestricted;
+    /// - a roster id (a magic-link sign-in): unrestricted while the roster
+    ///   still lists an active Administrator under it, signed out once it
+    ///   does not, unavailable if the roster cannot be read
+    ///   (`formal/tla/ConsoleSession.tla`, DemotedAdminServedNothing);
+    /// - no console-user id (shared admin, CLI): unrestricted;
     /// - no account store wired at all: the role preset, unscoped;
     /// - the account row unreadable: [`Resolution::Unavailable`];
     /// - the account missing or disabled: [`Resolution::SignedOut`];
@@ -461,6 +473,20 @@ impl crate::AppState {
     /// widened a site-scoped, custom-set technician to the whole district.
     pub async fn resolve_principal(&self, actor: &Actor) -> Resolution {
         use chalk_core::models::permission::{preset_for, ConsoleAccess, ConsoleAuthz};
+        if let Some(sourced_id) = actor.roster_user_id() {
+            return match self.repo.get_user(sourced_id).await {
+                Ok(Some(user)) if roster_admin_may_sign_in(&user) => {
+                    Resolution::Granted(Principal::unrestricted(actor.clone()))
+                }
+                // Removed from the SIS, demoted, disabled: over now, not when
+                // the session's 24 hours run out.
+                Ok(_) => Resolution::SignedOut,
+                Err(e) => {
+                    tracing::warn!("roster administrator {sourced_id} unreadable: {e}");
+                    Resolution::Unavailable
+                }
+            };
+        }
         let Some(user_id) = actor.console_user_id() else {
             return Resolution::Granted(Principal::unrestricted(actor.clone()));
         };

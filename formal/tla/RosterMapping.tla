@@ -29,7 +29,9 @@
 (* the first GUIDRef; Skyward dropped a nameless user but kept its         *)
 (* enrollment (RefIntegrity); Infinite Campus sanitized "u:2" and "u?2" to *)
 (* one id and silently merged them (NoMerge). The teacher fallback also    *)
-(* skipped an identifier sent as "" (TeacherHasIdentifier).                *)
+(* skipped an identifier sent as "" (TeacherHasIdentifier). Later, the     *)
+(* OneRoster 1.1 role `relative` was missing from RoleType, so a roster    *)
+(* naming one failed to decode (StandardPayloadDecodes, via SentRoles).    *)
 (***************************************************************************)
 \* @covers crates/core/src/models/common.rs
 \* @covers crates/core/src/models/org.rs
@@ -57,9 +59,15 @@ TeacherIdentifierFallback == {"skyward"}
 \* Reference / boolean shapes the model readers accept.
 DecodesRefForms == {"id", "guidRef"}
 DecodesBoolForms == {"bool", "string"}
+\* User roles the model reader decodes (RoleType).
+DecodesRoles == {"administrator", "aide", "guardian", "parent", "proctor",
+                 "relative", "student", "teacher"}
 \* Shapes a real SIS sends: OneRoster 1.1 JSON, and Chalk's own export.
 SentRefForms == {"id", "guidRef"}
 SentBoolForms == {"bool", "string"}
+\* Every user role OneRoster 1.1 defines; a roster may name any of them.
+SentRoles == {"administrator", "aide", "guardian", "parent", "proctor",
+              "relative", "student", "teacher"}
 \* The two id rules on sample raw ids: <<raw, normalized>>.
 TrimSamples == {<<"u1", "u1">>, <<" u1 ", "u1">>, <<"u:2", "u:2">>,
                 <<"u?2", "u?2">>, <<"u_2", "u_2">>}
@@ -146,6 +154,7 @@ MappedIdent(p, r) ==
 Decodes ==
     /\ (deps # {} => refForm \in DecodesRefForms)
     /\ boolForm \in DecodesBoolForms
+    /\ SentRoles \subseteq DecodesRoles   \* one unknown role fails the payload
 
 Map ==
     /\ outcome = "pending"

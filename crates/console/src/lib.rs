@@ -1165,15 +1165,7 @@ struct UserView {
 
 impl UserView {
     fn from_model(user: &chalk_core::models::user::User) -> Self {
-        let role = match user.role {
-            RoleType::Administrator => "Administrator",
-            RoleType::Aide => "Aide",
-            RoleType::Guardian => "Guardian",
-            RoleType::Parent => "Parent",
-            RoleType::Proctor => "Proctor",
-            RoleType::Student => "Student",
-            RoleType::Teacher => "Teacher",
-        };
+        let role = user.role.label();
         let status = match user.status {
             chalk_core::models::common::Status::Active => "Active",
             chalk_core::models::common::Status::ToBeDeleted => "To Be Deleted",
@@ -2288,16 +2280,9 @@ async fn users_list(
     State(state): State<Arc<AppState>>,
     Query(params): Query<UsersQuery>,
 ) -> UsersListTemplate {
-    let role_filter = match params.role.as_str() {
-        "student" => Some(RoleType::Student),
-        "teacher" => Some(RoleType::Teacher),
-        "administrator" => Some(RoleType::Administrator),
-        "aide" => Some(RoleType::Aide),
-        "guardian" => Some(RoleType::Guardian),
-        "parent" => Some(RoleType::Parent),
-        "proctor" => Some(RoleType::Proctor),
-        _ => None,
-    };
+    // Every role, from the one list (a hand-written match here had no
+    // `relative`, so that filter showed everyone).
+    let role_filter = RoleType::parse(&params.role);
 
     // The search runs in SQL, not in Rust over the whole roster. It used to
     // fetch every user and `.filter()` the Vec, which at district scale means

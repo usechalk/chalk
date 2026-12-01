@@ -1012,14 +1012,18 @@ async fn get_or_create_clever_id(
 ///
 /// Uses exhaustive match (no wildcard) so that adding a new RoleType variant
 /// produces a compile error, forcing an explicit mapping decision.
+///
+/// A relative maps like a guardian or parent: to the generic `staff` type.
 fn role_to_clever_type(role: &RoleType) -> String {
     match role {
         RoleType::Student => "student".to_string(),
         RoleType::Teacher => "teacher".to_string(),
         RoleType::Administrator => "district_admin".to_string(),
-        RoleType::Aide | RoleType::Proctor | RoleType::Guardian | RoleType::Parent => {
-            "staff".to_string()
-        }
+        RoleType::Aide
+        | RoleType::Proctor
+        | RoleType::Guardian
+        | RoleType::Parent
+        | RoleType::Relative => "staff".to_string(),
     }
 }
 
@@ -1038,11 +1042,13 @@ fn build_clever_roles(role: &RoleType) -> serde_json::Value {
         RoleType::Administrator => serde_json::json!({
             "district_admin": {}
         }),
-        RoleType::Aide | RoleType::Proctor | RoleType::Guardian | RoleType::Parent => {
-            serde_json::json!({
-                "staff": {}
-            })
-        }
+        RoleType::Aide
+        | RoleType::Proctor
+        | RoleType::Guardian
+        | RoleType::Parent
+        | RoleType::Relative => serde_json::json!({
+            "staff": {}
+        }),
     }
 }
 
@@ -1680,6 +1686,16 @@ mod tests {
         assert_eq!(role_to_clever_type(&RoleType::Parent), "staff");
     }
 
+    /// OneRoster's `relative` role maps like guardian and parent.
+    #[test]
+    fn role_to_clever_type_relative() {
+        assert_eq!(role_to_clever_type(&RoleType::Relative), "staff");
+        assert_eq!(
+            build_clever_roles(&RoleType::Relative),
+            serde_json::json!({"staff": {}})
+        );
+    }
+
     // -- build_clever_roles exhaustive tests --
 
     #[test]
@@ -1960,6 +1976,25 @@ mod tests {
         );
         // ClassLink's /v2/my/info resolves only the token's own user.
         spec.assert_strings("ClassLinkReadable", [Relation::SelfUser.as_str()]);
+        // The Clever user type for every role, from the exhaustive match;
+        // build_clever_roles keys its object by the same type.
+        spec.assert_mapping(
+            "CleverUserTypes",
+            RoleType::ALL,
+            |r| r.as_str(),
+            |r| {
+                let kind = role_to_clever_type(r);
+                assert_eq!(
+                    build_clever_roles(r)
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .collect::<Vec<_>>(),
+                    vec![&kind]
+                );
+                kind
+            },
+        );
         spec.assert_value("CleverIdKey", CLEVER_ID_KEY);
         spec.assert_int("CleverIdHexLength", CLEVER_ID_HEX_LEN as i64);
         assert_eq!(derive_clever_id("u").len(), CLEVER_ID_HEX_LEN);

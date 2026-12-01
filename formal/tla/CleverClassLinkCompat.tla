@@ -32,6 +32,12 @@ ClassLinkReadable == {"self"}
 CleverIdKey == "clever_id"
 \* Clever ids are 12 random-looking bytes, hex encoded.
 CleverIdHexLength == 24
+\* The Clever user type (and roles key) each OneRoster role is exposed as.
+\* Total over every role: `relative` was added to RoleType later and maps
+\* like guardian and parent. A wiring fact, checked by the Rust test.
+CleverUserTypes == [administrator |-> "district_admin", aide |-> "staff",
+                    guardian |-> "staff", parent |-> "staff", proctor |-> "staff",
+                    relative |-> "staff", student |-> "student", teacher |-> "teacher"]
 
 CONSTANTS
     Teacher, Student, Stranger,

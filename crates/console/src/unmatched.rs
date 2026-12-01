@@ -56,8 +56,8 @@ use chalk_core::cookies::{clear_cookie, set_cookie, CookieAttrs, SameSite};
 use chalk_core::db::repository::AssetGuard;
 use chalk_core::email::looks_like_email;
 use chalk_core::models::asset::{
-    ActorKind, Asset, AssetEventType, AssetFilter, AssetPatch, AssetRow, AssetSort, MatchState,
-    NewAssetEvent, Patch,
+    Asset, AssetEventType, AssetFilter, AssetPatch, AssetRow, AssetSort, MatchState, NewAssetEvent,
+    Patch,
 };
 use chalk_core::models::page::SortDirection;
 use chalk_core::models::sync::UserFilter;

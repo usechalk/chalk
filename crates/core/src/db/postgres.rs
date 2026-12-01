@@ -170,29 +170,14 @@ fn session_type_to_str(t: &SessionType) -> &'static str {
     }
 }
 
+/// The stored role, by its OneRoster name (`RoleType::parse`, so a role
+/// added to `RoleType` is read back as itself rather than as a student).
 fn parse_role_type(s: &str) -> RoleType {
-    match s {
-        "administrator" => RoleType::Administrator,
-        "aide" => RoleType::Aide,
-        "guardian" => RoleType::Guardian,
-        "parent" => RoleType::Parent,
-        "proctor" => RoleType::Proctor,
-        "student" => RoleType::Student,
-        "teacher" => RoleType::Teacher,
-        _ => RoleType::Student,
-    }
+    RoleType::parse(s).unwrap_or(RoleType::Student)
 }
 
 fn role_type_to_str(r: &RoleType) -> &'static str {
-    match r {
-        RoleType::Administrator => "administrator",
-        RoleType::Aide => "aide",
-        RoleType::Guardian => "guardian",
-        RoleType::Parent => "parent",
-        RoleType::Proctor => "proctor",
-        RoleType::Student => "student",
-        RoleType::Teacher => "teacher",
-    }
+    r.as_str()
 }
 
 fn parse_class_type(s: &str) -> ClassType {

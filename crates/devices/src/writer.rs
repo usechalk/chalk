@@ -75,25 +75,6 @@ pub(crate) fn chunk_verdict(result: &ChunkResult) -> RemoteResult {
     }
 }
 
-/// One annotated-field PATCH's answer.
-///
-/// The client's error for a PATCH covers a refusal *and* a timeout or server
-/// error after the request went out; its class is gone by the time it
-/// reaches here. `failed` promises the device provably did not change, and
-/// nothing here can keep that promise, so every error from Google is
-/// `indeterminate` — "may have applied, verify" — with Google's words in the
-/// detail. (Reporting them `failed` was the bug: a timed-out write read as
-/// safe to re-arm.) Only refusals this writer makes itself, before sending,
-/// are `failed`.
-pub(crate) fn field_verdict(result: chalk_core::error::Result<()>) -> RemoteResult {
-    match result {
-        Ok(()) => RemoteResult::Applied,
-        Err(e) => RemoteResult::Indeterminate {
-            detail: e.to_string(),
-        },
-    }
-}
-
 #[async_trait]
 impl RemoteWriter for ChromeOsWriter {
     async fn move_to_ou(&self, org_unit_path: &str, device_ids: &[String]) -> Vec<RemoteOutcome> {
@@ -145,10 +126,16 @@ impl RemoteWriter for ChromeOsWriter {
             }
         };
         // One PATCH per device, serially, mirroring run_chunks' discipline:
-        // a failed device must not cancel the ones behind it.
+        // a failed device must not cancel the ones behind it. Each answer is
+        // classified like a chunk of one, so a definite refusal is `failed`
+        // (provably unchanged) and a timeout or a 5xx after sending is
+        // `indeterminate`. The client used to collapse the class, which left
+        // this writer two wrong choices: every error `failed` (a timed-out
+        // write read as safe to re-arm) or every error `indeterminate` (a
+        // plain 403 read as "may have applied").
         let mut out = Vec::with_capacity(device_ids.len());
         for id in device_ids {
-            let result = field_verdict(self.client.update_annotated_fields(id, &fields).await);
+            let result = chunk_verdict(&self.client.update_annotated_fields(id, &fields).await);
             out.push(RemoteOutcome {
                 device_id: id.clone(),
                 result,

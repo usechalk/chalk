@@ -25,7 +25,7 @@ use chalk_core::db::repository::{
 };
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
-use chalk_core::models::asset::{Asset, AssetEventFilter, AssetStatus};
+use chalk_core::models::asset::{ActorKind, Asset, AssetEventFilter, AssetStatus};
 use chalk_core::models::common::{OrgType, RoleType, Status};
 use chalk_core::models::org::Org;
 use chalk_core::models::page::PageRequest;

@@ -188,6 +188,9 @@ impl ConsoleUser {
     }
 }
 
+/// `Actor::id` prefix of a roster Administrator signed in by magic link.
+pub const ROSTER_ACTOR_PREFIX: &str = "roster:";
+
 /// The identity attached to a live session, resolved for attribution.
 ///
 /// Every console-originated audit event and ticket comment reads its actor from
@@ -222,6 +225,26 @@ impl Actor {
             label: user.display_name.clone(),
             role: user.role,
         }
+    }
+
+    /// The actor for a roster Administrator signed in by magic link.
+    ///
+    /// The roster id is stamped on the session so every request re-checks
+    /// that the SIS still lists them as an active Administrator. Magic-link
+    /// sessions used to carry no identity at all (the anonymous shared
+    /// administrator), so an administrator removed or demoted in the SIS kept
+    /// console access until their 24-hour session ran out.
+    pub fn from_roster_admin(sourced_id: &str, label: &str) -> Self {
+        Self {
+            id: format!("{ROSTER_ACTOR_PREFIX}{sourced_id}"),
+            label: label.to_string(),
+            role: ConsoleRole::Admin,
+        }
+    }
+
+    /// The roster sourcedId when this actor signed in by magic link.
+    pub fn roster_user_id(&self) -> Option<&str> {
+        self.id.strip_prefix(ROSTER_ACTOR_PREFIX)
     }
 
     /// The bare console_user id when this actor is a real signed-in technician,

@@ -10,6 +10,11 @@ pub enum Status {
 }
 
 /// User role type (OneRoster 1.1).
+///
+/// `Relative` is a OneRoster 1.1 role that was missing here, so a roster
+/// naming one anywhere failed to decode as a whole. Chalk treats a relative
+/// like a guardian or parent: no console access, and the staff / generic
+/// placement every non-student, non-teacher role gets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum RoleType {
@@ -18,8 +23,58 @@ pub enum RoleType {
     Guardian,
     Parent,
     Proctor,
+    Relative,
     Student,
     Teacher,
+}
+
+impl RoleType {
+    /// Every role, in OneRoster's (alphabetical) order. The one list the
+    /// database drivers, the password roles and the console derive theirs
+    /// from.
+    pub const ALL: [RoleType; 8] = [
+        RoleType::Administrator,
+        RoleType::Aide,
+        RoleType::Guardian,
+        RoleType::Parent,
+        RoleType::Proctor,
+        RoleType::Relative,
+        RoleType::Student,
+        RoleType::Teacher,
+    ];
+
+    /// The OneRoster wire / database name (the serde form).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoleType::Administrator => "administrator",
+            RoleType::Aide => "aide",
+            RoleType::Guardian => "guardian",
+            RoleType::Parent => "parent",
+            RoleType::Proctor => "proctor",
+            RoleType::Relative => "relative",
+            RoleType::Student => "student",
+            RoleType::Teacher => "teacher",
+        }
+    }
+
+    /// The role named by its wire / database name.
+    pub fn parse(s: &str) -> Option<RoleType> {
+        RoleType::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
+    /// The human label the console shows.
+    pub fn label(&self) -> &'static str {
+        match self {
+            RoleType::Administrator => "Administrator",
+            RoleType::Aide => "Aide",
+            RoleType::Guardian => "Guardian",
+            RoleType::Parent => "Parent",
+            RoleType::Proctor => "Proctor",
+            RoleType::Relative => "Relative",
+            RoleType::Student => "Student",
+            RoleType::Teacher => "Teacher",
+        }
+    }
 }
 
 /// Organization type.
@@ -208,20 +263,34 @@ mod tests {
 
     #[test]
     fn role_type_round_trip() {
-        let values = [
-            RoleType::Administrator,
-            RoleType::Aide,
-            RoleType::Guardian,
-            RoleType::Parent,
-            RoleType::Proctor,
-            RoleType::Student,
-            RoleType::Teacher,
-        ];
-        for v in &values {
+        for v in &RoleType::ALL {
             let json = serde_json::to_string(v).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{}\"", v.as_str()),
+                "as_str is the serde form"
+            );
             let back: RoleType = serde_json::from_str(&json).unwrap();
             assert_eq!(&back, v);
+            assert_eq!(RoleType::parse(v.as_str()).as_ref(), Some(v));
+            assert!(!v.label().is_empty());
         }
+        assert_eq!(RoleType::parse("Student"), None);
+        assert_eq!(RoleType::parse("janitor"), None);
+    }
+
+    /// Regression: OneRoster 1.1's `relative` role did not exist here, so a
+    /// roster that named one anywhere failed to decode as a whole.
+    #[test]
+    fn a_oneroster_relative_decodes() {
+        let user: crate::models::user::User = serde_json::from_value(serde_json::json!({
+            "sourcedId": "rel-1", "status": "active",
+            "dateLastModified": "2024-01-01T00:00:00Z", "username": "aunt.may",
+            "enabledUser": true, "givenName": "May", "familyName": "Parker",
+            "role": "relative", "orgs": [], "agents": [], "grades": []
+        }))
+        .unwrap();
+        assert_eq!(user.role, RoleType::Relative);
     }
 
     #[test]
@@ -445,6 +514,16 @@ mod tests {
     fn conforms_to_tla_roster_mapping() {
         let spec = chalk_formal::Spec::load("RosterMapping");
         spec.assert_strings("Providers", PROVIDERS);
+        // Exactly the roles the reader decodes, each from its wire name.
+        spec.assert_strings(
+            "DecodesRoles",
+            RoleType::ALL.iter().map(|r| {
+                let decoded: RoleType = serde_json::from_value(serde_json::json!(r.as_str()))
+                    .expect("every role decodes from its wire name");
+                assert_eq!(&decoded, r);
+                r.as_str()
+            }),
+        );
         spec.assert_strings(
             "Statuses",
             [Status::Active, Status::ToBeDeleted].iter().map(|s| {

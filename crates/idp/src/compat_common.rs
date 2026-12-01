@@ -150,7 +150,7 @@ pub fn is_login_eligible(user: &User) -> bool {
 
 /// The role name partner role lists are written in (the serde form).
 pub fn role_name(role: &RoleType) -> String {
-    format!("{role:?}").to_lowercase()
+    role.as_str().to_string()
 }
 
 /// The classes, orgs (schools) and grades a partner's audience is matched
@@ -452,6 +452,18 @@ pub async fn resolve_bearer(
 mod tests {
     use super::*;
     use base64::Engine;
+
+    /// Partner role lists are matched against the serde name of every role,
+    /// `relative` included.
+    #[test]
+    fn role_name_is_the_serde_name_of_every_role() {
+        for role in RoleType::ALL {
+            assert_eq!(
+                serde_json::to_value(&role).unwrap(),
+                serde_json::json!(role_name(&role))
+            );
+        }
+    }
 
     // -- extract_cookie tests --
 

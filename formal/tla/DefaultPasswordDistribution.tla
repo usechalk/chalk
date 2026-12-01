@@ -25,7 +25,8 @@
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------
-RoleNames == {"administrator", "aide", "guardian", "parent", "proctor", "student", "teacher"}
+RoleNames == {"administrator", "aide", "guardian", "parent", "proctor", "relative",
+              "student", "teacher"}
 \* <<existing hash, force>> pairs for which a generator writes.
 NeedsPassword == {<<"none", FALSE>>, <<"empty", FALSE>>,
                   <<"none", TRUE>>, <<"empty", TRUE>>, <<"set", TRUE>>}

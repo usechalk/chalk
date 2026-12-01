@@ -197,17 +197,18 @@ async fn a_field_write_patches_each_device_and_isolates_failures() {
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].device_id, "g-ok");
     assert_eq!(out[0].result, RemoteResult::Applied);
-    // A refused PATCH comes back from the client as a bare error, the same
-    // shape a timeout after sending has, so it is reported "may have applied"
-    // with Google's words kept — never "failed", which promises no change.
+    // Regression: a refused PATCH reached the writer as a bare error, the
+    // same shape a timeout has, so every Google error was reported "may have
+    // applied". The client now classifies it: a 403 is a definite refusal,
+    // `failed` (provably unchanged), with Google's reason and words kept.
     match &out[1].result {
-        RemoteResult::Indeterminate { detail } => {
+        RemoteResult::Failed { message } => {
             assert!(
-                detail.contains("forbidden") || detail.contains("403"),
-                "{detail}"
+                message.contains("forbidden") && message.contains("not authorized"),
+                "{message}"
             )
         }
-        other => panic!("expected indeterminate, got {other:?}"),
+        other => panic!("expected failed, got {other:?}"),
     }
 
     // The body carried the camelCase field Google expects, and only it.
@@ -332,8 +333,12 @@ fn conforms_to_tla_device_remote_actions() {
         ],
     );
 
-    // Verdicts: a chunk's answer reaches its devices unchanged, and a PATCH
-    // error from Google is never a promise that nothing changed.
+    // Verdicts: a chunk's answer reaches its devices unchanged. A PATCH's
+    // answer is the same ChunkResult (classified by the client like a chunk
+    // of one), so write_field reports it through this same mapping;
+    // a_field_write_patches_each_device_and_isolates_failures (refused) and
+    // a_field_write_that_times_out_is_never_reported_failed (lost) check the
+    // classified answers end to end.
     let outcome = |r: &RemoteResult| match r {
         RemoteResult::Applied => "applied",
         RemoteResult::Failed { .. } => "failed",
@@ -356,21 +361,6 @@ fn conforms_to_tla_device_remote_actions() {
                 },
             };
             outcome(&chunk_verdict(&chunk))
-        },
-    );
-    spec.assert_mapping(
-        "FieldVerdict",
-        answers,
-        |a| *a,
-        |a| {
-            let result = match *a {
-                "confirmed" => Ok(()),
-                // The client returns the same error type for both.
-                _ => Err(chalk_core::error::ChalkError::GoogleSync(format!(
-                    "annotated-field write refused: {a}"
-                ))),
-            };
-            outcome(&field_verdict(result))
         },
     );
 }

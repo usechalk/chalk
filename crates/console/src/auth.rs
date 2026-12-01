@@ -1023,9 +1023,17 @@ pub async fn login_verify(State(state): State<Arc<AppState>>, req: Request<Body>
         }
     };
 
-    // Defense in depth: only Administrators may start a console session.
-    match state.repo.get_user(&user_id).await {
-        Ok(Some(u)) if u.role == chalk_core::models::common::RoleType::Administrator => {}
+    // Defense in depth: only active Administrators may start a console
+    // session. The roster id is stamped on the session, so every request
+    // re-checks this (`resolve_principal`): an administrator removed or
+    // demoted in the SIS loses access at once, not when the session ends.
+    let actor = match state.repo.get_user(&user_id).await {
+        Ok(Some(u)) if crate::authz::roster_admin_may_sign_in(&u) => {
+            chalk_core::models::console_user::Actor::from_roster_admin(
+                &u.sourced_id,
+                &format!("{} {}", u.given_name, u.family_name),
+            )
+        }
         _ => {
             return MagicLoginTemplate {
                 sso: false,
@@ -1034,9 +1042,9 @@ pub async fn login_verify(State(state): State<Arc<AppState>>, req: Request<Body>
             }
             .into_response()
         }
-    }
+    };
 
-    issue_session(&state, None, client_ip(&req), SessionKind::MagicLink)
+    issue_session(&state, Some(actor), client_ip(&req), SessionKind::MagicLink)
         .await
         .unwrap_or_else(|| {
             MagicLoginTemplate {
@@ -1082,8 +1090,8 @@ pub async fn set_password_page(Query(q): Query<SetPasswordQuery>) -> Response {
     .into_response()
 }
 
-/// POST /set-password - Atomically consume the reset token, hash the new
-/// password (off-thread), persist it, and redirect to /login.
+/// POST /set-password - Hash the new password (off-thread), then atomically
+/// consume the reset token, persist the hash, and redirect to /login.
 pub async fn set_password_submit(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -1116,6 +1124,30 @@ pub async fn set_password_submit(
         .into_response();
     }
 
+    reset_password(&state, &form, hash_password).await
+}
+
+/// Set the password a validated reset form asks for, hashing with `hasher`.
+///
+/// Hashes BEFORE the token is consumed. It used to be consumed first, so a
+/// hashing failure spent the single-use link and left the person with no
+/// password and no way to set one.
+async fn reset_password(
+    state: &AppState,
+    form: &SetPasswordForm,
+    hasher: fn(&str) -> chalk_core::error::Result<String>,
+) -> Response {
+    let hash = match hash_off_thread(form.password.clone(), hasher).await {
+        Some(h) => h,
+        None => {
+            return Html(render_set_password_error(
+                &form.reset_token,
+                "Internal error",
+            ))
+            .into_response();
+        }
+    };
+
     let user_id = match state.repo.consume_reset_token(&form.reset_token).await {
         Ok(Some(uid)) => uid,
         Ok(None) => {
@@ -1135,21 +1167,6 @@ pub async fn set_password_submit(
         }
     };
 
-    // Argon2 hash is CPU-bound — offload so the runtime keeps serving.
-    let pwd = form.password.clone();
-    let hash_result = tokio::task::spawn_blocking(move || hash_password(&pwd)).await;
-    let hash = match hash_result {
-        Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
-            warn!("hash_password failed: {e}");
-            return Html(render_set_password_error("", "Internal error")).into_response();
-        }
-        Err(e) => {
-            warn!("hash task panicked: {e}");
-            return Html(render_set_password_error("", "Internal error")).into_response();
-        }
-    };
-
     if let Err(e) = state.repo.set_password_hash(&user_id, &hash).await {
         warn!("set_password_hash failed: {e}");
         return Html(render_set_password_error("", "Internal error")).into_response();
@@ -1165,6 +1182,25 @@ pub async fn set_password_submit(
         .await;
 
     Redirect::to("/login").into_response()
+}
+
+/// Hash `password` on the blocking pool (Argon2 is CPU-bound, so the
+/// runtime keeps serving); `None` (logged) on failure.
+async fn hash_off_thread(
+    password: String,
+    hasher: fn(&str) -> chalk_core::error::Result<String>,
+) -> Option<String> {
+    match tokio::task::spawn_blocking(move || hasher(&password)).await {
+        Ok(Ok(h)) => Some(h),
+        Ok(Err(e)) => {
+            warn!("hash_password failed: {e}");
+            None
+        }
+        Err(e) => {
+            warn!("hash task panicked: {e}");
+            None
+        }
+    }
 }
 
 fn render_set_password_error(reset_token: &str, msg: &str) -> String {
@@ -1424,20 +1460,7 @@ pub async fn login_sso_start(State(state): State<Arc<AppState>>) -> Response {
         urlencoding::encode(&sso.redirect_uri),
         nonce,
     );
-    let cookie = set_cookie(
-        SSO_STATE_COOKIE,
-        &nonce,
-        &CookieAttrs {
-            // Lax, not Strict: the callback arrives as a cross-page redirect
-            // from the authorize endpoint, and a Strict cookie would not
-            // accompany it.
-            same_site: SameSite::Lax,
-            http_only: true,
-            secure: state.config.chalk.cookies_secure(),
-            path: "/login",
-            max_age_secs: Some(600),
-        },
-    );
+    let cookie = set_cookie(SSO_STATE_COOKIE, &nonce, &sso_state_cookie_attrs(&state));
     (
         StatusCode::SEE_OTHER,
         [(header::SET_COOKIE, cookie), (header::LOCATION, authorize)],
@@ -1470,6 +1493,39 @@ pub async fn login_sso_callback(
     headers: axum::http::HeaderMap,
     Query(q): Query<SsoCallbackQuery>,
 ) -> Response {
+    let had_state_cookie = crate::csrf::csrf_named_cookie(&headers, SSO_STATE_COOKIE).is_some();
+    let mut response = sso_callback(&state, &headers, q).await;
+    // The nonce is single-use: whatever the callback concluded, it is spent.
+    // It used to stay in the browser for its full ten minutes, so the same
+    // state value would have been accepted again.
+    if had_state_cookie {
+        let clear = clear_cookie(SSO_STATE_COOKIE, &sso_state_cookie_attrs(&state));
+        if let Ok(value) = axum::http::HeaderValue::from_str(&clear) {
+            response.headers_mut().append(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+/// The attributes the SSO state cookie is set with, and cleared with.
+fn sso_state_cookie_attrs(state: &AppState) -> CookieAttrs {
+    CookieAttrs {
+        // Lax, not Strict: the callback arrives as a cross-page redirect
+        // from the authorize endpoint, and a Strict cookie would not
+        // accompany it.
+        same_site: SameSite::Lax,
+        http_only: true,
+        secure: state.config.chalk.cookies_secure(),
+        path: "/login",
+        max_age_secs: Some(600),
+    }
+}
+
+async fn sso_callback(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    q: SsoCallbackQuery,
+) -> Response {
     let Some(sso) = state.console_sso.clone() else {
         return Redirect::to("/login").into_response();
     };
@@ -1478,7 +1534,7 @@ pub async fn login_sso_callback(
     }
     // The state nonce must match the cookie set at /login/sso — a code
     // arriving without it was not requested by this browser.
-    let cookie_state = crate::csrf::csrf_named_cookie(&headers, SSO_STATE_COOKIE);
+    let cookie_state = crate::csrf::csrf_named_cookie(headers, SSO_STATE_COOKIE);
     if q.state.is_empty() || cookie_state.as_deref() != Some(q.state.as_str()) {
         warn!("sso callback with a mismatched state nonce");
         return sso_fail("That sign-in attempt expired — start again.");
@@ -1568,13 +1624,13 @@ pub async fn login_sso_callback(
 
     // 2FA interposes exactly as it would after a password.
     if TotpState::of(&user).gates_login() {
-        return totp_challenge_page(&state, &user.id)
+        return totp_challenge_page(state, &user.id)
             .await
             .unwrap_or_else(|| sso_fail("Sign-in failed — try again."));
     }
 
     let actor = chalk_core::models::console_user::Actor::from_console_user(&user);
-    finish_login(&state, Some(actor), ip_from_headers(&headers)).await
+    finish_login(state, Some(actor), ip_from_headers(headers)).await
 }
 
 #[cfg(test)]
@@ -2258,6 +2314,38 @@ mod tests {
             assert!(session_cookie(&res).is_none());
         }
 
+        /// Regression: the state nonce stayed in the browser for its full ten
+        /// minutes after the callback used it. Whatever the callback
+        /// concluded, the nonce is spent and the cookie cleared.
+        #[tokio::test]
+        async fn the_callback_spends_the_state_cookie() {
+            let idp = MockServer::start().await;
+            mount_happy_idp(&idp, "maya.chen@district.test").await;
+            let (state, _) = fixture(&idp).await;
+            for qs in ["code=c-1&state=n-1", "code=c-1&state=evil", "error=access_denied"] {
+                let res = callback(state.clone(), qs, "chalk_sso_state=n-1").await;
+                let cleared = res
+                    .headers()
+                    .get_all(axum::http::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|c| {
+                        c.starts_with("chalk_sso_state=;")
+                            && c.contains("Max-Age=0")
+                            && c.contains("Path=/login")
+                    });
+                assert!(cleared, "{qs}: the state cookie must be cleared");
+            }
+            // No state cookie, nothing to clear.
+            let res = callback(state, "code=c-1&state=n-1", "other=1").await;
+            assert!(res
+                .headers()
+                .get_all(axum::http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .all(|c| !c.starts_with("chalk_sso_state=")));
+        }
+
         /// 2FA interposes after SSO exactly as it would after a password.
         #[tokio::test]
         async fn totp_still_interposes_after_sso() {
@@ -2275,6 +2363,201 @@ mod tests {
                 .unwrap();
             let html = String::from_utf8_lossy(&bytes);
             assert!(html.contains("/login/totp"), "the code form renders");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Magic-link sessions and password resets against the roster
+    // -----------------------------------------------------------------------
+
+    mod roster {
+        use super::super::*;
+        use crate::{router, AppState};
+        use axum::body::Body;
+        use axum::http::Request;
+        use chalk_core::config::ChalkConfig;
+        use chalk_core::db::repository::ChalkRepository;
+        use chalk_core::db::sqlite::SqliteRepository;
+        use chalk_core::db::DatabasePool;
+        use chalk_core::models::common::{RoleType, Status};
+        use chalk_core::models::user::User;
+        use tower::ServiceExt;
+
+        fn admin() -> User {
+            User {
+                sourced_id: "adm-1".into(),
+                status: Status::Active,
+                date_last_modified: Utc::now(),
+                metadata: None,
+                username: "pat.admin".into(),
+                user_ids: vec![],
+                enabled_user: true,
+                given_name: "Pat".into(),
+                family_name: "Admin".into(),
+                middle_name: None,
+                role: RoleType::Administrator,
+                identifier: None,
+                email: Some("pat@district.test".into()),
+                sms: None,
+                phone: None,
+                agents: vec![],
+                orgs: vec![],
+                grades: vec![],
+            }
+        }
+
+        async fn state() -> (Arc<AppState>, Arc<SqliteRepository>) {
+            let DatabasePool::Sqlite(p) = DatabasePool::new_sqlite_memory().await.unwrap() else {
+                unreachable!()
+            };
+            let repo = Arc::new(SqliteRepository::new(p));
+            repo.upsert_user(&admin()).await.unwrap();
+            let chalk_repo: Arc<dyn ChalkRepository> = repo.clone();
+            let mut config = ChalkConfig::generate_default();
+            config.chalk.admin_password_hash = Some(hash_password("unused").unwrap());
+            let state = AppState::new(chalk_repo, config)
+                .with_magic_login(Arc::new(chalk_core::mail::LoggingMailer));
+            (Arc::new(state), repo)
+        }
+
+        /// Redeem a fresh magic link; the session token it set.
+        async fn sign_in(state: &Arc<AppState>, repo: &SqliteRepository, raw: &str) -> String {
+            repo.create_magic_login_token("adm-1", &hash_token(raw), Utc::now() + Duration::minutes(5))
+                .await
+                .unwrap();
+            let res = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/login/verify?token={raw}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            let cookie = res
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|c| c.strip_prefix("chalk_session="))
+                .expect("a session cookie");
+            cookie[..cookie.find(';').unwrap()].to_string()
+        }
+
+        async fn users_page(state: &Arc<AppState>, token: &str) -> StatusCode {
+            router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/users")
+                        .header("cookie", format!("chalk_session={token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+
+        /// Regression (ConsoleSession, DemotedAdminServedNothing): a
+        /// magic-link session stored no roster id, so an administrator
+        /// removed, demoted or disabled in the SIS kept the console until the
+        /// 24-hour session ran out. The id is stamped on the session and
+        /// re-checked on every request.
+        #[tokio::test]
+        async fn a_magic_link_session_ends_when_the_sis_stops_listing_an_admin() {
+            let (state, repo) = state().await;
+            let changes: [(&str, fn(&mut User)); 4] = [
+                ("demoted", |u| u.role = RoleType::Teacher),
+                ("marked for deletion", |u| u.status = Status::ToBeDeleted),
+                ("disabled", |u| u.enabled_user = false),
+                ("removed", |_| {}),
+            ];
+            for (n, (what, change)) in changes.into_iter().enumerate() {
+                repo.upsert_user(&admin()).await.unwrap();
+                let token = sign_in(&state, &repo, &format!("magic-{n}")).await;
+                let session = repo.get_admin_session(&token).await.unwrap().unwrap();
+                assert_eq!(session.actor_id.as_deref(), Some("roster:adm-1"));
+                assert_eq!(users_page(&state, &token).await, StatusCode::OK, "{what}");
+
+                if what == "removed" {
+                    repo.delete_user("adm-1").await.unwrap();
+                } else {
+                    let mut user = admin();
+                    change(&mut user);
+                    repo.upsert_user(&user).await.unwrap();
+                }
+                assert_eq!(
+                    users_page(&state, &token).await,
+                    StatusCode::SEE_OTHER,
+                    "{what}: signed out on the next request"
+                );
+                assert!(
+                    repo.get_admin_session(&token).await.unwrap().is_none(),
+                    "{what}: the session row is gone"
+                );
+            }
+        }
+
+        /// A disabled administrator cannot redeem a link at all.
+        #[tokio::test]
+        async fn a_disabled_admin_cannot_redeem_a_magic_link() {
+            let (state, repo) = state().await;
+            let mut user = admin();
+            user.enabled_user = false;
+            repo.upsert_user(&user).await.unwrap();
+            repo.create_magic_login_token("adm-1", &hash_token("m"), Utc::now() + Duration::minutes(5))
+                .await
+                .unwrap();
+            let res = router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/login/verify?token=m")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "the refusal page");
+            assert!(res.headers().get(header::SET_COOKIE).is_none());
+        }
+
+        /// Regression: the reset token was consumed before the password was
+        /// hashed, so a hashing failure spent the single-use link and left
+        /// the person no way to set a password. It is now consumed only after
+        /// a hash exists.
+        #[tokio::test]
+        async fn a_failed_hash_leaves_the_reset_link_usable() {
+            let (state, repo) = state().await;
+            repo.create_reset_token("adm-1", &hash_token("reset-1"), Utc::now() + Duration::hours(1))
+                .await
+                .unwrap();
+            let form = SetPasswordForm {
+                reset_token: "reset-1".into(),
+                password: "correct horse battery".into(),
+                confirm: "correct horse battery".into(),
+            };
+            let failing: fn(&str) -> chalk_core::error::Result<String> =
+                |_| Err(chalk_core::error::ChalkError::Auth("hasher down".into()));
+            let res = reset_password(&state, &form, failing).await;
+            assert_eq!(res.status(), StatusCode::OK, "the form, with the error");
+            assert_eq!(
+                repo.consume_reset_token("reset-1").await.unwrap().as_deref(),
+                Some("adm-1"),
+                "the link was not spent"
+            );
+
+            // And the success path still spends it exactly once.
+            repo.create_reset_token("adm-1", &hash_token("reset-2"), Utc::now() + Duration::hours(1))
+                .await
+                .unwrap();
+            let form = SetPasswordForm {
+                reset_token: "reset-2".into(),
+                ..form
+            };
+            let res = reset_password(&state, &form, hash_password).await;
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+            assert!(repo.consume_reset_token("reset-2").await.unwrap().is_none());
         }
     }
 }

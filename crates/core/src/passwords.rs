@@ -20,15 +20,7 @@ pub const PLACEHOLDERS: [&str; 9] = [
 ];
 
 /// Every role a roster user can have, as `default_password_roles` names it.
-pub const ROLES: [RoleType; 7] = [
-    RoleType::Administrator,
-    RoleType::Aide,
-    RoleType::Guardian,
-    RoleType::Parent,
-    RoleType::Proctor,
-    RoleType::Student,
-    RoleType::Teacher,
-];
+pub const ROLES: [RoleType; 8] = RoleType::ALL;
 
 /// What a user's stored password hash looks like to a default-password
 /// generator.
@@ -96,7 +88,7 @@ impl<'a> PasswordGenerator<'a> {
     }
 
     fn matches(&self, role: &RoleType) -> bool {
-        let role_str = role_to_string(role);
+        let role_str = role.as_str();
         self.roles.iter().any(|r| r.eq_ignore_ascii_case(role_str))
     }
 
@@ -190,18 +182,6 @@ fn missing_field_error(field: &str, user_id: &str) -> ChalkError {
     ChalkError::Config(format!(
         "password pattern requires {field} but it is missing for user {user_id}"
     ))
-}
-
-fn role_to_string(role: &RoleType) -> &'static str {
-    match role {
-        RoleType::Administrator => "administrator",
-        RoleType::Aide => "aide",
-        RoleType::Guardian => "guardian",
-        RoleType::Parent => "parent",
-        RoleType::Proctor => "proctor",
-        RoleType::Student => "student",
-        RoleType::Teacher => "teacher",
-    }
 }
 
 #[cfg(test)]
@@ -491,7 +471,7 @@ mod tests {
         resolution.assert_strings("CorePlaceholders", PLACEHOLDERS);
 
         let distribution = chalk_formal::Spec::load("DefaultPasswordDistribution");
-        distribution.assert_strings("RoleNames", ROLES.iter().map(role_to_string));
+        distribution.assert_strings("RoleNames", ROLES.iter().map(RoleType::as_str));
         let none: [String; 0] = [];
         distribution.assert_value(
             "EmptyRoleListMatches",

@@ -206,29 +206,14 @@ fn session_type_to_str(t: &SessionType) -> &'static str {
     }
 }
 
+/// The stored role, by its OneRoster name (`RoleType::parse`, so a role
+/// added to `RoleType` is read back as itself rather than as a student).
 fn parse_role_type(s: &str) -> RoleType {
-    match s {
-        "administrator" => RoleType::Administrator,
-        "aide" => RoleType::Aide,
-        "guardian" => RoleType::Guardian,
-        "parent" => RoleType::Parent,
-        "proctor" => RoleType::Proctor,
-        "student" => RoleType::Student,
-        "teacher" => RoleType::Teacher,
-        _ => RoleType::Student,
-    }
+    RoleType::parse(s).unwrap_or(RoleType::Student)
 }
 
 fn role_type_to_str(r: &RoleType) -> &'static str {
-    match r {
-        RoleType::Administrator => "administrator",
-        RoleType::Aide => "aide",
-        RoleType::Guardian => "guardian",
-        RoleType::Parent => "parent",
-        RoleType::Proctor => "proctor",
-        RoleType::Student => "student",
-        RoleType::Teacher => "teacher",
-    }
+    r.as_str()
 }
 
 fn parse_class_type(s: &str) -> ClassType {
@@ -9555,6 +9540,34 @@ mod tests {
         assert_eq!(all.len(), 2);
     }
 
+    /// Every role is stored and read back as itself. A role the mapping did
+    /// not name (OneRoster's `relative`, before it was added) came back from
+    /// the database as a student.
+    #[tokio::test]
+    async fn every_role_round_trips_through_the_roster() {
+        let repo = setup().await;
+        repo.upsert_org(&sample_org()).await.unwrap();
+        for (i, role) in RoleType::ALL.iter().enumerate() {
+            let mut user = sample_user();
+            user.sourced_id = format!("role-{i}");
+            user.username = format!("role{i}");
+            user.user_ids.clear();
+            user.email = None;
+            user.role = role.clone();
+            repo.upsert_user(&user).await.unwrap();
+            let fetched = repo.get_user(&user.sourced_id).await.unwrap().unwrap();
+            assert_eq!(&fetched.role, role);
+            let filtered = repo
+                .list_users(&UserFilter {
+                    role: Some(role.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(filtered.len(), 1, "{role:?}");
+        }
+    }
+
     #[tokio::test]
     async fn user_delete() {
         let repo = setup().await;
@@ -13236,7 +13249,11 @@ mod tests {
             school_org_sourced_ids: vec!["org-002".into()],
             ..none.clone()
         };
-        assert_eq!(repo.count_assets(&scoped).await.unwrap(), 0, "no pool grant");
+        assert_eq!(
+            repo.count_assets(&scoped).await.unwrap(),
+            0,
+            "no pool grant"
+        );
         let pooled = AssetFilter {
             include_unscoped_school: true,
             ..scoped

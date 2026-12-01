@@ -19,7 +19,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::response::{Redirect, Response};
-use chalk_core::models::asset::{ActorKind, AssetPatch, MatchState, NewAssetEvent, Patch};
+use chalk_core::models::asset::{AssetPatch, MatchState, NewAssetEvent, Patch};
 use chalk_core::models::console_user::Actor;
 use chalk_core::models::custody::{can_check_out, CustodyRecord, CHECKOUT_STATUSES};
 use chrono::Utc;

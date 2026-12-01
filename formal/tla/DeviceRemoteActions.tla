@@ -22,10 +22,13 @@
 (* client error as `failed`, but the client's PATCH error covers timeouts  *)
 (* and server errors after the request went out, so a device whose field  *)
 (* may have changed was reported "provably unchanged, safe to re-arm"     *)
-(* (FailedMeansUnchanged). The client collapses its error class before the *)
-(* writer sees it, so the writer now reports `indeterminate` for any error *)
-(* that came back from Google, and `failed` only for refusals it made      *)
-(* itself before sending (an unknown field, an oversize value).            *)
+(* (FailedMeansUnchanged). The client collapsed its error class before the *)
+(* writer saw it, so the first fix reported every Google error as          *)
+(* `indeterminate`, which broke the other promise: a plain 403 or 404,     *)
+(* which provably changed nothing, read as "may have applied"              *)
+(* (RefusedReportedFailed). The client now classifies the PATCH exactly as *)
+(* a chunk of one (ChromeOsDeviceWrites' ChunkClassification), and the     *)
+(* writer maps that answer with ChunkVerdict like every other write.       *)
 (***************************************************************************)
 \* @covers crates/core/src/models/device_action.rs
 \* @covers crates/devices/src/writer.rs
@@ -50,7 +53,6 @@ WritableFields     == {"annotated_user", "annotated_asset_id", "annotated_locati
 Outcomes           == {"applied", "failed", "indeterminate"}
 \* What a chunk's (or a PATCH's) answer from Google becomes for its devices.
 ChunkVerdict       == [confirmed |-> "applied", refused |-> "failed", lost |-> "indeterminate"]
-FieldVerdict       == [confirmed |-> "applied", refused |-> "indeterminate", lost |-> "indeterminate"]
 \* The states `chalk devices push` may leave a change set in.
 CliPushEndStates   == {"planned", "discarded"}
 
@@ -69,9 +71,10 @@ VARIABLES op,        \* "idle" | "chunked" | "field" | "done"
           answers,   \* device -> how many outcomes were reported for it
           changed,   \* device -> did Google actually change it?
           chunk,     \* next chunk to send
-          changeSet  \* the CLI's plan: "none" | "planned" | "discarded" | "committed"
+          changeSet, \* the CLI's plan: "none" | "planned" | "discarded" | "committed"
+          refusedG   \* ghost: device -> Google definitely refused its request
 
-vars == <<op, outcome, answers, changed, chunk, changeSet>>
+vars == <<op, outcome, answers, changed, chunk, changeSet, refusedG>>
 
 TypeOK ==
     /\ op \in {"idle", "chunked", "field", "done"}
@@ -80,6 +83,7 @@ TypeOK ==
     /\ changed \in [Devices -> BOOLEAN]
     /\ chunk \in 1..NumChunks + 1
     /\ changeSet \in {"none", "planned", "discarded", "committed"}
+    /\ refusedG \in [Devices -> BOOLEAN]
 
 Init ==
     /\ op = "idle"
@@ -88,6 +92,7 @@ Init ==
     /\ changed = [d \in Devices |-> FALSE]
     /\ chunk = 1
     /\ changeSet = "none"
+    /\ refusedG = [d \in Devices |-> FALSE]
 
 \* ---- The item encoding --------------------------------------------------
 Encode(kind, reason) == CHOOSE v \in {t[3] : t \in {x \in ItemValues: x[1] = kind /\ x[2] = reason}}: TRUE
@@ -98,7 +103,7 @@ StartChunked ==
     /\ op = "idle"
     /\ \E t \in ItemValues: TRUE      \* any action (a move needs no item value)
     /\ op' = "chunked"
-    /\ UNCHANGED <<outcome, answers, changed, chunk, changeSet>>
+    /\ UNCHANGED <<outcome, answers, changed, chunk, changeSet, refusedG>>
 
 SendChunk ==
     /\ op = "chunked"
@@ -112,6 +117,7 @@ SendChunk ==
               /\ changed' = [d \in Devices |-> IF d \in devs THEN landed ELSE changed[d]]
          /\ outcome' = [d \in Devices |-> IF d \in devs THEN ChunkVerdict[a] ELSE outcome[d]]
          /\ answers' = [d \in Devices |-> IF d \in devs THEN answers[d] + 1 ELSE answers[d]]
+         /\ refusedG' = [d \in Devices |-> IF d \in devs THEN a = "refused" ELSE refusedG[d]]
     /\ chunk' = chunk + 1
     /\ op' = IF chunk = NumChunks THEN "done" ELSE "chunked"
     /\ UNCHANGED changeSet
@@ -124,13 +130,15 @@ WriteField ==
          THEN \* Refused locally, before anything is sent.
               /\ outcome' = [d \in Devices |-> "failed"]
               /\ answers' = [d \in Devices |-> answers[d] + 1]
-              /\ UNCHANGED changed
+              /\ UNCHANGED <<changed, refusedG>>
          ELSE \E ans \in [Devices -> Answers], landed \in [Devices -> BOOLEAN]:
               /\ \A d \in Devices: (ans[d] = "refused" => ~landed[d])
                                   /\ (ans[d] = "confirmed" => landed[d])
               /\ changed' = landed
-              /\ outcome' = [d \in Devices |-> FieldVerdict[ans[d]]]
+              \* update_annotated_fields classifies each PATCH like a chunk.
+              /\ outcome' = [d \in Devices |-> ChunkVerdict[ans[d]]]
               /\ answers' = [d \in Devices |-> answers[d] + 1]
+              /\ refusedG' = [d \in Devices |-> ans[d] = "refused"]
     /\ op' = "done"
     /\ UNCHANGED <<chunk, changeSet>>
 
@@ -138,7 +146,7 @@ WriteField ==
 CliPlan ==
     /\ changeSet = "none"
     /\ \E dry \in BOOLEAN: changeSet' = IF dry THEN "discarded" ELSE "planned"
-    /\ UNCHANGED <<op, outcome, answers, changed, chunk>>
+    /\ UNCHANGED <<op, outcome, answers, changed, chunk, refusedG>>
 
 Finished == op = "done" /\ changeSet # "none" /\ UNCHANGED vars
 
@@ -163,6 +171,9 @@ AnsweredExactlyOnce ==
 \* `failed` is a promise that the device did not change; `applied` that it did.
 FailedMeansUnchanged == \A d \in Devices: outcome[d] = "failed" => ~changed[d]
 AppliedMeansChanged  == \A d \in Devices: outcome[d] = "applied" => changed[d]
+\* A definite refusal from Google is reported as one (`failed`, safe to
+\* re-arm), never as "may have applied", on every write path.
+RefusedReportedFailed == \A d \in Devices: refusedG[d] => outcome[d] = "failed"
 
 \* The CLI plans; only the console commits.
 CliNeverCommits == changeSet \in {"none"} \cup CliPushEndStates
