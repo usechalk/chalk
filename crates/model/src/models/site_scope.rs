@@ -13,7 +13,7 @@
 //! one — but a district that wants a site technician triaging the unassigned
 //! pool can grant it explicitly per user.
 //!
-//! [`include_unscoped`]: SiteScope::Schools#structfield.include_unscoped
+//! [`include_unscoped`]: SiteScope::Schools::include_unscoped
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SiteScope {

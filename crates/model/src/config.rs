@@ -371,7 +371,7 @@ impl SisProvider {
         matches!(self, Self::OneRosterCsv)
     }
 
-    /// Inverse of [`wire_name`]. Returns `None` for unknown strings.
+    /// Inverse of [`wire_name`](Self::wire_name). Returns `None` for unknown strings.
     pub fn from_wire_name(s: &str) -> Option<Self> {
         match s {
             "powerschool" => Some(Self::PowerSchool),

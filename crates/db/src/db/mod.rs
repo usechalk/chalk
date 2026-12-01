@@ -646,7 +646,7 @@ impl DatabasePool {
             .await
     }
 
-    /// Same as [`new_postgres`] but with an explicit `max_connections` cap,
+    /// Same as [`new_postgres`](Self::new_postgres) but with an explicit `max_connections` cap,
     /// for callers (e.g. the hosted multi-tenant runtime) that need to size
     /// per-tenant pools relative to a configured budget.
     pub async fn new_postgres_with_max_connections(
@@ -718,7 +718,7 @@ impl DatabasePool {
 
     /// Run Postgres migrations into the provided schema. Creates the schema if
     /// it doesn't exist, then applies each migration file in order. Tracks
-    /// applied versions in [`PG_META_TABLE`] to avoid re-running.
+    /// applied versions in `PG_META_TABLE` to avoid re-running.
     ///
     /// Modelled by `formal/tla/MigrationRunner.tla`. Everything runs on ONE
     /// dedicated connection, under the schema's session advisory lock:
@@ -728,7 +728,7 @@ impl DatabasePool {
     ///   migration against a schema the winner has not finished building
     ///   (`relation "users" does not exist`).
     /// - Each migration is one transaction that claims its version *and*
-    ///   applies its file ([`Self::apply_postgres_migration`]). The claim used
+    ///   applies its file (`apply_postgres_migration`). The claim used
     ///   to commit on its own first, so a file that failed — or a process that
     ///   died — after the claim left the version recorded with its DDL
     ///   missing, and every later run skipped it for good.

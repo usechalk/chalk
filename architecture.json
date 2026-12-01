@@ -372,7 +372,7 @@
     },
     "chalk-formal": {
       "root": "crates/formal",
-      "description": "Conformance glue between the TLA+ specs in formal/tla and the Rust code (Spec::load); a dev-dependency of every crate.",
+      "description": "Conformance glue between the TLA+ specs in formal/tla and the Rust code (Spec::load); a dev-dependency of every crate with code (the chalk-core facade has none).",
       "tags": ["layer:foundation", "type:test-util"],
       "devDependencyOnly": true,
       "modules": {"crate": {"tags": ["tier:root"], "description": "Single-file crate."}}

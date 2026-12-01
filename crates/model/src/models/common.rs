@@ -145,9 +145,10 @@ pub struct GuidRef {
 /// same value.
 ///
 /// The models' `Serialize` is unchanged (webhooks, the CSV export and the
-/// database all rely on it). The REST API writes through [`write`], which
-/// turns that serde shape into the [`Format::Standard`] binding, or leaves it
-/// as it is for [`Format::Legacy`].
+/// database all rely on it). The REST API writes through
+/// [`write`](wire::write), which turns that serde shape into the
+/// [`Format::Standard`](wire::Format::Standard) binding, or leaves it as it is
+/// for [`Format::Legacy`](wire::Format::Legacy).
 pub mod wire {
     use serde::{de::Error, Deserialize, Deserializer, Serialize};
     use serde_json::Value;
