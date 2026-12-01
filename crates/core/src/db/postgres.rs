@@ -61,6 +61,7 @@ use super::repository::{
     SisConfigRecord, SsoPartnerRepository, SyncRepository, TenantConfigRepo, TicketRepository,
     UserRepository, WebhookDeliveryRepository, WebhookEndpointRepository,
 };
+use super::escape_like;
 
 use sha2::{Digest, Sha256};
 
@@ -4150,6 +4151,9 @@ use super::repository::{
     GoogleDeviceSyncRepository, KbRepository, RepairRepository, RoutingRuleRepository,
     SavedViewRepository,
 };
+use super::repository::{
+    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
+};
 
 type PgQuery<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
 
@@ -4226,19 +4230,6 @@ impl PgWhere {
         }
         q
     }
-}
-
-/// Escape the `LIKE`/`ILIKE` metacharacters so a user typing `100%` searches
-/// for the literal string. Paired with `ESCAPE '\'` at every use site.
-fn escape_like(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
-    for c in input.chars() {
-        if c == '\\' || c == '%' || c == '_' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 const ASSET_COLUMNS: &str = "id, asset_tag, serial_number, asset_type, make, model, status, \
@@ -4394,19 +4385,16 @@ fn asset_where(filter: &AssetFilter) -> PgWhere {
         w.eq("assigned_user_sourced_id", PgBind::Text(v.clone()));
     }
     if let Some(prefix) = &filter.org_unit_path_prefix {
-        // The path itself plus everything strictly below it. A plain
-        // `LIKE prefix || '%'` would also match a sibling OU whose name merely
-        // starts with the same characters (`/Students2` under `/Students`).
+        // The path itself plus everything strictly below it, normalised the
+        // same way as the SQLite driver (`ou_prefix_patterns`).
+        let (exact, like) = super::ou_prefix_patterns(prefix);
         let i = w.next_idx();
         w.raw(
             format!(
                 "(org_unit_path = ${i} OR org_unit_path LIKE ${} ESCAPE '\\')",
                 i + 1
             ),
-            vec![
-                PgBind::Text(prefix.clone()),
-                PgBind::Text(format!("{}/%", escape_like(prefix.trim_end_matches('/')))),
-            ],
+            vec![PgBind::Text(exact), PgBind::Text(like)],
         );
     }
     if let Some(assigned) = filter.assigned {
@@ -6052,37 +6040,73 @@ impl ChangeSetRepository for PostgresRepository {
             ));
         }
 
-        sqlx::query("UPDATE change_set_items SET status = $1, error = $2 WHERE id = $3")
-            .bind(status.as_str())
-            .bind(error)
-            .bind(item_id)
-            .execute(&self.pool)
-            .await?;
+        // `applied_at = NULL` as SQLite does: a non-applied outcome must not
+        // keep the timestamp of an application that is no longer true.
+        sqlx::query(
+            "UPDATE change_set_items SET status = $1, error = $2, applied_at = NULL WHERE id = $3",
+        )
+        .bind(status.as_str())
+        .bind(error)
+        .bind(item_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     async fn finish_commit(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE change_sets SET status = $1, committed_at = $2 WHERE id = $3")
-            .bind(ChangeSetStatus::Committed.as_str())
+        let op = "finish_commit";
+        let sql = format!(
+            "UPDATE change_sets SET status = $1, committed_at = $2 WHERE id = $3 AND {}",
+            change_set_move_guard(op, "$4")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
             .bind(Utc::now())
             .bind(id)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() != 1 {
+            return Err(ChalkError::Sync(format!(
+                "change set {id} is not committing; refusing to mark it committed"
+            )));
+        }
         Ok(())
     }
 
     async fn discard_change_set(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE change_sets SET status = 'discarded' WHERE id = $1 AND status = 'planned'",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        let op = "discard_change_set";
+        let sql = format!(
+            "UPDATE change_sets SET status = $1 WHERE id = $2 AND {}",
+            change_set_move_guard(op, "$3")
+        );
+        let result = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected() == 1)
     }
 
     async fn rearm_failed_items(&self, change_set_id: &str) -> Result<i64> {
+        // Status first, conditionally — the write takes the row lock, and
+        // when it does not land nothing else is touched. See the SQLite
+        // driver and `CHANGE_SET_MOVES`.
+        let op = "rearm_failed_items";
         let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "UPDATE change_sets SET status = $1 WHERE id = $2 AND {}",
+            change_set_move_guard(op, "$3")
+        );
+        let moved = super::dyn_query(&sql)
+            .bind(change_set_move_target(op).as_str())
+            .bind(change_set_id)
+            .bind(change_set_interrupted_cutoff(Utc::now()))
+            .execute(&mut *tx)
+            .await?;
+        if moved.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(0);
+        }
 
         let result = sqlx::query(
             "UPDATE change_set_items SET status = 'pending', error = NULL, applied_at = NULL \
@@ -6091,11 +6115,6 @@ impl ChangeSetRepository for PostgresRepository {
         .bind(change_set_id)
         .execute(&mut *tx)
         .await?;
-
-        sqlx::query("UPDATE change_sets SET status = 'planned' WHERE id = $1")
-            .bind(change_set_id)
-            .execute(&mut *tx)
-            .await?;
 
         tx.commit().await?;
         Ok(result.rows_affected() as i64)

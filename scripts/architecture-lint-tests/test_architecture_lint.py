@@ -455,7 +455,7 @@ class WorkspaceTests(FixtureCase):
     def test_templates_count_for_the_module_that_names_them(self):
         self.core()["webhooks/models.rs"] += '#[derive(Template)]\n#[template(path = "hook.html")]\nstruct T;\n'
         self.core()["/templates/base.html"] = "<p>{{ crate::db::open() }}</p>\n"
-        self.core()["/templates/hook.html"] = '{% extends "base.html" %}\n{# crate::db::Commented #}\n'
+        self.core()["/templates/hook.html"] = '{%- extends "base.html" -%}\n{# crate::db::Commented #}\n'
         e = self.assertError(self.lint(), "module edge webhooks::models -> db")
         self.assertIn("crates/core/templates/base.html:1", e)
 

@@ -17,6 +17,27 @@ pub enum SsoProtocol {
     Link,
 }
 
+impl SsoProtocol {
+    /// Every protocol, for exhaustive checks (the TLA+ conformance test).
+    pub const ALL: [SsoProtocol; 5] = [
+        SsoProtocol::Saml,
+        SsoProtocol::Oidc,
+        SsoProtocol::CleverCompat,
+        SsoProtocol::ClassLinkCompat,
+        SsoProtocol::Link,
+    ];
+
+    /// Whether partners of this protocol run the OAuth 2.0 authorization-code
+    /// grant and so hold Chalk-issued access tokens. A token is only ever
+    /// accepted by the API of the protocol it was issued under.
+    pub fn issues_oauth_tokens(&self) -> bool {
+        match self {
+            SsoProtocol::Oidc | SsoProtocol::CleverCompat | SsoProtocol::ClassLinkCompat => true,
+            SsoProtocol::Saml | SsoProtocol::Link => false,
+        }
+    }
+}
+
 impl std::fmt::Display for SsoProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -148,6 +169,22 @@ impl SsoPartner {
                 class_ok && org_ok && grade_ok
             }
         }
+    }
+
+    /// Whether a user may sign in to this partner: their role is allowed AND
+    /// they are within its audience. Every path that hands a partner an
+    /// identity (portal tile, IdP-initiated SAML, SP-initiated SAML login,
+    /// and the OIDC / Clever / ClassLink authorize endpoints) asks this one
+    /// question, so no path can skip half of it.
+    pub fn admits(
+        &self,
+        role: &str,
+        user_classes: &[String],
+        user_orgs: &[String],
+        user_grades: &[String],
+    ) -> bool {
+        self.is_accessible_by_role(role)
+            && self.is_within_audience(user_classes, user_orgs, user_grades)
     }
 }
 
@@ -413,6 +450,36 @@ mod tests {
         assert!(!p.is_within_audience(&[], &["school-a".to_string()], &["11".to_string()]));
         // Right grade, wrong school → hidden.
         assert!(!p.is_within_audience(&[], &["school-b".to_string()], &["09".to_string()]));
+    }
+
+    #[test]
+    fn admits_requires_both_role_and_audience() {
+        let mut p = make_test_partner(vec!["teacher".to_string()]);
+        p.audience = Some(SsoAudience {
+            classes: vec![],
+            orgs: vec!["school-a".to_string()],
+            grades: vec![],
+        });
+        let in_org = ["school-a".to_string()];
+        let other_org = ["school-b".to_string()];
+        assert!(p.admits("teacher", &[], &in_org, &[]));
+        // Right audience, wrong role.
+        assert!(!p.admits("student", &[], &in_org, &[]));
+        // Right role, wrong audience.
+        assert!(!p.admits("teacher", &[], &other_org, &[]));
+    }
+
+    #[test]
+    fn only_oauth_protocols_issue_tokens() {
+        let issuing: Vec<String> = SsoProtocol::ALL
+            .iter()
+            .filter(|p| p.issues_oauth_tokens())
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(
+            issuing,
+            ["oidc", "clever-compatible", "classlink-compatible"]
+        );
     }
 
     #[test]

@@ -46,6 +46,36 @@ pub(crate) fn dyn_query<'a, DB: sqlx::Database>(
     sqlx::query(AssertSqlSafe(sql))
 }
 
+/// Escape the `LIKE`/`ILIKE` metacharacters so a user typing `100%` searches
+/// for the literal string. Paired with `ESCAPE '\'` at every use site, in both
+/// drivers.
+pub(crate) fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for c in input.chars() {
+        if c == '\\' || c == '%' || c == '_' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The `(exact, like)` pair an org-unit-path prefix filter matches: the OU
+/// itself, and everything strictly below it (`LIKE` with `ESCAPE '\'`).
+///
+/// One function for both drivers. They used to normalise differently — the
+/// Postgres driver trimmed a trailing `/`, the SQLite driver did not — so the
+/// root filter `/` matched every device on Postgres and only the devices
+/// sitting directly at the root on SQLite (whose pattern became `//%`), and
+/// `/Students/` matched nothing at all there. A bare `LIKE '/Students%'`
+/// would also swallow the sibling `/StudentsArchive`, hence the `/` before
+/// the wildcard.
+pub(crate) fn ou_prefix_patterns(prefix: &str) -> (String, String) {
+    let trimmed = prefix.trim_end_matches('/');
+    let exact = if trimmed.is_empty() { "/" } else { trimmed };
+    (exact.to_string(), format!("{}/%", escape_like(trimmed)))
+}
+
 pub enum DatabasePool {
     Sqlite(SqlitePool),
     Postgres(PgPool),

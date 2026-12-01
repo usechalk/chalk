@@ -42,7 +42,8 @@ VARIABLES
     boots,      \* restarts so far
     tokens,     \* id_tokens issued: set of [kid, signer]
     cache,      \* [Rps -> set of <<kid, key>> | NONE]: each RP's JWKS cache
-    checked     \* last verification: [token, usedKey] | NONE
+    checked     \* last verification: [token, usedKey, current] | NONE, where
+                \* current is the key the server was signing with at the time
 
 vars == <<key, encoding, boots, tokens, cache, checked>>
 
@@ -87,10 +88,10 @@ Verify(r, t) ==
            jwks == IF known THEN cache[r] ELSE Published
        IN /\ cache' = [cache EXCEPT ![r] = jwks]
           /\ \/ /\ \E p \in jwks : p[1] = t.kid
-                /\ checked' = [token |-> t,
+                /\ checked' = [token |-> t, current |-> key,
                                usedKey |-> (CHOOSE p \in jwks : p[1] = t.kid)[2]]
              \/ /\ ~\E p \in jwks : p[1] = t.kid
-                /\ checked' = [token |-> t, usedKey |-> NONE]
+                /\ checked' = [token |-> t, current |-> key, usedKey |-> NONE]
     /\ UNCHANGED <<key, encoding, boots, tokens>>
 
 Next ==
@@ -106,10 +107,11 @@ Spec == Init /\ [][Next]_vars
 \* the kid (a token from a retired key, correctly refused).
 NeverWrongKey ==
     checked # NONE => checked.usedKey \in {checked.token.signer, NONE}
-\* A token signed with the current key always verifies at any RP.
+\* A token signed with the key in service always verifies at any RP, whatever
+\* that RP cached from an earlier boot.
 CurrentTokensVerify ==
-    checked # NONE /\ checked.token.signer = key /\ checked.token.kid = Kid(key)
-        => checked.usedKey = key
+    checked # NONE /\ checked.token.signer = checked.current
+        => checked.usedKey = checked.current
 \* What the JWKS publishes is the key the server signs with.
 JwksMatchesSigner == \A p \in Published : p[2] = key
 =============================================================================

@@ -112,9 +112,14 @@ Init ==
     /\ suspendInactive \in BOOLEAN
     /\ roster \in [Users -> RosterRec]
     /\ epoch = 0
-    /\ google \in [Users -> GoogleRec]
-    /\ local \in [Users -> LocalRec]
-    /\ \A u \in Users : Matches(local[u], google[u])
+    \* Any consistent starting point: no account, synced, or suspended.
+    /\ local \in [Users -> {[st |-> "none", ver |-> 0]}
+                            \cup [st : EngineWrites, ver : Vers]]
+    /\ google = [u \in Users |->
+                   [acct |-> CASE local[u].st = "none" -> "absent"
+                               [] local[u].st = "synced" -> "active"
+                               [] OTHER -> "suspended",
+                    ver |-> local[u].ver]]
     /\ dirty = [u \in Users |-> FALSE]
     /\ status = [r \in Runs |-> "idle"]
     /\ phase = [r \in Runs |-> "idle"]
@@ -231,7 +236,7 @@ Work(r, u) ==
                      /\ UNCHANGED <<todo, status, rec>>
                   \/ /\ Finish(r, "failed")
                      /\ UNCHANGED <<google, pend, ops, todo, created, suspended>>
-    /\ UNCHANGED <<provision, suspendInactive, roster, epoch, local, dirty, plan,
+    /\ UNCHANGED <<provision, suspendInactive, roster, epoch, local, dirty, plan, snapVer,
                    snapEpoch, crashed, lastClean>>
 
 Persist(r) ==

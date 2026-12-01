@@ -2,20 +2,22 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
+
 use crate::connectors::SyncPayload;
 use crate::error::{ChalkError, Result};
 
-use super::manifest::Manifest;
+use super::manifest::{Manifest, ProcessingMode};
 use super::rows::{
     AcademicSessionCsvRow, ClassCsvRow, CourseCsvRow, DemographicsCsvRow, EnrollmentCsvRow,
-    OrgCsvRow, UserCsvRow,
+    OrgCsvRow, RowContext, UserCsvRow,
 };
 
 /// Read a complete OneRoster CSV import from the given directory.
 ///
-/// If a manifest.csv is present, only files listed as `bulk` or `delta` are
-/// read. If no manifest is present, all recognized CSV files found in the
-/// directory are read.
+/// If a manifest.csv is present it is authoritative: only files it lists as
+/// `bulk` or `delta` are read, even if it lists none. Without a manifest,
+/// every recognized CSV file found in the directory is read, as bulk.
 pub fn read_oneroster_csv(dir: &Path) -> Result<SyncPayload> {
     if !dir.is_dir() {
         return Err(ChalkError::Io(std::io::Error::new(
@@ -25,69 +27,75 @@ pub fn read_oneroster_csv(dir: &Path) -> Result<SyncPayload> {
     }
 
     let manifest = Manifest::from_dir(dir)?;
-    let has_manifest = !manifest.files.is_empty();
+    let m = &manifest;
 
-    let mut payload = SyncPayload::default();
-
-    if should_read("orgs.csv", has_manifest, &manifest, dir) {
-        payload.orgs = read_csv::<OrgCsvRow>(&dir.join("orgs.csv"))?
-            .into_iter()
-            .map(|row| row.to_model())
-            .collect::<Result<Vec<_>>>()?;
-    }
-
-    if should_read("academicSessions.csv", has_manifest, &manifest, dir) {
-        payload.academic_sessions =
-            read_csv::<AcademicSessionCsvRow>(&dir.join("academicSessions.csv"))?
-                .into_iter()
-                .map(|row| row.to_model())
-                .collect::<Result<Vec<_>>>()?;
-    }
-
-    if should_read("users.csv", has_manifest, &manifest, dir) {
-        payload.users = read_csv::<UserCsvRow>(&dir.join("users.csv"))?
-            .into_iter()
-            .map(|row| row.to_model())
-            .collect::<Result<Vec<_>>>()?;
-    }
-
-    if should_read("courses.csv", has_manifest, &manifest, dir) {
-        payload.courses = read_csv::<CourseCsvRow>(&dir.join("courses.csv"))?
-            .into_iter()
-            .map(|row| row.to_model())
-            .collect::<Result<Vec<_>>>()?;
-    }
-
-    if should_read("classes.csv", has_manifest, &manifest, dir) {
-        payload.classes = read_csv::<ClassCsvRow>(&dir.join("classes.csv"))?
-            .into_iter()
-            .map(|row| row.to_model())
-            .collect::<Result<Vec<_>>>()?;
-    }
-
-    if should_read("enrollments.csv", has_manifest, &manifest, dir) {
-        payload.enrollments = read_csv::<EnrollmentCsvRow>(&dir.join("enrollments.csv"))?
-            .into_iter()
-            .map(|row| row.to_model())
-            .collect::<Result<Vec<_>>>()?;
-    }
-
-    if should_read("demographics.csv", has_manifest, &manifest, dir) {
-        payload.demographics = read_csv::<DemographicsCsvRow>(&dir.join("demographics.csv"))?
-            .into_iter()
-            .map(|row| row.to_model())
-            .collect::<Result<Vec<_>>>()?;
-    }
-
-    Ok(payload)
+    Ok(SyncPayload {
+        orgs: read_file(dir, m, "orgs.csv", OrgCsvRow::to_model)?,
+        academic_sessions: read_file(
+            dir,
+            m,
+            "academicSessions.csv",
+            AcademicSessionCsvRow::to_model,
+        )?,
+        users: read_file(dir, m, "users.csv", UserCsvRow::to_model)?,
+        courses: read_file(dir, m, "courses.csv", CourseCsvRow::to_model)?,
+        classes: read_file(dir, m, "classes.csv", ClassCsvRow::to_model)?,
+        enrollments: read_file(dir, m, "enrollments.csv", EnrollmentCsvRow::to_model)?,
+        demographics: read_file(dir, m, "demographics.csv", DemographicsCsvRow::to_model)?,
+    })
 }
 
-fn should_read(filename: &str, has_manifest: bool, manifest: &Manifest, dir: &Path) -> bool {
-    if has_manifest {
-        manifest.is_file_present(filename)
+/// Whether `filename` is part of the bundle and, if so, the mode its rows are
+/// read in (`None` inside: no manifest, read as bulk).
+pub fn bundle_mode(
+    manifest: &Manifest,
+    dir: &Path,
+    filename: &str,
+) -> Option<Option<ProcessingMode>> {
+    if manifest.present {
+        manifest.mode(filename).filter(|m| m.is_read()).map(Some)
     } else {
-        dir.join(filename).exists()
+        dir.join(filename).exists().then_some(None)
     }
+}
+
+/// The file's modification time: what a blank `dateLastModified` in a bulk
+/// file reads as. Deterministic for an unchanged bundle, unlike "now".
+fn modified_time(path: &Path) -> DateTime<Utc> {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(|_| Utc::now())
+}
+
+/// Read and convert one entity file, or nothing when the bundle omits it.
+/// A row that does not convert fails the read, naming the file and record.
+fn read_file<R, T>(
+    dir: &Path,
+    manifest: &Manifest,
+    filename: &str,
+    convert: fn(&R, &RowContext) -> Result<T>,
+) -> Result<Vec<T>>
+where
+    R: serde::de::DeserializeOwned,
+{
+    let Some(mode) = bundle_mode(manifest, dir, filename) else {
+        return Ok(Vec::new());
+    };
+    let path = dir.join(filename);
+    let ctx = RowContext {
+        mode,
+        default_modified: modified_time(&path),
+    };
+    read_csv::<R>(&path)?
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            convert(row, &ctx).map_err(|e| {
+                ChalkError::Serialization(format!("{filename} record {}: {e}", i + 1))
+            })
+        })
+        .collect()
 }
 
 fn read_csv<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {

@@ -81,6 +81,10 @@ use super::repository::{
     SsoPartnerRepository, SyncRepository, TenantConfigRepo, TicketRepository, UserRepository,
     WebhookDeliveryRepository, WebhookEndpointRepository,
 };
+use super::repository::{
+    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
+};
+use super::escape_like;
 
 use sha2::{Digest, Sha256};
 
@@ -96,6 +100,21 @@ impl SqliteRepository {
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// A transaction that holds SQLite's write lock from its first statement
+    /// (`BEGIN IMMEDIATE`) — the "locked_read" strategy of
+    /// `RepositoryAtomicity.tla`, for an operation that reads a row and then
+    /// writes on the strength of that read.
+    ///
+    /// A plain `BEGIN` is deferred: two such transactions both read, and when
+    /// both then try to write SQLite aborts one with "database is locked"
+    /// rather than let it act on a stale read. Safe, but the loser of an
+    /// ordinary race (two clicks on Commit) got an error instead of its
+    /// answer. Taking the lock first makes the second wait its turn, then
+    /// read the first one's result.
+    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
     async fn row_to_user(&self, row: Option<sqlx::sqlite::SqliteRow>) -> Result<Option<User>> {
@@ -4388,15 +4407,6 @@ impl FilterSql {
     }
 }
 
-/// Escape the LIKE metacharacters so a user typing `50%` searches for the
-/// literal string. Paired with `ESCAPE '\'` at every use site.
-fn escape_like(input: &str) -> String {
-    input
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
 /// Run the `COUNT(*)` and the windowed `SELECT` from one [`FilterSql`].
 ///
 /// `columns`, `table` and `order_by` are literals from this file; `filter`
@@ -4599,12 +4609,13 @@ fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
         f.text_eq("assigned_user_sourced_id", v.clone());
     }
     if let Some(prefix) = &filter.org_unit_path_prefix {
-        // The OU itself plus everything strictly below it. A bare
-        // `LIKE '/Students%'` would also swallow `/StudentsArchive`.
+        // The OU itself plus everything strictly below it, normalised the
+        // same way as the Postgres driver (`ou_prefix_patterns`).
+        let (exact, like) = super::ou_prefix_patterns(prefix);
         let exact_n = f.next_placeholder();
-        f.binds.push(prefix.clone());
+        f.binds.push(exact);
         let like_n = f.next_placeholder();
-        f.binds.push(format!("{}/%", escape_like(prefix)));
+        f.binds.push(like);
         f.conditions.push(format!(
             "(org_unit_path = ?{exact_n} OR org_unit_path LIKE ?{like_n} ESCAPE '\\')"
         ));
@@ -7306,7 +7317,11 @@ impl ChangeSetRepository for SqliteRepository {
         plan_hash: &str,
         expected_item_count: i64,
     ) -> Result<CommitClaim> {
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE, the counterpart of Postgres' FOR UPDATE: a second
+        // claimer waits and then reads `committing`, rather than reading
+        // `planned` alongside the first and being aborted as "database is
+        // locked" when both try to write.
+        let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(
             "SELECT status, plan_hash, expected_item_count FROM change_sets WHERE id = ?1",

@@ -1,11 +1,17 @@
 //! Intermediate CSV row structs for OneRoster 1.1 CSV format.
 //!
-//! These structs match the exact CSV column names from the OneRoster 1.1
-//! specification and handle conversion to/from the domain model types.
+//! Each struct is written with the OneRoster 1.1 CSV column names
+//! (`orgSourcedIds`, `courseSourcedId`, ...) and also reads the shorter names
+//! earlier Chalk exports used (`orgs`, `course`, ...), so both a vendor's
+//! bundle and an old Chalk export import. Every column but `sourcedId` may be
+//! missing from the header; what a missing column means is decided by the
+//! conversion, not by a CSV parse error naming a column the standard does not
+//! have (`children`).
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::manifest::ProcessingMode;
 use crate::error::{ChalkError, Result};
 use crate::models::{
     academic_session::AcademicSession,
@@ -42,8 +48,16 @@ fn bool_to_csv(b: bool) -> String {
     }
 }
 
-fn csv_to_bool(s: &str) -> bool {
-    s.eq_ignore_ascii_case("true")
+/// `true` / `false`, any case. Anything else is an error, not `false`: read
+/// as `false`, an `enabledUser` of `1`, `yes` or blank disables the account.
+fn csv_to_bool(s: &str) -> Result<bool> {
+    match s.trim() {
+        t if t.eq_ignore_ascii_case("true") => Ok(true),
+        t if t.eq_ignore_ascii_case("false") => Ok(false),
+        t => Err(ChalkError::Serialization(format!(
+            "expected true or false, got {t:?}"
+        ))),
+    }
 }
 
 fn opt_bool_to_csv(b: &Option<bool>) -> String {
@@ -53,11 +67,11 @@ fn opt_bool_to_csv(b: &Option<bool>) -> String {
     }
 }
 
-fn csv_to_opt_bool(s: &str) -> Option<bool> {
-    if s.is_empty() {
-        None
+fn csv_to_opt_bool(s: &str) -> Result<Option<bool>> {
+    if s.trim().is_empty() {
+        Ok(None)
     } else {
-        Some(csv_to_bool(s))
+        csv_to_bool(s).map(Some)
     }
 }
 
@@ -110,6 +124,69 @@ fn csv_to_status(s: &str) -> Result<Status> {
     }
 }
 
+/// Whether rows of a file in this mode must populate `status` and
+/// `dateLastModified`. OneRoster 1.1: a delta file says what changed and
+/// when; a bulk file is a complete snapshot and may leave both blank. A
+/// bundle without a manifest is read as bulk.
+pub fn requires_row_meta(mode: Option<ProcessingMode>) -> bool {
+    mode == Some(ProcessingMode::Delta)
+}
+
+/// What a row is read against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowContext {
+    /// The file's manifest mode; `None` when the bundle has no manifest.
+    pub mode: Option<ProcessingMode>,
+    /// Stands in for a blank `dateLastModified` where that is allowed. The
+    /// reader passes the file's modification time, so reading the same
+    /// bundle twice yields the same records.
+    pub default_modified: DateTime<Utc>,
+}
+
+impl RowContext {
+    /// A bulk file whose blank `dateLastModified` reads as `default_modified`.
+    pub fn bulk(default_modified: DateTime<Utc>) -> Self {
+        Self {
+            mode: Some(ProcessingMode::Bulk),
+            default_modified,
+        }
+    }
+
+    fn meta_missing(&self, column: &str) -> ChalkError {
+        ChalkError::Serialization(format!("{column} is required in a delta file"))
+    }
+
+    /// A blank status in a bulk file means the record is active.
+    fn status(&self, s: &str) -> Result<Status> {
+        if !s.trim().is_empty() {
+            return csv_to_status(s.trim());
+        }
+        if requires_row_meta(self.mode) {
+            return Err(self.meta_missing("status"));
+        }
+        Ok(Status::Active)
+    }
+
+    fn date_last_modified(&self, s: &str) -> Result<DateTime<Utc>> {
+        if !s.trim().is_empty() {
+            return csv_to_datetime(s.trim());
+        }
+        if requires_row_meta(self.mode) {
+            return Err(self.meta_missing("dateLastModified"));
+        }
+        Ok(self.default_modified)
+    }
+}
+
+/// `sourcedId` is the one column a row cannot do without.
+fn required_id(s: &str) -> Result<String> {
+    let id = s.trim();
+    if id.is_empty() {
+        return Err(ChalkError::Serialization("sourcedId is blank".to_string()));
+    }
+    Ok(id.to_string())
+}
+
 fn user_ids_to_csv(ids: &[UserIdentifier]) -> String {
     ids.iter()
         .map(|uid| format!("{}:{}", uid.type_, uid.identifier))
@@ -135,7 +212,8 @@ fn csv_to_user_ids(s: &str) -> Vec<UserIdentifier> {
 // OrgCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OrgCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
@@ -146,6 +224,7 @@ pub struct OrgCsvRow {
     #[serde(rename = "type")]
     pub org_type: String,
     pub identifier: String,
+    #[serde(rename = "parentSourcedId", alias = "parent")]
     pub parent: String,
     pub children: String,
 }
@@ -168,16 +247,16 @@ impl OrgCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<Org> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<Org> {
         let org_type: OrgType =
             serde_json::from_value(serde_json::Value::String(self.org_type.clone())).map_err(
                 |e| ChalkError::Serialization(format!("invalid org type '{}': {e}", self.org_type)),
             )?;
 
         Ok(Org {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             name: self.name.clone(),
             org_type,
@@ -200,7 +279,8 @@ impl OrgCsvRow {
 // AcademicSessionCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AcademicSessionCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
@@ -214,8 +294,9 @@ pub struct AcademicSessionCsvRow {
     pub end_date: String,
     #[serde(rename = "type")]
     pub session_type: String,
+    #[serde(rename = "parentSourcedId", alias = "parent")]
     pub parent: String,
-    #[serde(rename = "schoolYear")]
+    #[serde(rename = "schoolYearSourcedId", alias = "schoolYear")]
     pub school_year: String,
     pub children: String,
 }
@@ -240,7 +321,7 @@ impl AcademicSessionCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<AcademicSession> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<AcademicSession> {
         let session_type: SessionType = serde_json::from_value(serde_json::Value::String(
             self.session_type.clone(),
         ))
@@ -249,9 +330,9 @@ impl AcademicSessionCsvRow {
         })?;
 
         Ok(AcademicSession {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             title: self.title.clone(),
             start_date: csv_to_date(&self.start_date)?,
@@ -272,7 +353,8 @@ impl AcademicSessionCsvRow {
 // UserCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UserCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
@@ -295,7 +377,9 @@ pub struct UserCsvRow {
     pub email: String,
     pub sms: String,
     pub phone: String,
+    #[serde(rename = "agentSourcedIds", alias = "agents")]
     pub agents: String,
+    #[serde(rename = "orgSourcedIds", alias = "orgs")]
     pub orgs: String,
     pub grades: String,
 }
@@ -327,20 +411,21 @@ impl UserCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<User> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<User> {
         let role: RoleType = serde_json::from_value(serde_json::Value::String(self.role.clone()))
             .map_err(|e| {
             ChalkError::Serialization(format!("invalid role '{}': {e}", self.role))
         })?;
 
         Ok(User {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             username: self.username.clone(),
             user_ids: csv_to_user_ids(&self.user_ids),
-            enabled_user: csv_to_bool(&self.enabled_user),
+            enabled_user: csv_to_bool(&self.enabled_user)
+                .map_err(|e| ChalkError::Serialization(format!("enabledUser: {e}")))?,
             given_name: self.given_name.clone(),
             family_name: self.family_name.clone(),
             middle_name: if self.middle_name.is_empty() {
@@ -380,7 +465,8 @@ impl UserCsvRow {
 // CourseCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CourseCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
@@ -394,6 +480,7 @@ pub struct CourseCsvRow {
     pub course_code: String,
     pub grades: String,
     pub subjects: String,
+    #[serde(rename = "orgSourcedId", alias = "org")]
     pub org: String,
 }
 
@@ -412,11 +499,11 @@ impl CourseCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<Course> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<Course> {
         Ok(Course {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             title: self.title.clone(),
             school_year: if self.school_year.is_empty() {
@@ -440,7 +527,8 @@ impl CourseCsvRow {
 // ClassCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClassCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
@@ -455,8 +543,11 @@ pub struct ClassCsvRow {
     pub location: String,
     pub grades: String,
     pub subjects: String,
+    #[serde(rename = "courseSourcedId", alias = "course")]
     pub course: String,
+    #[serde(rename = "schoolSourcedId", alias = "school")]
     pub school: String,
+    #[serde(rename = "termSourcedIds", alias = "terms")]
     pub terms: String,
     pub periods: String,
 }
@@ -484,7 +575,7 @@ impl ClassCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<Class> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<Class> {
         let class_type: ClassType = serde_json::from_value(serde_json::Value::String(
             self.class_type.clone(),
         ))
@@ -493,9 +584,9 @@ impl ClassCsvRow {
         })?;
 
         Ok(Class {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             title: self.title.clone(),
             class_code: if self.class_code.is_empty() {
@@ -523,15 +614,19 @@ impl ClassCsvRow {
 // EnrollmentCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnrollmentCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
     pub status: String,
     #[serde(rename = "dateLastModified")]
     pub date_last_modified: String,
+    #[serde(rename = "userSourcedId", alias = "user")]
     pub user: String,
+    #[serde(rename = "classSourcedId", alias = "class")]
     pub class: String,
+    #[serde(rename = "schoolSourcedId", alias = "school")]
     pub school: String,
     pub role: String,
     pub primary: String,
@@ -561,22 +656,22 @@ impl EnrollmentCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<Enrollment> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<Enrollment> {
         let role: EnrollmentRole =
             serde_json::from_value(serde_json::Value::String(self.role.clone())).map_err(|e| {
                 ChalkError::Serialization(format!("invalid enrollment role '{}': {e}", self.role))
             })?;
 
         Ok(Enrollment {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             user: self.user.clone(),
             class: self.class.clone(),
             school: self.school.clone(),
             role,
-            primary: csv_to_opt_bool(&self.primary),
+            primary: csv_to_opt_bool(&self.primary)?,
             begin_date: csv_to_opt_date(&self.begin_date)?,
             end_date: csv_to_opt_date(&self.end_date)?,
         })
@@ -587,7 +682,8 @@ impl EnrollmentCsvRow {
 // DemographicsCsvRow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DemographicsCsvRow {
     #[serde(rename = "sourcedId")]
     pub sourced_id: String,
@@ -665,7 +761,7 @@ impl DemographicsCsvRow {
         }
     }
 
-    pub fn to_model(&self) -> Result<Demographics> {
+    pub fn to_model(&self, ctx: &RowContext) -> Result<Demographics> {
         let sex = if self.sex.is_empty() {
             None
         } else {
@@ -677,25 +773,19 @@ impl DemographicsCsvRow {
         };
 
         Ok(Demographics {
-            sourced_id: self.sourced_id.clone(),
-            status: csv_to_status(&self.status)?,
-            date_last_modified: csv_to_datetime(&self.date_last_modified)?,
+            sourced_id: required_id(&self.sourced_id)?,
+            status: ctx.status(&self.status)?,
+            date_last_modified: ctx.date_last_modified(&self.date_last_modified)?,
             metadata: None,
             birth_date: csv_to_opt_date(&self.birth_date)?,
             sex,
-            american_indian_or_alaska_native: csv_to_opt_bool(
-                &self.american_indian_or_alaska_native,
-            ),
-            asian: csv_to_opt_bool(&self.asian),
-            black_or_african_american: csv_to_opt_bool(&self.black_or_african_american),
-            native_hawaiian_or_other_pacific_islander: csv_to_opt_bool(
-                &self.native_hawaiian_or_other_pacific_islander,
-            ),
-            white: csv_to_opt_bool(&self.white),
-            demographic_race_two_or_more_races: csv_to_opt_bool(
-                &self.demographic_race_two_or_more_races,
-            ),
-            hispanic_or_latino_ethnicity: csv_to_opt_bool(&self.hispanic_or_latino_ethnicity),
+            american_indian_or_alaska_native: csv_to_opt_bool(&self.american_indian_or_alaska_native)?,
+            asian: csv_to_opt_bool(&self.asian)?,
+            black_or_african_american: csv_to_opt_bool(&self.black_or_african_american)?,
+            native_hawaiian_or_other_pacific_islander: csv_to_opt_bool(&self.native_hawaiian_or_other_pacific_islander)?,
+            white: csv_to_opt_bool(&self.white)?,
+            demographic_race_two_or_more_races: csv_to_opt_bool(&self.demographic_race_two_or_more_races)?,
+            hispanic_or_latino_ethnicity: csv_to_opt_bool(&self.hispanic_or_latino_ethnicity)?,
             country_of_birth_code: if self.country_of_birth_code.is_empty() {
                 None
             } else {
@@ -727,6 +817,10 @@ mod tests {
 
     fn sample_datetime() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap()
+    }
+
+    fn ctx() -> RowContext {
+        RowContext::bulk(sample_datetime())
     }
 
     // -- Helper tests --
@@ -773,10 +867,13 @@ mod tests {
     fn test_bool_round_trip() {
         assert_eq!(bool_to_csv(true), "true");
         assert_eq!(bool_to_csv(false), "false");
-        assert!(csv_to_bool("true"));
-        assert!(csv_to_bool("TRUE"));
-        assert!(!csv_to_bool("false"));
-        assert!(!csv_to_bool(""));
+        assert!(csv_to_bool("true").unwrap());
+        assert!(csv_to_bool("TRUE").unwrap());
+        assert!(!csv_to_bool("false").unwrap());
+        // Regression: anything else used to read as `false` (account disabled).
+        assert!(csv_to_bool("").is_err());
+        assert!(csv_to_bool("1").is_err());
+        assert!(csv_to_bool("yes").is_err());
     }
 
     #[test]
@@ -784,9 +881,10 @@ mod tests {
         assert_eq!(opt_bool_to_csv(&Some(true)), "true");
         assert_eq!(opt_bool_to_csv(&Some(false)), "false");
         assert_eq!(opt_bool_to_csv(&None), "");
-        assert_eq!(csv_to_opt_bool("true"), Some(true));
-        assert_eq!(csv_to_opt_bool("false"), Some(false));
-        assert_eq!(csv_to_opt_bool(""), None);
+        assert_eq!(csv_to_opt_bool("true").unwrap(), Some(true));
+        assert_eq!(csv_to_opt_bool("false").unwrap(), Some(false));
+        assert_eq!(csv_to_opt_bool("").unwrap(), None);
+        assert!(csv_to_opt_bool("Y").is_err());
     }
 
     #[test]
@@ -865,7 +963,7 @@ mod tests {
             children: vec!["org-002".to_string(), "org-003".to_string()],
         };
         let row = OrgCsvRow::from_model(&org);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, org);
     }
 
@@ -897,7 +995,7 @@ mod tests {
             grades: vec!["09".to_string()],
         };
         let row = UserCsvRow::from_model(&user);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, user);
     }
 
@@ -918,7 +1016,7 @@ mod tests {
             org: "org-001".to_string(),
         };
         let row = CourseCsvRow::from_model(&course);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, course);
     }
 
@@ -943,7 +1041,7 @@ mod tests {
             periods: vec!["1".to_string()],
         };
         let row = ClassCsvRow::from_model(&class);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, class);
     }
 
@@ -965,7 +1063,7 @@ mod tests {
             end_date: Some(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap()),
         };
         let row = EnrollmentCsvRow::from_model(&enrollment);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, enrollment);
     }
 
@@ -988,7 +1086,7 @@ mod tests {
         assert_eq!(row.primary, "");
         assert_eq!(row.begin_date, "");
         assert_eq!(row.end_date, "");
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, enrollment);
     }
 
@@ -1016,7 +1114,7 @@ mod tests {
             public_school_residence_status: None,
         };
         let row = DemographicsCsvRow::from_model(&demo);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, demo);
     }
 
@@ -1044,7 +1142,7 @@ mod tests {
         let row = DemographicsCsvRow::from_model(&demo);
         assert_eq!(row.birth_date, "");
         assert_eq!(row.sex, "");
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, demo);
     }
 
@@ -1066,7 +1164,7 @@ mod tests {
             children: vec!["gp-001".to_string(), "gp-002".to_string()],
         };
         let row = AcademicSessionCsvRow::from_model(&session);
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, session);
     }
 
@@ -1087,7 +1185,7 @@ mod tests {
         };
         let row = AcademicSessionCsvRow::from_model(&session);
         assert_eq!(row.session_type, "gradingPeriod");
-        let back = row.to_model().unwrap();
+        let back = row.to_model(&ctx()).unwrap();
         assert_eq!(back, session);
     }
 
@@ -1106,5 +1204,122 @@ mod tests {
     #[test]
     fn test_invalid_date_returns_error() {
         assert!(csv_to_date("not-a-date").is_err());
+    }
+
+    // -- Processing modes and blank metadata (OneRosterCsvBundle) --
+
+    fn bare_org_row(status: &str, modified: &str) -> OrgCsvRow {
+        OrgCsvRow {
+            sourced_id: "org-1".into(),
+            status: status.into(),
+            date_last_modified: modified.into(),
+            name: "School".into(),
+            org_type: "school".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Regression: OneRoster 1.1 lets a bulk file leave status and
+    /// dateLastModified blank; every such vendor bundle failed to import.
+    #[test]
+    fn a_bulk_row_may_leave_status_and_date_blank() {
+        let org = bare_org_row("", "").to_model(&ctx()).unwrap();
+        assert_eq!(org.status, Status::Active);
+        assert_eq!(org.date_last_modified, sample_datetime());
+        let unlisted = RowContext {
+            mode: None,
+            default_modified: sample_datetime(),
+        };
+        assert!(bare_org_row("", "").to_model(&unlisted).is_ok());
+    }
+
+    #[test]
+    fn a_delta_row_must_say_what_changed_and_when() {
+        let delta = RowContext {
+            mode: Some(ProcessingMode::Delta),
+            default_modified: sample_datetime(),
+        };
+        let err = bare_org_row("", "2025-01-15T12:00:00Z")
+            .to_model(&delta)
+            .unwrap_err();
+        assert!(err.to_string().contains("status"), "{err}");
+        let err = bare_org_row("tobedeleted", "").to_model(&delta).unwrap_err();
+        assert!(err.to_string().contains("dateLastModified"), "{err}");
+        let org = bare_org_row("tobedeleted", "2025-01-15T12:00:00Z")
+            .to_model(&delta)
+            .unwrap();
+        assert_eq!(org.status, Status::ToBeDeleted);
+    }
+
+    #[test]
+    fn a_blank_sourced_id_is_refused() {
+        let mut row = bare_org_row("active", "");
+        row.sourced_id = "  ".into();
+        assert!(row.to_model(&ctx()).is_err());
+    }
+
+    /// Regression: a OneRoster 1.1 header (orgSourcedIds, courseSourcedId,
+    /// parentSourcedId, no `children`) failed with "missing field", so no
+    /// vendor, Clever or ClassLink bundle could be imported.
+    #[test]
+    fn standard_oneroster_headers_parse() {
+        let users = "sourcedId,status,dateLastModified,enabledUser,orgSourcedIds,role,username,userIds,givenName,familyName,middleName,identifier,email,sms,phone,agentSourcedIds,grades,password\n\
+                     u1,,,true,\"s1,s2\",student,jdoe,,Jo,Doe,,,jo@x.org,,,p1,09,\n";
+        let mut rdr = csv::Reader::from_reader(users.as_bytes());
+        let row: UserCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let user = row.to_model(&ctx()).unwrap();
+        assert_eq!(user.orgs, vec!["s1", "s2"]);
+        assert_eq!(user.agents, vec!["p1"]);
+
+        let orgs = "sourcedId,status,dateLastModified,name,type,identifier,parentSourcedId\n\
+                    s1,,,School,school,,d1\n";
+        let mut rdr = csv::Reader::from_reader(orgs.as_bytes());
+        let row: OrgCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let org = row.to_model(&ctx()).unwrap();
+        assert_eq!(org.parent.as_deref(), Some("d1"));
+        assert!(org.children.is_empty());
+
+        let classes = "sourcedId,status,dateLastModified,title,grades,courseSourcedId,classCode,classType,location,schoolSourcedId,termSourcedIds,subjects,subjectCodes,periods\n\
+                       c1,,,Algebra,09,k1,,scheduled,,s1,\"t1,t2\",,,1\n";
+        let mut rdr = csv::Reader::from_reader(classes.as_bytes());
+        let row: ClassCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let class = row.to_model(&ctx()).unwrap();
+        assert_eq!((class.course.as_str(), class.school.as_str()), ("k1", "s1"));
+        assert_eq!(class.terms, vec!["t1", "t2"]);
+
+        let enr = "sourcedId,status,dateLastModified,classSourcedId,schoolSourcedId,userSourcedId,role,primary,beginDate,endDate\n\
+                   e1,,,c1,s1,u1,student,false,,\n";
+        let mut rdr = csv::Reader::from_reader(enr.as_bytes());
+        let row: EnrollmentCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let e = row.to_model(&ctx()).unwrap();
+        assert_eq!((e.user.as_str(), e.class.as_str()), ("u1", "c1"));
+        assert_eq!(e.primary, Some(false));
+
+        let courses = "sourcedId,status,dateLastModified,schoolYearSourcedId,title,courseCode,grades,orgSourcedId,subjects,subjectCodes\n\
+                       k1,,,sy1,Algebra,,,s1,,\n";
+        let mut rdr = csv::Reader::from_reader(courses.as_bytes());
+        let row: CourseCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let k = row.to_model(&ctx()).unwrap();
+        assert_eq!((k.org.as_str(), k.school_year.as_deref()), ("s1", Some("sy1")));
+    }
+
+    #[test]
+    fn legacy_chalk_headers_still_parse() {
+        let orgs = "sourcedId,status,dateLastModified,name,type,identifier,parent,children\n\
+                    s1,active,2025-01-15T12:00:00+00:00,School,school,,d1,c1\n";
+        let mut rdr = csv::Reader::from_reader(orgs.as_bytes());
+        let row: OrgCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let org = row.to_model(&ctx()).unwrap();
+        assert_eq!(org.parent.as_deref(), Some("d1"));
+        assert_eq!(org.children, vec!["c1"]);
+    }
+
+    #[test]
+    fn an_unreadable_enabled_user_is_an_error_not_a_disabled_account() {
+        let users = "sourcedId,enabledUser,role,username,givenName,familyName\nu1,1,student,j,J,D\n";
+        let mut rdr = csv::Reader::from_reader(users.as_bytes());
+        let row: UserCsvRow = rdr.deserialize().next().unwrap().unwrap();
+        let err = row.to_model(&ctx()).unwrap_err();
+        assert!(err.to_string().contains("enabledUser"), "{err}");
     }
 }

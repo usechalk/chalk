@@ -417,7 +417,7 @@ def scan(toks, base_scope):
 
 # Askama templates are compiled into the module that names them, so a
 # `{{ crate::x::y() }}` inside one is a reference from that module.
-TEMPLATE_CODE = re.compile(r"\{\{(.*?)\}\}|\{%-?(.*?)-?%\}", re.S)
+TEMPLATE_CODE = re.compile(r"\{\{[-+~]?(.*?)[-+~]?\}\}|\{%[-+~]?(.*?)[-+~]?%\}", re.S)
 TEMPLATE_COMMENT = re.compile(r"\{#.*?#\}", re.S)
 TEMPLATE_LINK = re.compile(r'^\s*(?:extends|include|import)\s+"([^"]+)"')
 
@@ -655,9 +655,10 @@ def validate_schema(value, schema, root=None, where="$"):
         types = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
         if not any(JSON_TYPES[t](value) for t in types):
             return errs + [f"{where}: expected {'/'.join(types)}, got {type(value).__name__}"]
-    if "const" in schema and value != schema["const"]:
+    same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)  # true is not 1
+    if "const" in schema and not same(value, schema["const"]):
         errs.append(f"{where}: must be {json.dumps(schema['const'])}")
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(same(value, e) for e in schema["enum"]):
         errs.append(f"{where}: must be one of {schema['enum']}")
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0):

@@ -19,10 +19,12 @@
 (* `committing`, a device can be deleted under a plan, and the CLI re-arms *)
 (* while a commit may still be live.                                       *)
 (*                                                                         *)
-(* Abstractions: two sets, three items (a local and a Google item in S1,  *)
-(* a local item in S2). Time is one flag per set: is the claim still      *)
-(* inside the liveness window. `writes` counts effects that reached the   *)
-(* asset or Google (an indeterminate outcome counts: it may have landed). *)
+(* Abstractions: S1 holds a local and a Google item and runs the whole    *)
+(* lifecycle. S2 is an already-committed set whose one item was applied: *)
+(* the target a form naming the wrong item id could overwrite. Time is    *)
+(* one flag per set: is the claim still inside the liveness window.       *)
+(* `writes` counts effects that reached the asset or Google (an           *)
+(* indeterminate outcome counts: it may have landed).                     *)
 (*                                                                         *)
 (* Properties: at most one live committer per set; a confirmed-applied     *)
 (* item never changes again; a local item is written at most once; a      *)
@@ -110,16 +112,17 @@ TypeOK ==
     /\ jobRunning \in [Workers -> BOOLEAN]
     /\ crashes \in 0..MaxCrashes
 
-\* plan_change: one set per plan, every item pending.
+\* plan_change: S1 is a fresh plan, every item pending. S2 was planned,
+\* committed and applied earlier.
 Init ==
-    /\ set = [s \in Sets |-> "planned"]
-    /\ item = [i \in Items |-> "pending"]
-    /\ writes = [i \in Items |-> 0]
-    /\ confirmed = [i \in Items |-> FALSE]
+    /\ set = [s \in Sets |-> IF s = S2 THEN "committed" ELSE "planned"]
+    /\ item = [i \in Items |-> IF i = LocalB THEN "applied" ELSE "pending"]
+    /\ writes = [i \in Items |-> IF i = LocalB THEN 1 ELSE 0]
+    /\ confirmed = [i \in Items |-> i = LocalB]
     /\ wroteStruck = FALSE
     /\ assetGone = [i \in Items |-> FALSE]
     /\ claimFresh = [s \in Sets |-> FALSE]
-    /\ claimedOnce = [s \in Sets |-> FALSE]
+    /\ claimedOnce = [s \in Sets |-> s = S2]
     /\ queued = [s \in Sets |-> 0]
     /\ wpc = [w \in Workers |-> "idle"]
     /\ wset = [w \in Workers |-> NoSet]

@@ -1,6 +1,123 @@
 //! Password generation for Active Directory accounts.
 
+use chalk_core::config::AdPasswordConfig;
+use chalk_core::error::{ChalkError, Result};
+use rand::seq::SliceRandom;
 use rand::RngExt;
+
+/// Every placeholder [`generate_password`] fills in.
+pub const PLACEHOLDERS: [&str; 6] = [
+    "firstName",
+    "lastName",
+    "birthYear",
+    "grade",
+    "random4",
+    "random6",
+];
+
+/// The random-digit placeholders and how many digits each stands for.
+pub const RANDOM_DIGITS: [(&str, usize); 2] = [("random4", 4), ("random6", 6)];
+
+/// The length of the random password used when no pattern is configured.
+pub const DEFAULT_RANDOM_LENGTH: usize = 16;
+
+/// Character classes a random password draws from. A password of at least
+/// this many characters contains one of each, so it satisfies AD's default
+/// complexity rule (three of four classes) every time rather than ~99% of
+/// the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharClass {
+    Upper,
+    Lower,
+    Digit,
+    Symbol,
+}
+
+impl CharClass {
+    pub const ALL: [CharClass; 4] = [
+        CharClass::Upper,
+        CharClass::Lower,
+        CharClass::Digit,
+        CharClass::Symbol,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CharClass::Upper => "upper",
+            CharClass::Lower => "lower",
+            CharClass::Digit => "digit",
+            CharClass::Symbol => "symbol",
+        }
+    }
+
+    fn charset(&self) -> &'static [u8] {
+        match self {
+            CharClass::Upper => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            CharClass::Lower => b"abcdefghijklmnopqrstuvwxyz",
+            CharClass::Digit => b"0123456789",
+            CharClass::Symbol => b"!@#$%&*",
+        }
+    }
+
+    pub fn of(c: char) -> Option<CharClass> {
+        CharClass::ALL
+            .into_iter()
+            .find(|class| c.is_ascii() && class.charset().contains(&(c as u8)))
+    }
+}
+
+/// Refuse a pattern with a placeholder this resolver does not know. An
+/// unknown placeholder used to be left in the password literally, so a typo
+/// such as `{lastname}` gave every account the same guessable prefix; the
+/// run now fails before it touches the directory, naming the placeholder.
+pub fn validate_pattern(pattern: &str) -> Result<()> {
+    let mut rest = pattern;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            return Err(ChalkError::Config(format!(
+                "AD password pattern has an unclosed placeholder: {pattern}"
+            )));
+        };
+        let name = &after[..end];
+        if !PLACEHOLDERS.contains(&name) {
+            return Err(ChalkError::Config(format!(
+                "AD password pattern uses unknown placeholder {{{name}}}; supported: {}",
+                PLACEHOLDERS
+                    .iter()
+                    .map(|p| format!("{{{p}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
+/// The initial password for a new account: the configured pattern padded
+/// with random characters up to `min_length` CHARACTERS (not UTF-8 bytes:
+/// counting bytes left a name like "José" short of the minimum), or a
+/// random password when no pattern is configured.
+pub fn policy_password(
+    given_name: &str,
+    family_name: &str,
+    birth_year: Option<&str>,
+    grade: Option<&str>,
+    config: Option<&AdPasswordConfig>,
+) -> String {
+    let Some(config) = config else {
+        return generate_random_password(DEFAULT_RANDOM_LENGTH);
+    };
+    let pw = generate_password(given_name, family_name, birth_year, grade, &config.pattern);
+    let chars = pw.chars().count();
+    if chars < config.min_length {
+        let extra = generate_random_password(config.min_length - chars);
+        format!("{pw}{extra}")
+    } else {
+        pw
+    }
+}
 
 /// Generate a password from a template pattern.
 ///
@@ -25,28 +142,36 @@ pub fn generate_password(
     result = result.replace("{grade}", grade.unwrap_or(""));
 
     // Replace random digit placeholders
-    if result.contains("{random4}") {
-        let digits = random_digits(4);
-        result = result.replace("{random4}", &digits);
-    }
-    if result.contains("{random6}") {
-        let digits = random_digits(6);
-        result = result.replace("{random6}", &digits);
+    for (name, count) in RANDOM_DIGITS {
+        let token = format!("{{{name}}}");
+        if result.contains(&token) {
+            result = result.replace(&token, &random_digits(count));
+        }
     }
 
     result
 }
 
-/// Generate a random password of the given length using alphanumeric chars + symbols.
+/// Generate a random password of the given length using alphanumeric chars
+/// + symbols, with at least one character of every [`CharClass`] when the
+/// length allows (one of each first, the rest from the whole charset, then
+/// shuffled).
 pub fn generate_random_password(length: usize) -> String {
     const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%&*";
     let mut rng = rand::rng();
-    (0..length)
-        .map(|_| {
-            let idx = rng.random_range(0..CHARSET.len());
-            CHARSET[idx] as char
+    let mut chars: Vec<u8> = CharClass::ALL
+        .iter()
+        .take(length)
+        .map(|class| {
+            let set = class.charset();
+            set[rng.random_range(0..set.len())]
         })
-        .collect()
+        .collect();
+    while chars.len() < length {
+        chars.push(CHARSET[rng.random_range(0..CHARSET.len())]);
+    }
+    chars.shuffle(&mut rng);
+    chars.into_iter().map(char::from).collect()
 }
 
 /// Generate a string of random digits.
@@ -140,6 +265,74 @@ mod tests {
         let first = pw.chars().next().unwrap();
         // Extremely unlikely all 20 chars are the same
         assert!(pw.chars().any(|c| c != first));
+    }
+
+    /// Regression: random passwords could miss whole character classes
+    /// (about 1 in 90 of the 16-character ones had no digit and no symbol)
+    /// and fail AD's complexity rule on create.
+    #[test]
+    fn a_random_password_has_every_class() {
+        for _ in 0..500 {
+            let pw = generate_random_password(4);
+            for class in CharClass::ALL {
+                assert!(
+                    pw.chars().any(|c| CharClass::of(c) == Some(class)),
+                    "{pw} lacks {class:?}"
+                );
+            }
+        }
+        assert_eq!(generate_random_password(2).len(), 2);
+        assert_eq!(generate_random_password(0), "");
+    }
+
+    /// Regression: padding counted UTF-8 bytes, so a multi-byte name left
+    /// the password short of the minimum length in characters.
+    #[test]
+    fn padding_counts_characters_not_bytes() {
+        let config = AdPasswordConfig {
+            pattern: "{firstName}{lastName}".into(),
+            min_length: 12,
+        };
+        let pw = policy_password("José", "Núñez", None, None, Some(&config));
+        assert!(pw.starts_with("JoséNúñez"));
+        assert_eq!(pw.chars().count(), 12);
+        let long = policy_password("Bartholomew", "Featherstonehaugh", None, None, Some(&config));
+        assert_eq!(long, "BartholomewFeatherstonehaugh", "never truncated");
+        assert_eq!(policy_password("A", "B", None, None, None).len(), DEFAULT_RANDOM_LENGTH);
+    }
+
+    /// Regression: an unknown placeholder stayed in the password literally.
+    #[test]
+    fn an_unknown_placeholder_is_refused() {
+        assert!(validate_pattern("{lastName}{birthYear}!").is_ok());
+        assert!(validate_pattern("Welcome-{random6}").is_ok());
+        assert!(validate_pattern("no placeholders").is_ok());
+        let err = validate_pattern("{lastname}{random4}").unwrap_err().to_string();
+        assert!(err.contains("{lastname}"), "{err}");
+        assert!(validate_pattern("{lastName").is_err());
+    }
+
+    /// The resolver agrees with PasswordPatternResolution's literals.
+    #[test]
+    fn conforms_to_tla_password_pattern_resolution() {
+        let spec = chalk_formal::Spec::load("PasswordPatternResolution");
+        spec.assert_strings("AdPlaceholders", PLACEHOLDERS);
+        spec.assert_mapping(
+            "RandomDigits",
+            RANDOM_DIGITS,
+            |(name, _)| *name,
+            |(_, n)| *n as i64,
+        );
+        spec.assert_int("DefaultRandomLength", DEFAULT_RANDOM_LENGTH as i64);
+        let default_min = serde_json::from_str::<AdPasswordConfig>(r#"{"pattern":"x"}"#)
+            .unwrap()
+            .min_length;
+        spec.assert_int("DefaultMinLength", default_min as i64);
+        spec.assert_strings("RandomClasses", CharClass::ALL.map(|c| c.as_str()));
+        for (name, digits) in RANDOM_DIGITS {
+            let pw = generate_password("", "", None, None, &format!("{{{name}}}"));
+            assert_eq!(pw.len(), digits);
+        }
     }
 
     #[test]
