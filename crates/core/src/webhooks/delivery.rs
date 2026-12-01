@@ -1489,7 +1489,7 @@ mod tests {
         WebhookConfig {
             name: name.to_string(),
             url: "https://hook.example.com/in".to_string(),
-            secret: "s3cret".to_string(),
+            secret: "toml-secret".to_string(),
             security: WebhookSecurityMode::SignOnly,
             mode: WebhookMode::Batched,
             enabled: true,
