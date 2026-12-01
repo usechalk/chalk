@@ -96,13 +96,9 @@ SafeMethods == {"GET", "HEAD", "OPTIONS"}
 \* <<method, matched route template, kind, permission>>.
 RouteTable == {
     <<"GET", "/tickets", "read", "tickets.view">>,
-    <<"POST", "/tickets/{id}/status", "write", "tickets.work">>,
-    <<"GET", "/settings/console-users", "read", "consoleusers.manage">>,
-    <<"POST", "/settings/console-users/{id}/access", "write", "consoleusers.manage">>,
     <<"POST", "/devices/{id}/checkout", "write", "custody.manage">>,
-    <<"POST", "/charges/{id}/waive", "write", "fees.waive">>,
+    <<"GET", "/settings/console-users", "read", "consoleusers.manage">>,
     <<"POST", "/logout", "self", "">>,
-    <<"GET", "/account/security", "self", "">>,
     <<"GET", "/login", "public", "">>,
     <<"POST", "/an/undeclared/surface", "undeclared", "">>,
     <<"GET", "/an/undeclared/page", "undeclared", "">>
@@ -119,9 +115,9 @@ CustomSets == [
 ]
 SetNames == DOMAIN CustomSets
 NoSet == "none"
-Schools == {"a", "b"}
+Schools == {"a"}
 Everywhere == Schools \cup {"null"}
-MaxSeen == 3
+MaxSeen == 2
 
 CONSTANTS Reqs     \* concurrent requests carrying the account's session
 

@@ -95,9 +95,30 @@ impl AssetForm {
         if AssetStatus::parse(self.status.trim()).is_err() {
             return Err(format!("{:?} is not a device status.", self.status));
         }
+        // An unreadable date must be refused, not read as "no date": on an
+        // edit that would silently clear the stored purchase or warranty date.
+        for (label, raw) in [
+            ("purchase date", &self.purchase_date),
+            ("warranty date", &self.warranty_expires),
+        ] {
+            if !raw.trim().is_empty() && parse_date(raw).is_none() {
+                return Err(format!("{raw:?} is not a {label} — use YYYY-MM-DD."));
+            }
+        }
         Ok(())
     }
 }
+
+/// The site-boundary check for a write that places a device at `school`
+/// (GP-2). Creating a device, or moving one, into a school outside the
+/// principal's scope would hand it to a building they cannot see; the
+/// unassigned pool (no school) needs its own grant, as everywhere else.
+fn may_place_at(principal: &crate::authz::Principal, school: Option<&str>) -> bool {
+    principal.permits_school(school)
+}
+
+/// The refusal for [`may_place_at`].
+const OUT_OF_SCOPE: &str = "You can only place devices at schools you have access to.";
 
 fn opt(value: &str) -> Option<String> {
     let t = value.trim();
@@ -321,6 +342,7 @@ pub async fn edit_form(
 pub async fn create(
     State(state): State<Arc<AppState>>,
     axum::Extension(actor): axum::Extension<Actor>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     axum::Form(form): axum::Form<AssetForm>,
 ) -> Response {
     let Some(assets) = state.assets.clone() else {
@@ -328,6 +350,9 @@ pub async fn create(
     };
     if let Err(message) = form.validate() {
         return back(NEW_PATH, &message);
+    }
+    if !may_place_at(&principal, opt(&form.school).as_deref()) {
+        return back(NEW_PATH, OUT_OF_SCOPE);
     }
 
     // D8: the hosted free tier covers Chromebooks only, and this is the single
@@ -382,7 +407,7 @@ pub async fn create(
     // Recorded like every other change, so a hand-added device has a history
     // from its first moment rather than appearing from nowhere.
     if let Some(events) = state.asset_events.clone() {
-        let _ = events
+        if let Err(e) = events
             .append_event(&NewAssetEvent {
                 asset_id: id.clone(),
                 actor: actor.audit_actor(),
@@ -390,7 +415,10 @@ pub async fn create(
                 event_type: AssetEventType::Imported,
                 payload: Some(serde_json::json!({ "source": "added by hand" })),
             })
-            .await;
+            .await
+        {
+            tracing::error!("device {id} was created but its history event was not: {e}");
+        }
     }
 
     Redirect::to(&format!("/devices/{id}")).into_response()
@@ -416,6 +444,18 @@ pub async fn update(
     let edit_path = format!("/devices/{id}/edit");
     if let Err(message) = form.validate() {
         return back(&edit_path, &message);
+    }
+    // The destination school must be inside the boundary too, not only the
+    // device's current one.
+    if !may_place_at(&principal, opt(&form.school).as_deref()) {
+        return back(&edit_path, OUT_OF_SCOPE);
+    }
+    // D8 on the edit door as well: changing a Chromebook's type to "laptop"
+    // brings a laptop into an inventory whose plan does not cover laptops,
+    // exactly as creating one would.
+    let new_type = AssetType::parse(form.asset_type.trim()).unwrap_or_default();
+    if new_type != existing.asset_type && !state.config.modules.allows_asset_type(new_type) {
+        return back(&edit_path, &state.config.modules.asset_type_refusal(new_type));
     }
 
     // A serial may move to another device only if no other device holds it.
