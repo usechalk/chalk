@@ -818,7 +818,7 @@ use crate::models::asset::{
 use crate::models::canned_response::CannedResponse;
 use crate::models::change_set::{
     ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetProgress,
-    ChangeSetStatus, CommitClaim, NewChangeSetItem, COMMIT_LIVENESS_WINDOW_MINUTES,
+    ChangeSetStatus, CommitClaim, NewChangeSetItem,
 };
 use crate::models::charge::{Charge, NewCharge};
 use crate::models::console_user::ConsoleUser;
@@ -1247,7 +1247,7 @@ pub trait JobRepository: Send + Sync {
     /// Renew a running job's lease: stamp `updated_at = now`. `true` when the
     /// job is still `running` (and so still this worker's).
     ///
-    /// The runner calls this every [`crate::jobs::DEFAULT_HEARTBEAT`] while a
+    /// The runner calls this every `jobs::DEFAULT_HEARTBEAT` while a
     /// handler works, which is what lets [`fail_abandoned`](Self::fail_abandoned)
     /// tell a long job from a dead one.
     async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool>;
@@ -2007,7 +2007,7 @@ pub trait ChangeSetRepository: Send + Sync {
 
 /// One change-set status move a repository operation makes, as a single
 /// conditional write on the stored status. Both drivers build their `WHERE`
-/// guards from this table ([`change_set_move_guard`]), and
+/// guards from this table (`db::change_set_move_guard`), and
 /// `RepositoryAtomicity.tla` (`CommitTransitions`) is checked against it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeSetMove {
@@ -2015,8 +2015,8 @@ pub struct ChangeSetMove {
     pub from: ChangeSetStatus,
     pub to: ChangeSetStatus,
     /// The source must also be interrupted: `committing` for longer than
-    /// [`COMMIT_LIVENESS_WINDOW_MINUTES`] since it was claimed (the same rule
-    /// as [`ChangeSet::is_interrupted`]).
+    /// [`COMMIT_LIVENESS_WINDOW_MINUTES`](crate::models::change_set::COMMIT_LIVENESS_WINDOW_MINUTES)
+    /// since it was claimed (the same rule as [`ChangeSet::is_interrupted`]).
     pub interrupted_only: bool,
 }
 
@@ -2053,43 +2053,6 @@ pub const CHANGE_SET_MOVES: [ChangeSetMove; 5] = [
         interrupted_only: true,
     },
 ];
-
-/// The SQL condition on `change_sets` admitting exactly the moves `op` makes
-/// in [`CHANGE_SET_MOVES`]. `cutoff` is the placeholder (`?2`, `$2`) bound to
-/// "now minus the liveness window"; it is only referenced when `op` has an
-/// interrupted-only move. Panics on an unknown `op` — a programming error.
-pub(crate) fn change_set_move_guard(op: &str, cutoff: &str) -> String {
-    let arms: Vec<String> = CHANGE_SET_MOVES
-        .iter()
-        .filter(|m| m.op == op)
-        .map(|m| {
-            if m.interrupted_only {
-                format!(
-                    "(status = '{}' AND COALESCE(claimed_at, created_at) < {cutoff})",
-                    m.from.as_str()
-                )
-            } else {
-                format!("status = '{}'", m.from.as_str())
-            }
-        })
-        .collect();
-    assert!(!arms.is_empty(), "no change-set move named {op}");
-    format!("({})", arms.join(" OR "))
-}
-
-/// The status `op` moves a change set to.
-pub(crate) fn change_set_move_target(op: &str) -> ChangeSetStatus {
-    CHANGE_SET_MOVES
-        .iter()
-        .find(|m| m.op == op)
-        .map(|m| m.to)
-        .unwrap_or_else(|| panic!("no change-set move named {op}"))
-}
-
-/// The cutoff an interrupted-only move compares `claimed_at` against.
-pub(crate) fn change_set_interrupted_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
-    now - chrono::Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES)
-}
 
 // ---------------------------------------------------------------------------
 // Atomicity contract (formal/tla/RepositoryAtomicity.tla)

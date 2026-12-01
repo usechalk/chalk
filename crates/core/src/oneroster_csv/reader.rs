@@ -4,9 +4,9 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use crate::connectors::{SnapshotScope, SyncPayload};
 use crate::error::{ChalkError, Result};
 use crate::models::sync::CollectionScope;
+use crate::models::sync::{SnapshotScope, SyncPayload};
 use crate::webhooks::models::EntityType;
 
 use super::manifest::{Manifest, ProcessingMode};

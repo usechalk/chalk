@@ -2,7 +2,7 @@
 //!
 //! The queue is a table. A district's whole install is one binary, so there is
 //! no Redis and no broker — a worker claims rows with a conditional `UPDATE`
-//! and runs them. See `crate::jobs` for the runner and ARCHITECTURE.md §6 for
+//! and runs them. See `jobs` for the runner and ARCHITECTURE.md §6 for
 //! the semantics.
 
 use chrono::{DateTime, Utc};
@@ -66,7 +66,7 @@ str_enum! {
     /// A closed enum rather than a free string: the runner dispatches on it,
     /// and an unregistered kind sitting in the table forever is a silent
     /// backlog. Adding a kind here without registering a handler is caught by
-    /// [`crate::jobs::JobRunner`]'s own test.
+    /// `jobs::JobRunner`'s own test.
     ///
     /// The strings are persisted. Never change one — a queued row written by
     /// the previous release is read with it.

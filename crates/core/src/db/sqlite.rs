@@ -66,9 +66,6 @@ use crate::models::ticket::{
 
 use super::escape_like;
 use super::repository::{
-    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
-};
-use super::repository::{
     AcademicSessionRepository, AccessTokenRepository, AdSyncConfigRecord, AdSyncRunRepository,
     AdSyncStateRepository, AdminAuditRepository, AdminSessionRepository, ApiTokenRepository,
     AssetEventRepository, AssetReportRepository, AssetRepository, AttestationRepository,
@@ -85,6 +82,7 @@ use super::repository::{
     SsoPartnerRepository, SyncRepository, TenantConfigRepo, TicketRepository, UserRepository,
     WebhookDeliveryRepository, WebhookEndpointRepository,
 };
+use super::{change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target};
 
 use sha2::{Digest, Sha256};
 
@@ -11826,76 +11824,6 @@ mod tests {
 
         // Audit row for every put.
         assert_eq!(count_audit(&repo, "tenant_config_sis_updated").await, 2);
-    }
-
-    /// The bug this guards: `tenant_config_sis` used to store only
-    /// `powerschool_token_url`, so a Skyward or Infinite Campus tenant had
-    /// nowhere to put the OAuth token endpoint and `SkywardConnector::new` /
-    /// `InfiniteCampusConnector::new` failed forever with
-    /// "token_url is required". This walks the whole chain: persist the
-    /// per-provider column, read it back, materialize it into `SisConfig` the
-    /// way the hosted loader does, and construct the connector.
-    #[tokio::test]
-    async fn per_provider_token_urls_round_trip_and_build_connectors() {
-        use crate::config::SisConfig;
-        use crate::connectors::infinite_campus::InfiniteCampusConnector;
-        use crate::connectors::skyward::SkywardConnector;
-
-        let repo = setup().await;
-        let record = crate::db::repository::SisConfigRecord {
-            enabled: true,
-            provider: Some("skyward".into()),
-            skyward_base_url: Some("https://skyward.example.org/API/v1".into()),
-            skyward_token_url: Some("https://skyward.example.org/API/oauth/token".into()),
-            skyward_client_id: Some("sky-client".into()),
-            skyward_client_secret: Some(b"sky-secret".to_vec()),
-            infinite_campus_base_url: Some("https://campus.example.org/campus/api".into()),
-            infinite_campus_token_url: Some(
-                "https://campus.example.org/campus/oauth2/token".into(),
-            ),
-            infinite_campus_client_id: Some("ic-client".into()),
-            infinite_campus_client_secret: Some(b"ic-secret".to_vec()),
-            ..Default::default()
-        };
-        repo.put_sis_config(record.clone(), "ops@example.com")
-            .await
-            .unwrap();
-
-        let got = repo.get_sis_config().await.unwrap().expect("row exists");
-        assert_eq!(got.skyward_token_url, record.skyward_token_url);
-        assert_eq!(
-            got.infinite_campus_token_url,
-            record.infinite_campus_token_url
-        );
-
-        let skyward_cfg = SisConfig {
-            enabled: true,
-            base_url: got.skyward_base_url.clone().unwrap(),
-            token_url: got.skyward_token_url.clone(),
-            client_id: got.skyward_client_id.clone().unwrap(),
-            client_secret: String::from_utf8(got.skyward_client_secret.clone().unwrap()).unwrap(),
-            ..Default::default()
-        };
-        assert!(SkywardConnector::new(&skyward_cfg).is_ok());
-
-        let ic_cfg = SisConfig {
-            enabled: true,
-            base_url: got.infinite_campus_base_url.clone().unwrap(),
-            token_url: got.infinite_campus_token_url.clone(),
-            client_id: got.infinite_campus_client_id.clone().unwrap(),
-            client_secret: String::from_utf8(got.infinite_campus_client_secret.clone().unwrap())
-                .unwrap(),
-            ..Default::default()
-        };
-        assert!(InfiniteCampusConnector::new(&ic_cfg).is_ok());
-
-        // Without the column there is nothing to carry, which is exactly the
-        // failure a hosted tenant hit on every sync tick.
-        let no_token = SisConfig {
-            token_url: None,
-            ..skyward_cfg
-        };
-        assert!(SkywardConnector::new(&no_token).is_err());
     }
 
     #[tokio::test]

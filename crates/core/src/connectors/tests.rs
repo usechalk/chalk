@@ -8,6 +8,7 @@ use crate::connectors::infinite_campus::InfiniteCampusConnector;
 use crate::connectors::powerschool::PowerSchoolConnector;
 use crate::connectors::skyward::SkywardConnector;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -264,4 +265,212 @@ fn without_users_withholds_what_it_drops() {
     assert!(listed.contains("a") && listed.contains("gone-already") && listed.contains("b"));
     assert_eq!(out.kept_active(&EntityType::User), 1);
     assert!(out.listed(&EntityType::Org).is_empty());
+}
+
+/// The bug this guards: `tenant_config_sis` used to store only
+/// `powerschool_token_url`, so a Skyward or Infinite Campus tenant had
+/// nowhere to put the OAuth token endpoint and `SkywardConnector::new` /
+/// `InfiniteCampusConnector::new` failed forever with
+/// "token_url is required". This walks the whole chain: persist the
+/// per-provider column, read it back, materialize it into `SisConfig` the
+/// way the hosted loader does, and construct the connector.
+#[tokio::test]
+async fn per_provider_token_urls_round_trip_and_build_connectors() {
+    use crate::db::repository::TenantConfigRepo;
+
+    let crate::db::DatabasePool::Sqlite(pool) =
+        crate::db::DatabasePool::new_sqlite_memory().await.unwrap()
+    else {
+        unreachable!("an in-memory pool is SQLite")
+    };
+    let repo = crate::db::sqlite::SqliteRepository::new(pool);
+    let record = crate::db::repository::SisConfigRecord {
+        enabled: true,
+        provider: Some("skyward".into()),
+        skyward_base_url: Some("https://skyward.example.org/API/v1".into()),
+        skyward_token_url: Some("https://skyward.example.org/API/oauth/token".into()),
+        skyward_client_id: Some("sky-client".into()),
+        skyward_client_secret: Some(b"sky-secret".to_vec()),
+        infinite_campus_base_url: Some("https://campus.example.org/campus/api".into()),
+        infinite_campus_token_url: Some("https://campus.example.org/campus/oauth2/token".into()),
+        infinite_campus_client_id: Some("ic-client".into()),
+        infinite_campus_client_secret: Some(b"ic-secret".to_vec()),
+        ..Default::default()
+    };
+    repo.put_sis_config(record.clone(), "ops@example.com")
+        .await
+        .unwrap();
+
+    let got = repo.get_sis_config().await.unwrap().expect("row exists");
+    assert_eq!(got.skyward_token_url, record.skyward_token_url);
+    assert_eq!(
+        got.infinite_campus_token_url,
+        record.infinite_campus_token_url
+    );
+
+    let skyward_cfg = SisConfig {
+        enabled: true,
+        base_url: got.skyward_base_url.clone().unwrap(),
+        token_url: got.skyward_token_url.clone(),
+        client_id: got.skyward_client_id.clone().unwrap(),
+        client_secret: String::from_utf8(got.skyward_client_secret.clone().unwrap()).unwrap(),
+        ..Default::default()
+    };
+    assert!(SkywardConnector::new(&skyward_cfg).is_ok());
+
+    let ic_cfg = SisConfig {
+        enabled: true,
+        base_url: got.infinite_campus_base_url.clone().unwrap(),
+        token_url: got.infinite_campus_token_url.clone(),
+        client_id: got.infinite_campus_client_id.clone().unwrap(),
+        client_secret: String::from_utf8(got.infinite_campus_client_secret.clone().unwrap())
+            .unwrap(),
+        ..Default::default()
+    };
+    assert!(InfiniteCampusConnector::new(&ic_cfg).is_ok());
+
+    // Without the column there is nothing to carry, which is exactly the
+    // failure a hosted tenant hit on every sync tick.
+    let no_token = SisConfig {
+        token_url: None,
+        ..skyward_cfg
+    };
+    assert!(SkywardConnector::new(&no_token).is_err());
+}
+
+/// The normalizer half of `RosterMapping.tla` (the wire half is checked
+/// beside the readers, in `models/common.rs`): every provider's mapper on
+/// the spec's rules and samples.
+mod roster_mapping {
+    use crate::connectors::{
+        infinite_campus::{mapper::InfiniteCampusMapper, PROVIDER_NAME as IC},
+        powerschool::{mapper::PowerSchoolMapper, PROVIDER_NAME as PS},
+        skyward::{mapper::SkywardMapper, PROVIDER_NAME as SKY},
+        RosterNormalizer, SyncPayload,
+    };
+    use crate::models::common::{RoleType, Status};
+    use crate::models::user::User;
+    use chrono::TimeZone;
+
+    const PROVIDERS: [&str; 3] = [PS, IC, SKY];
+
+    fn mapping_user(id: &str, given: &str, role: RoleType, identifier: Option<&str>) -> User {
+        User {
+            sourced_id: id.to_string(),
+            status: Status::Active,
+            date_last_modified: chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
+            metadata: None,
+            username: "u".to_string(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: given.to_string(),
+            family_name: String::new(),
+            middle_name: None,
+            role,
+            identifier: identifier.map(str::to_string),
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        }
+    }
+
+    fn normalize_with(provider: &str, users: Vec<User>) -> crate::error::Result<SyncPayload> {
+        let raw = SyncPayload {
+            users,
+            ..Default::default()
+        };
+        match provider {
+            PS => PowerSchoolMapper::normalize(raw),
+            IC => InfiniteCampusMapper::normalize(raw),
+            SKY => SkywardMapper::normalize(raw),
+            other => panic!("unknown provider {other}"),
+        }
+    }
+
+    #[test]
+    fn conforms_to_tla_roster_mapping_normalizers() {
+        let spec = chalk_formal::Spec::load("RosterMapping");
+        spec.assert_strings("Providers", PROVIDERS);
+        spec.assert_predicate(
+            "DropsNamelessUsers",
+            PROVIDERS,
+            |p| *p,
+            |p| {
+                normalize_with(p, vec![mapping_user("u1", " ", RoleType::Student, None)])
+                    .unwrap()
+                    .users
+                    .is_empty()
+            },
+        );
+        spec.assert_predicate(
+            "SanitizesIds",
+            PROVIDERS,
+            |p| *p,
+            |p| {
+                normalize_with(p, vec![mapping_user("u:2", "Jo", RoleType::Student, None)])
+                    .unwrap()
+                    .users[0]
+                    .sourced_id
+                    == "u_2"
+            },
+        );
+        spec.assert_predicate(
+            "TeacherIdentifierFallback",
+            PROVIDERS,
+            |p| *p,
+            |p| {
+                ["absent", "empty"].iter().all(|form| {
+                    let ident = (*form == "empty").then_some("");
+                    let out =
+                        normalize_with(p, vec![mapping_user("t1", "T", RoleType::Teacher, ident)])
+                            .unwrap();
+                    out.users[0].identifier.as_deref() == Some("t1")
+                })
+            },
+        );
+
+        // The id rules on the spec's samples.
+        for (raw, want) in spec.pairs("TrimSamples") {
+            let out = normalize_with(PS, vec![mapping_user(&raw, "Jo", RoleType::Student, None)]);
+            assert_eq!(
+                out.unwrap().users[0].sourced_id,
+                want,
+                "trim rule on {raw:?}"
+            );
+        }
+        for (raw, want) in spec.pairs("SanitizeSamples") {
+            assert_eq!(
+                InfiniteCampusMapper::sanitize_string(&raw),
+                want,
+                "sanitize on {raw:?}"
+            );
+        }
+    }
+
+    /// Regression (NoMerge): two distinct Infinite Campus sourcedIds that
+    /// sanitize to one id used to be merged into a single record.
+    #[test]
+    fn infinite_campus_refuses_ids_that_sanitize_to_the_same_id() {
+        let err = normalize_with(
+            IC,
+            vec![
+                mapping_user("u:2", "A", RoleType::Student, None),
+                mapping_user("u?2", "B", RoleType::Student, None),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing to merge"), "{err}");
+        // A whitespace-only difference is the same id, not a collision.
+        let ok = normalize_with(
+            IC,
+            vec![
+                mapping_user(" u1 ", "A", RoleType::Student, None),
+                mapping_user("u1", "A", RoleType::Student, None),
+            ],
+        );
+        assert!(ok.is_ok());
+    }
 }

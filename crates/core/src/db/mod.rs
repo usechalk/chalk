@@ -108,6 +108,46 @@ pub(crate) fn ou_prefix_patterns(prefix: &str) -> (String, String) {
     (exact.to_string(), format!("{}/%", escape_like(trimmed)))
 }
 
+/// The SQL condition on `change_sets` admitting exactly the moves `op` makes
+/// in [`CHANGE_SET_MOVES`](repository::CHANGE_SET_MOVES). `cutoff` is the
+/// placeholder (`?2`, `$2`) bound to "now minus the liveness window"; it is
+/// only referenced when `op` has an interrupted-only move. Panics on an
+/// unknown `op` — a programming error.
+pub(crate) fn change_set_move_guard(op: &str, cutoff: &str) -> String {
+    let arms: Vec<String> = repository::CHANGE_SET_MOVES
+        .iter()
+        .filter(|m| m.op == op)
+        .map(|m| {
+            if m.interrupted_only {
+                format!(
+                    "(status = '{}' AND COALESCE(claimed_at, created_at) < {cutoff})",
+                    m.from.as_str()
+                )
+            } else {
+                format!("status = '{}'", m.from.as_str())
+            }
+        })
+        .collect();
+    assert!(!arms.is_empty(), "no change-set move named {op}");
+    format!("({})", arms.join(" OR "))
+}
+
+/// The status `op` moves a change set to.
+pub(crate) fn change_set_move_target(op: &str) -> crate::models::change_set::ChangeSetStatus {
+    repository::CHANGE_SET_MOVES
+        .iter()
+        .find(|m| m.op == op)
+        .map(|m| m.to)
+        .unwrap_or_else(|| panic!("no change-set move named {op}"))
+}
+
+/// The cutoff an interrupted-only move compares `claimed_at` against.
+pub(crate) fn change_set_interrupted_cutoff(
+    now: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    now - chrono::Duration::minutes(crate::models::change_set::COMMIT_LIVENESS_WINDOW_MINUTES)
+}
+
 pub enum DatabasePool {
     Sqlite(SqlitePool),
     Postgres(PgPool),

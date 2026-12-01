@@ -4226,14 +4226,12 @@ use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::Postgres;
 
 use super::repository::{
-    change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target,
-};
-use super::repository::{
     AssetEventRepository, AssetRepository, CannedResponseRepository, ChangeSetRepository,
     ChargeRepository, ConsoleUserRepository, CsatRepository, CustodyRepository,
     GoogleDeviceSyncRepository, KbRepository, RepairRepository, RoutingRuleRepository,
     SavedViewRepository,
 };
+use super::{change_set_interrupted_cutoff, change_set_move_guard, change_set_move_target};
 
 type PgQuery<'q> = sqlx::query::Query<'q, Postgres, PgArguments>;
 

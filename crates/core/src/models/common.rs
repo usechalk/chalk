@@ -616,16 +616,8 @@ mod tests {
 
     // -- OneRoster wire shapes (RosterMapping) --
 
-    use crate::connectors::{
-        infinite_campus::{mapper::InfiniteCampusMapper, PROVIDER_NAME as IC},
-        powerschool::{mapper::PowerSchoolMapper, PROVIDER_NAME as PS},
-        skyward::{mapper::SkywardMapper, PROVIDER_NAME as SKY},
-        RosterNormalizer, SyncPayload,
-    };
     use crate::models::{enrollment::Enrollment, user::User};
     use chrono::TimeZone;
-
-    const PROVIDERS: [&str; 3] = [PS, IC, SKY];
 
     fn user_json(enabled: serde_json::Value, orgs: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
@@ -1083,46 +1075,12 @@ mod tests {
         }
     }
 
-    fn mapping_user(id: &str, given: &str, role: RoleType, identifier: Option<&str>) -> User {
-        User {
-            sourced_id: id.to_string(),
-            status: Status::Active,
-            date_last_modified: chrono::Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap(),
-            metadata: None,
-            username: "u".to_string(),
-            user_ids: vec![],
-            enabled_user: true,
-            given_name: given.to_string(),
-            family_name: String::new(),
-            middle_name: None,
-            role,
-            identifier: identifier.map(str::to_string),
-            email: None,
-            sms: None,
-            phone: None,
-            agents: vec![],
-            orgs: vec![],
-            grades: vec![],
-        }
-    }
-
-    fn normalize_with(provider: &str, users: Vec<User>) -> crate::error::Result<SyncPayload> {
-        let raw = SyncPayload {
-            users,
-            ..Default::default()
-        };
-        match provider {
-            PS => PowerSchoolMapper::normalize(raw),
-            IC => InfiniteCampusMapper::normalize(raw),
-            SKY => SkywardMapper::normalize(raw),
-            other => panic!("unknown provider {other}"),
-        }
-    }
-
+    /// The wire half of `RosterMapping.tla`: what the readers decode and
+    /// what Chalk's own API writes. The normalizer half (providers, id rules)
+    /// is checked beside the mappers, in `connectors/tests.rs`.
     #[test]
-    fn conforms_to_tla_roster_mapping() {
+    fn conforms_to_tla_roster_mapping_wire_shapes() {
         let spec = chalk_formal::Spec::load("RosterMapping");
-        spec.assert_strings("Providers", PROVIDERS);
         // Exactly the roles the reader decodes, each from its wire name.
         spec.assert_strings(
             "DecodesRoles",
@@ -1143,44 +1101,6 @@ mod tests {
                     .to_string()
             }),
         );
-        spec.assert_predicate(
-            "DropsNamelessUsers",
-            PROVIDERS,
-            |p| *p,
-            |p| {
-                normalize_with(p, vec![mapping_user("u1", " ", RoleType::Student, None)])
-                    .unwrap()
-                    .users
-                    .is_empty()
-            },
-        );
-        spec.assert_predicate(
-            "SanitizesIds",
-            PROVIDERS,
-            |p| *p,
-            |p| {
-                normalize_with(p, vec![mapping_user("u:2", "Jo", RoleType::Student, None)])
-                    .unwrap()
-                    .users[0]
-                    .sourced_id
-                    == "u_2"
-            },
-        );
-        spec.assert_predicate(
-            "TeacherIdentifierFallback",
-            PROVIDERS,
-            |p| *p,
-            |p| {
-                ["absent", "empty"].iter().all(|form| {
-                    let ident = (*form == "empty").then_some("");
-                    let out =
-                        normalize_with(p, vec![mapping_user("t1", "T", RoleType::Teacher, ident)])
-                            .unwrap();
-                    out.users[0].identifier.as_deref() == Some("t1")
-                })
-            },
-        );
-
         // Wire shapes: each one fed to the real readers.
         let ref_forms = [
             ("id", serde_json::json!(["org-1"])),
@@ -1224,46 +1144,5 @@ mod tests {
             |f| f.as_str(),
             |f| bool_form(&wire::write(&user, *f, API)["enabledUser"]),
         );
-
-        // The id rules on the spec's samples.
-        for (raw, want) in spec.pairs("TrimSamples") {
-            let out = normalize_with(PS, vec![mapping_user(&raw, "Jo", RoleType::Student, None)]);
-            assert_eq!(
-                out.unwrap().users[0].sourced_id,
-                want,
-                "trim rule on {raw:?}"
-            );
-        }
-        for (raw, want) in spec.pairs("SanitizeSamples") {
-            assert_eq!(
-                InfiniteCampusMapper::sanitize_string(&raw),
-                want,
-                "sanitize on {raw:?}"
-            );
-        }
-    }
-
-    /// Regression (NoMerge): two distinct Infinite Campus sourcedIds that
-    /// sanitize to one id used to be merged into a single record.
-    #[test]
-    fn infinite_campus_refuses_ids_that_sanitize_to_the_same_id() {
-        let err = normalize_with(
-            IC,
-            vec![
-                mapping_user("u:2", "A", RoleType::Student, None),
-                mapping_user("u?2", "B", RoleType::Student, None),
-            ],
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("refusing to merge"), "{err}");
-        // A whitespace-only difference is the same id, not a collision.
-        let ok = normalize_with(
-            IC,
-            vec![
-                mapping_user(" u1 ", "A", RoleType::Student, None),
-                mapping_user("u1", "A", RoleType::Student, None),
-            ],
-        );
-        assert!(ok.is_ok());
     }
 }

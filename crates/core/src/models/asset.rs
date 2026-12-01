@@ -350,10 +350,12 @@ pub struct AssetPatch {
 
 /// Push one nullable column into the change list if it is not `Unchanged`.
 ///
-/// `pub(crate)` so the ticket patch reuses it: two hand-rolled versions of
-/// "a Clear binds NULL and an Unchanged binds nothing" is two places to get it
-/// wrong.
-pub(crate) fn push_patch<T, F>(
+/// Public (but hidden from the docs) so the ticket patch in the persistence
+/// crate reuses it: two hand-rolled versions of "a Clear binds NULL and an
+/// Unchanged binds nothing" is two places to get it wrong. Not API: it lives
+/// beside `PatchValue` only because both drivers' patch builders share it.
+#[doc(hidden)]
+pub fn push_patch<T, F>(
     out: &mut Vec<(&'static str, PatchValue)>,
     col: &'static str,
     p: &Patch<T>,

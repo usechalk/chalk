@@ -463,11 +463,6 @@
       "reason": "ticket_files::may_see asks help::signed_in_user who the portal requester is, while help uses ticket_files to store uploads: a cycle inside scope:helpdesk. Fix: move signed_in_user (the portal-session lookup) into auth, next to the console session code."
     },
     {
-      "from": "chalk-core::oneroster_csv",
-      "to": "chalk-core::connectors",
-      "reason": "The OneRoster CSV codec reads into and writes from connectors::SyncPayload, while connectors::oneroster_csv uses the codec: a cycle inside tier:connector. Fix: SyncPayload is a plain data type; move it to models (e.g. models::sync) and both sides depend on tier:types instead of each other."
-    },
-    {
       "from": "chalk-core::error",
       "to": "extern:sqlx",
       "reason": "ChalkError::Database / ::Migration wrap sqlx errors via #[from], so the foundation tier links sqlx. Fix (when splitting core): give persistence its own error type, or carry the sqlx error as a boxed source, and convert at the db boundary."

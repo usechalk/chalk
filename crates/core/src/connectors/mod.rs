@@ -4,18 +4,14 @@ pub mod oneroster_csv;
 pub mod powerschool;
 pub mod skyward;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-
 use serde::de::DeserializeOwned;
 use tracing::info;
 
 use crate::error::Result;
 use crate::models::{
-    academic_session::AcademicSession, class::Class, common::Status, course::Course,
-    demographics::Demographics, enrollment::Enrollment, org::Org, sync::CollectionScope,
-    user::User,
+    academic_session::AcademicSession, class::Class, course::Course, demographics::Demographics,
+    enrollment::Enrollment, org::Org, user::User,
 };
-use crate::webhooks::models::EntityType;
 use async_trait::async_trait;
 
 use self::oneroster_client::OneRosterClient;
@@ -24,158 +20,7 @@ use self::powerschool::models::{
     EnrollmentsResponse, OrgsResponse, UsersResponse,
 };
 
-/// Payload containing all synced data from an SIS.
-#[derive(Debug, Default)]
-pub struct SyncPayload {
-    pub orgs: Vec<Org>,
-    pub academic_sessions: Vec<AcademicSession>,
-    pub users: Vec<User>,
-    pub courses: Vec<Course>,
-    pub classes: Vec<Class>,
-    pub enrollments: Vec<Enrollment>,
-    pub demographics: Vec<Demographics>,
-    /// Which collections this payload holds completely, so that a record
-    /// missing from them has left the source. Empty by default: a payload
-    /// nobody vouched for marks nothing absent.
-    pub snapshot: SnapshotScope,
-}
-
-/// What a payload holds of each collection, for absence marking
-/// (`formal/tla/RosterAbsenceSweep.tla`).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SnapshotScope {
-    complete: BTreeSet<EntityType>,
-    /// Records the source sent that a normalizer kept out of the payload
-    /// (Skyward's nameless users and what references them). They are still
-    /// in the source, so they count as listed: a record is never marked
-    /// `tobedeleted` for failing to map.
-    withheld: BTreeMap<EntityType, BTreeSet<String>>,
-}
-
-impl SnapshotScope {
-    /// Every collection complete: a full REST fetch, which returns every
-    /// page of every collection or fails.
-    pub fn all_complete(mut self) -> Self {
-        self.complete.extend(EntityType::ALL);
-        self
-    }
-
-    /// Mark one collection complete (a CSV file the manifest declares bulk).
-    pub fn set_complete(&mut self, collection: EntityType) {
-        self.complete.insert(collection);
-    }
-
-    /// How much of `collection` the payload holds.
-    pub fn scope(&self, collection: &EntityType) -> CollectionScope {
-        if self.complete.contains(collection) {
-            CollectionScope::Bulk
-        } else {
-            CollectionScope::Partial
-        }
-    }
-
-    /// Record that the source sent `sourced_id` but the payload leaves it out.
-    pub fn withhold(&mut self, collection: EntityType, sourced_id: &str) {
-        self.withheld
-            .entry(collection)
-            .or_default()
-            .insert(sourced_id.to_string());
-    }
-
-    /// The withheld records of `collection`.
-    pub fn withheld(&self, collection: &EntityType) -> impl Iterator<Item = &str> {
-        self.withheld
-            .get(collection)
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-    }
-}
-
-/// Every record of one collection in a payload, as (sourcedId, status).
-macro_rules! id_status {
-    ($rows:expr) => {
-        $rows
-            .iter()
-            .map(|r| (r.sourced_id.as_str(), &r.status))
-            .collect()
-    };
-}
-
-impl SyncPayload {
-    /// Every record of `collection` this payload carries, as
-    /// (sourcedId, status), in payload order.
-    pub fn records(&self, collection: &EntityType) -> Vec<(&str, &Status)> {
-        match collection {
-            EntityType::Org => id_status!(self.orgs),
-            EntityType::AcademicSession => id_status!(self.academic_sessions),
-            EntityType::User => id_status!(self.users),
-            EntityType::Course => id_status!(self.courses),
-            EntityType::Class => id_status!(self.classes),
-            EntityType::Enrollment => id_status!(self.enrollments),
-            EntityType::Demographics => id_status!(self.demographics),
-        }
-    }
-
-    /// Every sourcedId the source listed for `collection`: the records the
-    /// payload carries plus the ones a normalizer withheld.
-    pub fn listed(&self, collection: &EntityType) -> HashSet<String> {
-        self.records(collection)
-            .into_iter()
-            .map(|(id, _)| id)
-            .chain(self.snapshot.withheld(collection))
-            .map(str::to_string)
-            .collect()
-    }
-
-    /// How many records of `collection` the payload has `active`.
-    pub fn kept_active(&self, collection: &EntityType) -> u64 {
-        self.records(collection)
-            .into_iter()
-            .filter(|(_, status)| **status == Status::Active)
-            .count() as u64
-    }
-
-    /// Remove the given users together with every record that points at
-    /// them: their enrollments, their demographics row, and their place in
-    /// other users' `agents`.
-    ///
-    /// A mapper that drops a user must drop its dependents too. Enrollments
-    /// and demographics carry a foreign key to `users`, so a single orphaned
-    /// enrollment fails the whole persist -- every sync, until the SIS record
-    /// is fixed. What it removes is withheld, not gone: the source still
-    /// has it, so it is never marked absent.
-    pub fn without_users(mut self, dropped: &BTreeSet<String>) -> Self {
-        if dropped.is_empty() {
-            return self;
-        }
-        let snapshot = &mut self.snapshot;
-        // Every dropped id, whether or not it is still in `users`: a
-        // normalizer may have filtered the user out already.
-        for id in dropped {
-            snapshot.withhold(EntityType::User, id);
-        }
-        self.users.retain(|u| !dropped.contains(&u.sourced_id));
-        for user in &mut self.users {
-            user.agents.retain(|a| !dropped.contains(a));
-        }
-        self.enrollments.retain(|e| {
-            let keep = !dropped.contains(&e.user);
-            if !keep {
-                snapshot.withhold(EntityType::Enrollment, &e.sourced_id);
-            }
-            keep
-        });
-        self.demographics.retain(|d| {
-            let keep = !dropped.contains(&d.sourced_id);
-            if !keep {
-                snapshot.withhold(EntityType::Demographics, &d.sourced_id);
-            }
-            keep
-        });
-        self
-    }
-}
+pub use crate::models::sync::{SnapshotScope, SyncPayload};
 
 /// Trait for SIS connector implementations.
 #[async_trait]

@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use crate::connectors::SyncPayload;
 use crate::error::{ChalkError, Result};
+use crate::models::sync::SyncPayload;
 
 use super::manifest::Manifest;
 use super::rows::{
