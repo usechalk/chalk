@@ -202,7 +202,9 @@ async fn check_session(state: &Arc<AppState>, token: &str) -> SessionCheck {
 }
 
 /// The resolved principal behind this request's administrator session, or
-/// `None` without a live one.
+/// `None` without a live one (unknown, expired, or naming an account that is
+/// disabled or gone). It agrees with [`auth_middleware`], including the
+/// local-development shortcut, where every request is the administrator.
 ///
 /// For handlers on public paths (`/attachments/`) that must decide for
 /// themselves: a `Some` says who is asking and what they may do; whether
@@ -227,17 +229,6 @@ pub async fn admin_principal(
 /// every request is already the administrator.
 fn open_console(state: &AppState) -> bool {
     state.config.chalk.admin_password_hash.is_none() && !state.magic_login_enabled()
-}
-
-/// Whether this request carries a valid administrator session.
-///
-/// Lives beside [`auth_middleware`] because it must agree with it, including
-/// the local-development shortcut: in a console with no password and no
-/// magic-link, every request is already admin-authenticated, and a handler
-/// that decided otherwise would refuse the operator on their own machine.
-/// A session whose account has since been disabled is not valid.
-pub async fn has_admin_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    admin_principal(state, headers).await.is_some()
 }
 
 /// Authentication middleware that checks for a valid session cookie, then

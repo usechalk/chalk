@@ -266,7 +266,7 @@ async fn a_reply_threads_onto_the_ticket_it_answers() {
 
     assert_eq!(
         ing.ingest(reply).await.unwrap(),
-        Ingested::Replied(id.clone())
+        Ingested::Replied(id.clone(), comment_id_of(&repo, id.clone()_ref).await)
     );
     assert_eq!(
         repo.count_tickets(
@@ -308,7 +308,7 @@ async fn the_number_in_the_subject_threads_when_the_header_is_missing() {
         &format!("Re: [#{number}] Broken screen"),
         "Still broken.",
     );
-    assert_eq!(ing.ingest(reply).await.unwrap(), Ingested::Replied(id));
+    assert_eq!(ing.ingest(reply).await.unwrap(), Ingested::Replied(id, comment_id_of(&repo, id_ref).await));
 }
 
 #[test]
@@ -338,7 +338,7 @@ async fn angle_brackets_do_not_break_threading() {
 
     let mut reply = message("reply-3", "Re: Broken", "still");
     reply.in_reply_to = vec![clean_message_id("<bare-id@example.com>")];
-    assert_eq!(ing.ingest(reply).await.unwrap(), Ingested::Replied(id));
+    assert_eq!(ing.ingest(reply).await.unwrap(), Ingested::Replied(id, comment_id_of(&repo, id_ref).await));
 }
 
 #[test]
@@ -705,7 +705,7 @@ async fn a_redelivered_reply_is_recognised_rather_than_erroring() {
 
     assert_eq!(
         ing.ingest(reply.clone()).await.unwrap(),
-        Ingested::Replied(id.clone())
+        Ingested::Replied(id.clone(), comment_id_of(&repo, id.clone()_ref).await)
     );
     assert_eq!(
         ing.ingest(reply).await.unwrap(),
@@ -818,13 +818,13 @@ async fn a_reply_to_an_earlier_mailed_reply_threads_onto_the_same_ticket() {
     follow_up.in_reply_to = vec!["root@x".into()];
     assert_eq!(
         ing.ingest(follow_up).await.unwrap(),
-        Ingested::Replied(id.clone())
+        Ingested::Replied(id.clone(), comment_id_of(&repo, id.clone()_ref).await)
     );
 
     // References trimmed to the direct parent only, and no [#N] in the subject.
     let mut third = message("third@x", "Wifi", "It is back now, thanks.");
     third.in_reply_to = vec!["second@x".into()];
-    assert_eq!(ing.ingest(third).await.unwrap(), Ingested::Replied(id));
+    assert_eq!(ing.ingest(third).await.unwrap(), Ingested::Replied(id, comment_id_of(&repo, id_ref).await));
     assert_eq!(
         repo.count_tickets(
             &Default::default(),
@@ -868,7 +868,7 @@ async fn the_requesters_mailed_reply_reopens_but_is_not_a_first_response() {
     again.in_reply_to = vec!["p1@x".into()];
     assert_eq!(
         ing.ingest(again).await.unwrap(),
-        Ingested::Replied(id.clone())
+        Ingested::Replied(id.clone(), comment_id_of(&repo, id.clone()_ref).await)
     );
 
     let t = repo.get_ticket(&id).await.unwrap().unwrap();
@@ -910,7 +910,7 @@ async fn a_third_partys_mailed_reply_neither_reopens_nor_counts_as_an_answer() {
     let mut cc = message("q2@x", "Re: Printer", "Thanks all!");
     cc.from = "colleague@example.edu".into();
     cc.in_reply_to = vec!["q1@x".into()];
-    assert_eq!(ing.ingest(cc).await.unwrap(), Ingested::Replied(id.clone()));
+    assert_eq!(ing.ingest(cc).await.unwrap(), Ingested::Replied(id.clone(), comment_id_of(&repo, id.clone()_ref).await));
     let t = repo.get_ticket(&id).await.unwrap().unwrap();
     assert_eq!(t.status, crate::models::ticket::TicketStatus::Resolved);
     assert!(t.first_response_at.is_none());

@@ -143,7 +143,7 @@ fn conforms_to_tla_inbound_email_threading_responses() {
     let spec = chalk_formal::Spec::load("InboundEmailThreading");
     let outcomes: Vec<(&str, chalk_core::error::Result<Ingested>)> = vec![
         ("raised", Ok(Ingested::Raised("t".into()))),
-        ("replied", Ok(Ingested::Replied("t".into()))),
+        ("replied", Ok(Ingested::Replied("t".into(), 1))),
         ("already_seen", Ok(Ingested::AlreadySeen("t".into()))),
         ("dropped", Ok(Ingested::Dropped(DropReason::Automatic))),
         (

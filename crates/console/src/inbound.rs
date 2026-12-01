@@ -129,8 +129,12 @@ pub async fn receive(
 
     let result = ingestor.ingest(message).await;
     match &result {
-        Ok(Ingested::Raised(id)) | Ok(Ingested::Replied(id)) => {
-            store_attachments(&state, id, attachments).await;
+        Ok(Ingested::Raised(id)) => store_attachments(&state, id, None, attachments).await,
+        // A reply's files belong to the reply, as they do when the requester
+        // replies through the portal. (They used to be filed with no comment,
+        // detached from the message they arrived with.)
+        Ok(Ingested::Replied(id, comment)) => {
+            store_attachments(&state, id, Some(*comment), attachments).await
         }
         Ok(Ingested::AlreadySeen(id)) => {
             tracing::debug!("inbound message already ingested as ticket {id}");
@@ -157,6 +161,7 @@ fn ingest_status(result: &chalk_core::error::Result<Ingested>) -> StatusCode {
 async fn store_attachments(
     state: &Arc<AppState>,
     ticket_id: &str,
+    comment_id: Option<i64>,
     attachments: Vec<chalk_core::inbound_email::InboundAttachment>,
 ) {
     if attachments.is_empty() {
@@ -173,7 +178,7 @@ async fn store_attachments(
             bytes: a.bytes,
         })
         .collect();
-    crate::ticket_files::store_all(state, ticket_id, None, files).await;
+    crate::ticket_files::store_all(state, ticket_id, comment_id, files).await;
 }
 
 /// Compare two secrets without leaking their length or contents through timing.

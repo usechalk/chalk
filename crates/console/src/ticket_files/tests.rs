@@ -382,3 +382,164 @@ async fn uploads_are_discarded_when_no_store_is_configured() {
     assert_eq!(stored, 0);
     assert!(f.repo.list_attachments("t-lisa").await.unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// A console session reaches a file exactly when it reaches the ticket
+// ---------------------------------------------------------------------------
+
+/// The fixture with console accounts and permission sets wired, as `chalk
+/// serve` wires them, so a session resolves to a real principal.
+async fn console_fixture() -> Fx {
+    let f = fixture().await;
+    let tickets: Arc<dyn TicketRepository> = f.repo.clone();
+    let chalk_repo: Arc<dyn ChalkRepository> = f.repo.clone();
+    let state = Arc::new(
+        AppState::new(chalk_repo, f.state.config.clone())
+            .with_tickets(tickets)
+            .with_attachments(f.state.attachments.clone().unwrap())
+            .with_console_users(f.repo.clone())
+            .with_permission_sets(f.repo.clone()),
+    );
+    Fx {
+        state,
+        repo: f.repo,
+        _dir: f._dir,
+    }
+}
+
+/// A console account with a live session; returns the session cookie.
+async fn console_account(
+    f: &Fx,
+    id: &str,
+    authz: chalk_core::models::permission::ConsoleAuthz,
+) -> String {
+    use chalk_core::db::repository::{
+        AdminSessionRepository, ConsoleUserRepository, PermissionSetRepository,
+    };
+    use chalk_core::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+    f.repo
+        .create_console_user(&ConsoleUser {
+            id: id.into(),
+            email: format!("{id}@district.test"),
+            display_name: id.into(),
+            password_hash: None,
+            role: ConsoleRole::Technician,
+            status: ConsoleUserStatus::Active,
+            totp_secret: None,
+            totp_confirmed: false,
+            totp_recovery: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    f.repo.set_console_authz(id, &authz).await.unwrap();
+    let token = format!("tok-{id}");
+    f.repo
+        .create_admin_session(&chalk_core::models::audit::AdminSession {
+            token: token.clone(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + Duration::hours(1),
+            ip_address: None,
+            actor_id: Some(format!("console_user:{id}")),
+            actor_label: Some(id.into()),
+            actor_role: Some("technician".into()),
+        })
+        .await
+        .unwrap();
+    format!("chalk_session={token}")
+}
+
+async fn ticket_at(f: &Fx, id: &str, requester: &str, school: &str) {
+    let mut t = Ticket::new(id, "Broken thing");
+    t.requester_user_sourced_id = Some(requester.into());
+    t.school_org_sourced_id = Some(school.into());
+    f.repo.create_ticket(&t).await.unwrap();
+}
+
+/// Regression (ConsoleAuthorization `PublicPathsAuthorizeThemselves`): any
+/// live console session downloaded any attachment, because `/attachments/`
+/// skips the route gate and the handler only asked "is there a session?".
+/// A site-scoped account now reaches only its own schools' files, and a
+/// miss reads as not found, never forbidden.
+#[tokio::test]
+async fn a_site_scoped_account_cannot_fetch_another_schools_attachment() {
+    let f = console_fixture().await;
+    ticket_at(&f, "t-alpha", "u-lisa", "org-a").await;
+    ticket_at(&f, "t-beta", "u-omar", "org-b").await;
+    let alpha = attach(&f, "t-alpha", "a.png", PNG).await;
+    let beta = attach(&f, "t-beta", "b.png", PNG).await;
+    let cookie = console_account(
+        &f,
+        "site-tech",
+        chalk_core::models::permission::ConsoleAuthz {
+            permission_set_id: None,
+            include_unscoped: false,
+            sites: vec!["org-a".into()],
+        },
+    )
+    .await;
+
+    let (status, _, _) = fetch(&f, Some(&cookie), &format!("/attachments/{beta}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another school's file");
+    let (status, _, body) = fetch(&f, Some(&cookie), &format!("/attachments/{alpha}")).await;
+    assert_eq!(status, StatusCode::OK, "its own school's file");
+    assert_eq!(body, PNG);
+}
+
+/// An account whose permission set withholds the help desk reaches no
+/// ticket's files, however wide its site grant.
+#[tokio::test]
+async fn an_account_without_tickets_view_cannot_fetch_any_attachment() {
+    use chalk_core::db::repository::PermissionSetRepository;
+    use chalk_core::models::permission::{Permission, PermissionSet};
+    let f = console_fixture().await;
+    ticket_at(&f, "t-alpha", "u-lisa", "org-a").await;
+    let alpha = attach(&f, "t-alpha", "a.png", PNG).await;
+    f.repo
+        .create_permission_set(&PermissionSet {
+            id: "ps-assets".into(),
+            name: "Assets only".into(),
+            permissions: vec![Permission::AssetsView],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let cookie = console_account(
+        &f,
+        "asset-clerk",
+        chalk_core::models::permission::ConsoleAuthz {
+            permission_set_id: Some("ps-assets".into()),
+            include_unscoped: false,
+            sites: vec![],
+        },
+    )
+    .await;
+    let (status, _, _) = fetch(&f, Some(&cookie), &format!("/attachments/{alpha}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The requester keeps their access, including when the same browser also
+/// carries a console session that may not see the ticket.
+#[tokio::test]
+async fn the_requester_still_reaches_their_file_beside_a_narrow_console_session() {
+    let f = console_fixture().await;
+    ticket_at(&f, "t-beta", "u-omar", "org-b").await;
+    let beta = attach(&f, "t-beta", "b.png", PNG).await;
+    let console = console_account(
+        &f,
+        "site-tech",
+        chalk_core::models::permission::ConsoleAuthz {
+            permission_set_id: None,
+            include_unscoped: false,
+            sites: vec!["org-a".into()],
+        },
+    )
+    .await;
+    let portal = portal_session(&f, "u-omar").await;
+    let cookie = format!("{console}; chalk_portal={portal}");
+    let (status, _, body) = fetch(&f, Some(&cookie), &format!("/attachments/{beta}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, PNG);
+}

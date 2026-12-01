@@ -89,8 +89,10 @@ pub trait InboundEmailParser: Send + Sync {
 pub enum Ingested {
     /// A new ticket, with its id.
     Raised(String),
-    /// A reply threaded onto an existing ticket.
-    Replied(String),
+    /// A reply threaded onto an existing ticket: the ticket's id and the
+    /// comment it became, so whatever arrived with it (attachments) can be
+    /// filed against that comment rather than loose on the ticket.
+    Replied(String, i64),
     /// Seen before. The webhook is being retried; the ticket already exists.
     AlreadySeen(String),
     /// Deliberately not turned into anything, and why.
@@ -337,8 +339,8 @@ impl EmailIngestor {
             source: TicketSource::Email,
             email_message_id: Some(message.message_id.clone()),
         };
-        self.tickets.append_comment(&comment).await?;
-        Ok(Ingested::Replied(ticket.id.clone()))
+        let saved = self.tickets.append_comment(&comment).await?;
+        Ok(Ingested::Replied(ticket.id.clone(), saved.id))
     }
 
     async fn raise(&self, message: &InboundMessage, body: &str, subject: &str) -> Result<Ingested> {
