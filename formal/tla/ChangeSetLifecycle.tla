@@ -61,6 +61,13 @@ OutcomeStatus == [applied |-> "applied", failed |-> "failed",
                   indeterminate |-> "indeterminate", silent |-> "indeterminate"]
 DisplayStatuses == {"planned", "committing", "committed", "partial",
                     "interrupted", "discarded"}
+\* change_set::DRIFT_CHECKED_COLUMNS: a local item writing one of these is
+\* compared against the device before the write (compare-and-set).
+DriftCheckedColumns == {"assigned_user_sourced_id", "status", "match_state",
+                        "asset_tag", "serial_number", "asset_type", "make",
+                        "model", "location", "funding_source", "vendor",
+                        "po_number", "notes", "purchase_date",
+                        "warranty_expires"}
 
 CONSTANTS S1, S2,                          \* change sets
           LocalA, RemoteA, LocalB,         \* items: S1 local, S1 Google, S2 local
@@ -73,6 +80,8 @@ RemoteItems == {RemoteA}
 LocalItems  == Items \ RemoteItems
 Owner(i)    == IF i = LocalB THEN S2 ELSE S1
 ItemsOf(s)  == {i \in Items : Owner(i) = s}
+\* The column each local item writes (a bulk assignment, a status change).
+FieldOf(i)  == IF i = LocalA THEN "assigned_user_sourced_id" ELSE "status"
 NoSet       == "none"
 
 VARIABLES
@@ -81,7 +90,9 @@ VARIABLES
     writes,      \* ghost: effects that reached the asset or Google (saturates at 2)
     confirmed,   \* ghost: the item has been confirmed applied
     wroteStruck, \* ghost: something was written to a struck-out item
-    assetGone,   \* the asset row was deleted under the plan (asset_id NULL)
+    assetGone, device, overwrote,   \* the asset row was deleted under the plan (asset_id NULL)
+    device,      \* a local item's column on the asset: previewed | edited | planned
+    overwrote,   \* ghost: a commit wrote over an edit made after the preview
     claimFresh,  \* the claim is inside the liveness window
     claimedOnce, \* claimed_at is set: some commit has claimed this set
     queued,      \* commit jobs waiting per set
@@ -92,8 +103,8 @@ VARIABLES
     jobRunning,  \* the worker's commit job row is still `running`
     crashes
 
-vars == <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh,
-          claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
+vars == <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, device, overwrote,
+          claimFresh, claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 TypeOK ==
     /\ set \in [Sets -> SetStatuses]
@@ -102,6 +113,8 @@ TypeOK ==
     /\ confirmed \in [Items -> BOOLEAN]
     /\ wroteStruck \in BOOLEAN
     /\ assetGone \in [Items -> BOOLEAN]
+    /\ device \in [Items -> {"previewed", "edited", "planned"}]
+    /\ overwrote \in BOOLEAN
     /\ claimFresh \in [Sets -> BOOLEAN]
     /\ claimedOnce \in [Sets -> BOOLEAN]
     /\ queued \in [Sets -> 0..MaxQueued]
@@ -121,6 +134,8 @@ Init ==
     /\ confirmed = [i \in Items |-> i = LocalB]
     /\ wroteStruck = FALSE
     /\ assetGone = [i \in Items |-> FALSE]
+    /\ device = [i \in Items |-> IF i = LocalB THEN "planned" ELSE "previewed"]
+    /\ overwrote = FALSE
     /\ claimFresh = [s \in Sets |-> FALSE]
     /\ claimedOnce = [s \in Sets |-> s = S2]
     /\ queued = [s \in Sets |-> 0]
@@ -156,7 +171,7 @@ Exclude(s, i) ==
     /\ Owner(i) = s
     /\ item[i] = "pending"
     /\ item' = [item EXCEPT ![i] = "skipped"]
-    /\ UNCHANGED <<set, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<set, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* discard_change_set: planned AND never claimed. A re-armed set is planned
@@ -165,7 +180,7 @@ Exclude(s, i) ==
 Discard(s) ==
     /\ ~claimedOnce[s]
     /\ MoveSet(s, "discarded")
-    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* commit: enqueue a change_set_commit job. Two tabs may both do this.
@@ -173,7 +188,7 @@ Enqueue(s) ==
     /\ set[s] = "planned"
     /\ queued[s] < MaxQueued
     /\ queued' = [queued EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* ---- The commit worker (change_commit.rs) --------------------------------
@@ -194,7 +209,7 @@ Claim(w, s) ==
                /\ snap' = [snap EXCEPT ![w] = {i \in ItemsOf(s) : item[i] = "pending"}]
                /\ jobRunning' = [jobRunning EXCEPT ![w] = TRUE]
           ELSE UNCHANGED <<set, claimFresh, claimedOnce, wpc, wset, snap, jobRunning>>
-    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, remote, crashes>>
+    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, remote, crashes>>
 
 \* apply_one over the snapshot: a Google item is held back; a device whose
 \* asset row is gone is failed with a reason; anything else is the atom
@@ -213,13 +228,13 @@ ApplyLocal(w, i) ==
                        /\ Write(i)
                        /\ confirmed' = [confirmed EXCEPT ![i] = TRUE]
                        /\ UNCHANGED remote
-    /\ UNCHANGED <<set, assetGone, claimFresh, claimedOnce, queued, wpc, wset, jobRunning, crashes>>
+    /\ UNCHANGED <<set, assetGone, device, overwrote, claimFresh, claimedOnce, queued, wpc, wset, jobRunning, crashes>>
 
 LocalPassDone(w) ==
     /\ wpc[w] = "local"
     /\ snap[w] = {}
     /\ wpc' = [wpc EXCEPT ![w] = "remote"]
-    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wset, snap, remote, jobRunning, crashes>>
 
 \* apply_remote: the writer answers per device. `failed` provably did not
@@ -231,7 +246,7 @@ RemoteOutcome(w, i, o) ==
     /\ item' = [item EXCEPT ![i] = OutcomeStatus[o]]
     /\ IF o = "failed" THEN UNCHANGED <<writes, wroteStruck>> ELSE Write(i)
     /\ confirmed' = [confirmed EXCEPT ![i] = @ \/ OutcomeStatus[o] = "applied"]
-    /\ UNCHANGED <<set, assetGone, claimFresh, claimedOnce, queued, wpc, wset, snap, jobRunning, crashes>>
+    /\ UNCHANGED <<set, assetGone, device, overwrote, claimFresh, claimedOnce, queued, wpc, wset, snap, jobRunning, crashes>>
 
 \* finish_commit: committing -> committed, conditional on still committing.
 Finish(w) ==
@@ -242,7 +257,7 @@ Finish(w) ==
     /\ wpc' = [wpc EXCEPT ![w] = "idle"]
     /\ wset' = [wset EXCEPT ![w] = NoSet]
     /\ jobRunning' = [jobRunning EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, snap, remote, crashes>>
 
 \* The process dies mid-commit, or the commit returns a database error: the
@@ -254,7 +269,7 @@ Crash(w) ==
     /\ snap' = [snap EXCEPT ![w] = {}]
     /\ remote' = [remote EXCEPT ![w] = {}]
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wset, jobRunning>>
 
 \* The job queue's sweep fails the dead worker's job (JobQueue.tla), and a
@@ -264,7 +279,7 @@ Recover(w) ==
     /\ wpc' = [wpc EXCEPT ![w] = "idle"]
     /\ wset' = [wset EXCEPT ![w] = NoSet]
     /\ jobRunning' = [jobRunning EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, snap, remote, crashes>>
 
 \* ---- The world ------------------------------------------------------------
@@ -274,7 +289,7 @@ Age(s) ==
     /\ set[s] = "committing"
     /\ claimFresh[s]
     /\ claimFresh' = [claimFresh EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, claimedOnce, queued,
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimedOnce, queued,
                    wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* Someone deletes the device; change_set_items.asset_id goes NULL.
@@ -302,7 +317,7 @@ Rearm(s) ==
                   IF Owner(i) = s /\ item[i] \in RetryableItemStatuses
                      THEN "pending" ELSE item[i]]
     /\ queued' = [queued EXCEPT ![s] = IF @ < MaxQueued THEN @ + 1 ELSE @]
-    /\ UNCHANGED <<writes, confirmed, wroteStruck, assetGone, claimFresh, claimedOnce,
+    /\ UNCHANGED <<writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    wpc, wset, snap, remote, jobRunning, crashes>>
 
 WorkerStep(w) ==

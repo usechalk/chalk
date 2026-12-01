@@ -5077,9 +5077,13 @@ impl JobRepository for SqliteRepository {
 
     async fn claim(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
         let ts = datetime_to_str(&now);
+        // `run_after` is re-checked here, not only in `next_claimable`: a
+        // worker holding a stale selection must not claim a job that failed
+        // and was re-queued with a retry delay in the meantime.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'running', started_at = ?1, attempt = attempt + 1, \
-             updated_at = ?1 WHERE id = ?2 AND status = 'queued'",
+             updated_at = ?1 WHERE id = ?2 AND status = 'queued' \
+             AND (run_after IS NULL OR run_after <= ?1)",
         )
         .bind(&ts)
         .bind(id)

@@ -122,11 +122,13 @@ Select(w) ==
     /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, runs, sweptLive, crashes>>
 
 \* claim: UPDATE ... SET status='running', attempt=attempt+1, updated_at=now
-\*        WHERE id=? AND status='queued'. Exactly one racer sees a row change.
+\*        WHERE id=? AND status='queued' AND (run_after IS NULL OR
+\*        run_after <= now). Exactly one racer sees a row change, and a stale
+\*        selection cannot claim a job re-queued with a delay since.
 Claim(w) ==
     LET j == cur[w] IN
     /\ wpc[w] = "selected"
-    /\ IF status[j] = "queued"
+    /\ IF status[j] = "queued" /\ due[j]
           THEN /\ Move(j, "running")
                /\ attempt' = [attempt EXCEPT ![j] = @ + 1]
                /\ leaseAge' = [leaseAge EXCEPT ![j] = 0]
@@ -268,6 +270,10 @@ NoLiveJobSwept == ~sweptLive
 StatusChangesFollowTable ==
     [][\A j \in Jobs :
          (exists[j] /\ status'[j] # status[j]) => <<status[j], status'[j]>> \in Transitions]_vars
+
+\* A retry delay is honoured even by a worker whose selection went stale.
+ClaimsRespectRetryDelay ==
+    [][\A j \in Jobs : (status[j] = "queued" /\ status'[j] = "running") => due[j]]_vars
 
 TerminalIsFinal ==
     [][\A j \in Jobs : status[j] \in TerminalStatuses => status'[j] = status[j]]_vars

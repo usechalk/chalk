@@ -1157,7 +1157,10 @@ pub trait JobRepository: Send + Sync {
     /// Take ownership of a job. `true` when this caller won it.
     ///
     /// Implemented as one conditional `UPDATE ... WHERE id = ? AND status =
-    /// 'queued'`, and the caller proceeds only when exactly one row changed.
+    /// 'queued' AND (run_after IS NULL OR run_after <= now)`, and the caller
+    /// proceeds only when exactly one row changed. The `run_after` re-check
+    /// stops a stale selection from claiming a job that was re-queued with a
+    /// retry delay after it was selected.
     /// That is correct on both drivers with no `SKIP LOCKED`, which matters
     /// because SQLite has none — two workers racing the same row means one of
     /// them sees zero rows affected and moves on. ARCHITECTURE §6.2.
