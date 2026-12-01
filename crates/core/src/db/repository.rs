@@ -1922,3 +1922,89 @@ pub(crate) fn change_set_move_target(op: &str) -> ChangeSetStatus {
 pub(crate) fn change_set_interrupted_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
     now - chrono::Duration::minutes(COMMIT_LIVENESS_WINDOW_MINUTES)
 }
+
+// ---------------------------------------------------------------------------
+// Atomicity contract (formal/tla/RepositoryAtomicity.tla)
+// ---------------------------------------------------------------------------
+
+/// How an operation that must be atomic under concurrency is implemented,
+/// identically in both drivers.
+///
+/// The isolation the drivers really give is the reason these three exist:
+/// SQLite serialises writers but aborts a deferred transaction that read and
+/// then tries to write after someone else did, and Postgres runs READ
+/// COMMITTED, where a transaction that reads and then writes acts on a stale
+/// read unless the read locked the row. A plain "read, then write" in a
+/// transaction is therefore not on this list: it oversells stock on
+/// Postgres and turns ordinary races into errors on SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicStrategy {
+    /// One SQL statement: a conditional `UPDATE`/`DELETE ... RETURNING`, or
+    /// `INSERT ... ON CONFLICT DO NOTHING`.
+    SingleStatement,
+    /// A transaction whose first statement writes the contended row (a real
+    /// write, or a no-op `UPDATE ... SET x = x` taken as a lock), holding the
+    /// row until commit.
+    WriteFirst,
+    /// A transaction whose first statement reads the contended row with a
+    /// lock: `SELECT ... FOR UPDATE` on Postgres, inside `BEGIN IMMEDIATE` on
+    /// SQLite.
+    LockedRead,
+}
+
+impl AtomicStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleStatement => "single_statement",
+            Self::WriteFirst => "write_first",
+            Self::LockedRead => "locked_read",
+        }
+    }
+}
+
+/// What a race on the operation's contended row would break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentionShape {
+    /// Allocates the next number: two callers must never share one.
+    Counter,
+    /// Checks a condition and flips it (single-use tokens, claims, first
+    /// answer wins): at most one caller may win.
+    Guard,
+    /// Checks remaining stock and consumes it: never overdrawn.
+    Budget,
+}
+
+impl ContentionShape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Guard => "guard",
+            Self::Budget => "budget",
+        }
+    }
+}
+
+/// Every repository method whose contract depends on atomicity, with how both
+/// drivers implement it. `RepositoryAtomicity.tla` model-checks the shapes
+/// under each strategy, and the conformance test reads each driver's method
+/// body to confirm it really is implemented this way.
+pub const ATOMIC_OPERATIONS: [(&str, AtomicStrategy, ContentionShape); 18] = [
+    ("create_ticket", AtomicStrategy::WriteFirst, ContentionShape::Counter),
+    ("consume_reset_token", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("consume_magic_login_token", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("take_totp_challenge", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("respond_attestation", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("record_csat_score", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("create_csat", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("revoke_badge", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("claim", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("discard_change_set", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("finish_commit", AtomicStrategy::SingleStatement, ContentionShape::Guard),
+    ("claim_for_commit", AtomicStrategy::LockedRead, ContentionShape::Guard),
+    ("rearm_failed_items", AtomicStrategy::WriteFirst, ContentionShape::Guard),
+    ("create_attestation", AtomicStrategy::WriteFirst, ContentionShape::Guard),
+    ("create_repair", AtomicStrategy::WriteFirst, ContentionShape::Guard),
+    ("consume_for_repair", AtomicStrategy::WriteFirst, ContentionShape::Budget),
+    ("create_holding", AtomicStrategy::WriteFirst, ContentionShape::Budget),
+    ("adjust_item_total", AtomicStrategy::WriteFirst, ContentionShape::Budget),
+];

@@ -33,14 +33,14 @@ use std::sync::Arc;
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use chalk_core::change_commit::CommitJobPayload;
 use chalk_core::change_plan::{plan_change, PlannedChange, MAX_PLAN_ITEMS};
 use chalk_core::models::asset::{AssetStatus, MatchState};
 use chalk_core::models::change_set::{
     ChangeSetItem, ChangeSetItemStatus, ChangeSetOp, ChangeSetStatus, RemoteTarget,
 };
 use chalk_core::models::device_action::{ChangeStatusAction, DeprovisionReason};
-use chalk_core::models::job::{JobKind, NewJob};
-use chalk_core::models::page::PageRequest;
+use chalk_core::models::page::{PageRequest, MAX_PAGE_LIMIT};
 use serde::Deserialize;
 
 use crate::devices::DevicesQuery;
@@ -433,32 +433,25 @@ pub async fn preview(
     };
     let counts = sets.item_status_counts(&id).await.unwrap_or_default();
 
-    // Counted from the stored items, not from the summary: what makes a commit
-    // irreversible is what is actually still pending, and an operator may have
-    // struck rows out since the plan was written.
-    let destructive: Vec<&ChangeSetItem> = page
-        .items
-        .iter()
-        .filter(|i| i.status != ChangeSetItemStatus::Skipped)
-        .filter(|i| {
-            i.op == ChangeSetOp::ChangeStatus
-                && i.new_value
-                    .as_deref()
-                    .and_then(|v| ChangeStatusAction::parse_item_value(v).ok())
-                    .is_some_and(|a| a.is_destructive())
-        })
-        .collect();
-    let destructive_summary = destructive
-        .first()
-        .and_then(|i| i.new_value.as_deref())
-        .and_then(|v| ChangeStatusAction::parse_item_value(v).ok())
-        .map(|a| a.label())
-        .unwrap_or_default();
+    // Counted over EVERY stored item, not this page: the number the operator
+    // is asked to type back has to be the number the commit handler checks,
+    // and a set larger than one page used to show one number and demand
+    // another.
+    let destructive = match destructive_items(&sets, &id).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("could not count destructive items for {id}: {e}");
+            return load_failed();
+        }
+    };
 
     let items: Vec<ItemView> = page.items.iter().map(ItemView::new).collect();
     let view = PreviewView {
         change_set_id: set.id.clone(),
-        status: set.status.as_str().to_string(),
+        // The derived status, so a committed set with failures reads as
+        // `partial` and a dead commit as `interrupted` — the same words the
+        // CLI uses — never the stored column.
+        status: counts.display_status(&set, chrono::Utc::now()).as_str().to_string(),
         created_by: set.created_by.clone(),
         created_at: set.created_at.format("%Y-%m-%d %H:%M").to_string(),
         will_apply: page.total - counts.skipped,
@@ -483,8 +476,8 @@ pub async fn preview(
         flash: notice.message(),
         csrf_token: csrf.0,
         is_settled: set.status != ChangeSetStatus::Planned,
-        destructive_count: destructive.len() as i64,
-        destructive_summary,
+        destructive_count: destructive.count,
+        destructive_summary: destructive.summary,
     };
 
     render(PreviewTemplate {
@@ -501,29 +494,60 @@ pub struct CommitForm {
     pub confirm: String,
 }
 
-/// How many still-pending items would deprovision a device.
+/// The not-struck-out items that would deprovision a device.
+pub struct Destructive {
+    pub count: i64,
+    /// What the first one does, in the operator's words.
+    pub summary: String,
+}
+
+/// True when committing this item cannot be undone from Chalk.
+fn is_destructive(item: &ChangeSetItem) -> bool {
+    item.status != ChangeSetItemStatus::Skipped
+        && item.op == ChangeSetOp::ChangeStatus
+        && item
+            .new_value
+            .as_deref()
+            .and_then(|v| ChangeStatusAction::parse_item_value(v).ok())
+            .is_some_and(|a| a.is_destructive())
+}
+
+/// Every destructive item in the set, paged through to the end.
 ///
-/// Read from the repository at commit time rather than carried in the form:
+/// One function for the page that states the count and the commit handler
+/// that checks it, read from the repository rather than carried in the form:
 /// a count the browser supplied is a count the browser could have chosen.
-async fn destructive_count(
+/// Paged because `PageRequest` clamps a page to [`MAX_PAGE_LIMIT`] rows — one
+/// over-sized request silently saw only the first page.
+async fn destructive_items(
     sets: &Arc<dyn chalk_core::db::repository::ChangeSetRepository>,
     id: &str,
-) -> Result<i64, chalk_core::error::ChalkError> {
-    let page = sets
-        .list_items(id, None, PageRequest::new(MAX_PLAN_ITEMS, 0))
-        .await?;
-    Ok(page
-        .items
-        .iter()
-        .filter(|i| i.status != ChangeSetItemStatus::Skipped)
-        .filter(|i| {
-            i.op == ChangeSetOp::ChangeStatus
-                && i.new_value
+) -> Result<Destructive, chalk_core::error::ChalkError> {
+    let mut found = Destructive {
+        count: 0,
+        summary: String::new(),
+    };
+    let mut offset = 0i64;
+    loop {
+        let page = sets
+            .list_items(id, None, PageRequest::new(MAX_PAGE_LIMIT, offset))
+            .await?;
+        for item in page.items.iter().filter(|i| is_destructive(i)) {
+            if found.count == 0 {
+                found.summary = item
+                    .new_value
                     .as_deref()
                     .and_then(|v| ChangeStatusAction::parse_item_value(v).ok())
-                    .is_some_and(|a| a.is_destructive())
-        })
-        .count() as i64)
+                    .map(|a| a.label())
+                    .unwrap_or_default();
+            }
+            found.count += 1;
+        }
+        offset += page.items.len() as i64;
+        if page.items.is_empty() || offset >= page.total {
+            return Ok(found);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -537,6 +561,11 @@ pub struct ExcludeForm {
 /// Marks the item `skipped` rather than deleting it: the change set is the
 /// record of what was proposed, and a row silently removed would make the
 /// preview disagree with the history of the decision.
+///
+/// The item id comes from the form, so it is scoped in the repository's one
+/// conditional write: it must belong to *this* set, be pending, and the set
+/// must still be planned. Marking by bare id let a stale or crafted form
+/// strike out an applied item of another, already-committed set.
 pub async fn exclude(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -551,14 +580,16 @@ pub async fn exclude(
         _ => return not_found(),
     }
 
-    if let Err(e) = sets
-        .mark_item_outcome(form.item_id, ChangeSetItemStatus::Skipped, None)
-        .await
-    {
-        tracing::error!("could not exclude item {}: {e}", form.item_id);
-        return back_to_preview(&id, "failed");
+    match sets.exclude_item(&id, form.item_id).await {
+        Ok(true) => Redirect::to(&format!("{PREVIEW_PATH}/{id}")).into_response(),
+        // Not an item of this set, no longer pending, or the set was claimed
+        // in the meantime: nothing was struck out.
+        Ok(false) => back_to_preview(&id, "settled"),
+        Err(e) => {
+            tracing::error!("could not exclude item {}: {e}", form.item_id);
+            back_to_preview(&id, "failed")
+        }
     }
-    Redirect::to(&format!("{PREVIEW_PATH}/{id}")).into_response()
 }
 
 /// `POST /devices/changes/{id}/commit` — apply what is left.
@@ -586,10 +617,10 @@ pub async fn commit(
     // button is a hint; this is the gate. Recounted from the stored items so a
     // set that changed since the page rendered cannot be committed against a
     // number the operator typed for a different set.
-    match destructive_count(&sets, &id).await {
-        Ok(0) => {}
-        Ok(expected) => {
-            if form.confirm.trim() != expected.to_string() {
+    match destructive_items(&sets, &id).await {
+        Ok(Destructive { count: 0, .. }) => {}
+        Ok(Destructive { count, .. }) => {
+            if form.confirm.trim() != count.to_string() {
                 return back_to_preview(&id, "unconfirmed");
             }
         }
@@ -599,18 +630,9 @@ pub async fn commit(
         }
     }
 
-    match jobs
-        .enqueue(
-            &NewJob::now(JobKind::ChangeSetCommit).with_payload(serde_json::json!({
-                "changeSetId": set.id,
-                // Carried so the worker can re-check the plan is still the one that
-                // was approved, rather than trusting the id alone.
-                "planHash": set.plan_hash,
-                "expectedItemCount": set.expected_item_count,
-            })),
-        )
-        .await
-    {
+    // The payload carries the plan hash and count so the worker re-checks the
+    // plan is still the one that was approved, rather than trusting the id.
+    match jobs.enqueue(&CommitJobPayload::for_set(&set).job()).await {
         Ok(job) => {
             tracing::info!("queued commit job {} for change set {id}", job.id);
             back_to_preview(&id, "committed")
@@ -632,11 +654,17 @@ pub async fn discard(State(state): State<Arc<AppState>>, Path(id): Path<String>)
         Ok(Some(_)) => return back_to_preview(&id, "settled"),
         _ => return not_found(),
     }
-    if let Err(e) = sets.discard_change_set(&id).await {
-        tracing::error!("could not discard change set {id}: {e}");
-        return back_to_preview(&id, "failed");
+    match sets.discard_change_set(&id).await {
+        Ok(true) => back_to_preview(&id, "discarded"),
+        // A commit claimed it between the read above and this write, or it
+        // was re-armed (part of it has landed): "Discarded. Nothing was
+        // changed." would be false.
+        Ok(false) => back_to_preview(&id, "settled"),
+        Err(e) => {
+            tracing::error!("could not discard change set {id}: {e}");
+            back_to_preview(&id, "failed")
+        }
     }
-    back_to_preview(&id, "discarded")
 }
 
 // ---------------------------------------------------------------------------

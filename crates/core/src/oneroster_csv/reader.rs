@@ -346,4 +346,147 @@ mod tests {
         assert_eq!(loaded.orgs, original.orgs);
         assert_eq!(loaded.users, original.users);
     }
+
+    // -- Bundle semantics (OneRosterCsvBundle) --
+
+    use crate::oneroster_csv::manifest::{ProcessingMode, BUNDLE_FILES};
+    use crate::oneroster_csv::rows::requires_row_meta;
+
+    /// Regression (NoStaleRead): exporting an empty roster over an earlier
+    /// export wrote a manifest listing no files, which the reader took for
+    /// "no manifest" -- and imported every stale CSV in the directory.
+    #[test]
+    fn an_empty_export_over_an_old_one_reads_back_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        write_oneroster_csv(&full_payload(), dir.path()).unwrap();
+        write_oneroster_csv(&SyncPayload::default(), dir.path()).unwrap();
+        assert!(dir.path().join("users.csv").exists(), "stale file still there");
+
+        let loaded = read_oneroster_csv(dir.path()).unwrap();
+        assert!(loaded.users.is_empty() && loaded.orgs.is_empty());
+    }
+
+    #[test]
+    fn a_smaller_export_over_a_larger_one_reads_back_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        write_oneroster_csv(&full_payload(), dir.path()).unwrap();
+        let orgs_only = SyncPayload {
+            orgs: full_payload().orgs,
+            ..Default::default()
+        };
+        write_oneroster_csv(&orgs_only, dir.path()).unwrap();
+        let loaded = read_oneroster_csv(dir.path()).unwrap();
+        assert_eq!(loaded.orgs.len(), 1);
+        assert!(loaded.users.is_empty() && loaded.enrollments.is_empty());
+    }
+
+    /// Regression: a typo'd processing mode was read as `absent`, silently
+    /// skipping the file.
+    #[test]
+    fn a_manifest_mode_that_is_not_a_mode_fails_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        write_oneroster_csv(&full_payload(), dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("manifest.csv"),
+            "propertyName,value\nfile.orgs,bulk\nfile.users,blk\n",
+        )
+        .unwrap();
+        let err = read_oneroster_csv(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("file.users"), "{err}");
+    }
+
+    /// A vendor bulk bundle: standard headers, blank status and
+    /// dateLastModified, a UTF-8 BOM, extra standard columns.
+    #[test]
+    fn a_standard_vendor_bulk_bundle_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("manifest.csv"),
+            "propertyName,value\nmanifest.version,1.0\nfile.orgs,bulk\nfile.enrollments,bulk\nfile.users,absent\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("orgs.csv"),
+            "\u{feff}sourcedId,status,dateLastModified,name,type,identifier,parentSourcedId\nd1,,,District,district,,\ns1,,,School,school,S1,d1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("enrollments.csv"),
+            "sourcedId,status,dateLastModified,classSourcedId,schoolSourcedId,userSourcedId,role,primary,beginDate,endDate\ne1,,,c1,s1,u1,teacher,true,,\n",
+        )
+        .unwrap();
+        let loaded = read_oneroster_csv(dir.path()).unwrap();
+        assert_eq!(loaded.orgs.len(), 2);
+        assert_eq!(loaded.orgs[0].sourced_id, "d1");
+        assert_eq!(loaded.orgs[1].parent.as_deref(), Some("d1"));
+        assert_eq!(loaded.orgs[0].status, Status::Active);
+        assert_eq!(loaded.enrollments[0].primary, Some(true));
+    }
+
+    #[test]
+    fn a_delta_row_without_metadata_fails_naming_file_and_record() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("manifest.csv"),
+            "propertyName,value\nfile.orgs,delta\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("orgs.csv"),
+            "sourcedId,status,dateLastModified,name,type\ns1,tobedeleted,2025-01-15T12:00:00Z,School,school\ns2,,,Other,school\n",
+        )
+        .unwrap();
+        let err = read_oneroster_csv(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("orgs.csv record 2"), "{err}");
+    }
+
+    #[test]
+    fn conforms_to_tla_oneroster_csv_bundle() {
+        let spec = chalk_formal::Spec::load("OneRosterCsvBundle");
+        spec.assert_strings("BundleFiles", BUNDLE_FILES);
+        spec.assert_strings("Modes", ProcessingMode::ALL.map(ProcessingMode::as_str));
+        spec.assert_predicate("ReadModes", ProcessingMode::ALL, |m| m.as_str(), |m| m.is_read());
+        spec.assert_predicate(
+            "MetaRequiredModes",
+            ProcessingMode::ALL,
+            |m| m.as_str(),
+            |m| requires_row_meta(Some(*m)),
+        );
+        let no_manifest_like: Vec<&str> = ProcessingMode::ALL
+            .into_iter()
+            .filter(|m| m.is_read() && requires_row_meta(Some(*m)) == requires_row_meta(None))
+            .map(ProcessingMode::as_str)
+            .collect();
+        assert_eq!(no_manifest_like, vec![spec.value("NoManifestMode").to_string().trim_matches('"')]);
+
+        // What the writer puts in the manifest for a written / unwritten file.
+        let dir = tempfile::tempdir().unwrap();
+        let orgs_only = SyncPayload {
+            orgs: full_payload().orgs,
+            ..Default::default()
+        };
+        write_oneroster_csv(&orgs_only, dir.path()).unwrap();
+        let manifest = Manifest::from_dir(dir.path()).unwrap();
+        spec.assert_value("WrittenMode", manifest.mode("orgs.csv").unwrap().as_str());
+        spec.assert_value("UnwrittenMode", manifest.mode("users.csv").unwrap().as_str());
+
+        // Header forms: the writer's, and both forms the reader accepts.
+        let header = std::fs::read_to_string(dir.path().join("orgs.csv")).unwrap();
+        let written_form = if header.contains("parentSourcedId") {
+            "oneroster"
+        } else {
+            "chalk"
+        };
+        spec.assert_value("WrittenHeaderForm", written_form);
+        let forms = [
+            ("oneroster", "sourcedId,name,type,parentSourcedId\ns1,S,school,d1\n"),
+            ("chalk", "sourcedId,name,type,parent,children\ns1,S,school,d1,\n"),
+        ];
+        spec.assert_predicate("HeaderForms", forms, |(n, _)| *n, |(_, body)| {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("orgs.csv"), body).unwrap();
+            read_oneroster_csv(d.path())
+                .is_ok_and(|p| p.orgs.len() == 1 && p.orgs[0].parent.as_deref() == Some("d1"))
+        });
+    }
 }

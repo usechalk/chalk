@@ -11,8 +11,8 @@
 (*                                                                         *)
 (* Abstractions: a fixed universe of four rules an admin may add or       *)
 (* delete, two technicians who may be suspended and reinstated, and       *)
-(* tickets arriving with any category/school combination. r2 and r3 were  *)
-(* created in the same instant, so ties on age happen. A driver may hand  *)
+(* tickets arriving with any category/school combination. rules 2 and 3   *)
+(* were created in the same instant, so ties on age happen. A driver may hand  *)
 (* the rules back in any order, so best_match is evaluated over every     *)
 (* ordering of the present rules.                                          *)
 (*                                                                         *)
@@ -35,13 +35,14 @@ CatchAllWord == "any"
 
 CONSTANTS Techs
 
-\* The rule universe: id, category ("*" = any), school ("*" = any), the
-\* technician, and created_at as an age tick (smaller = older).
+\* The rule universe: id (its rank in id order), category ("*" = any),
+\* school ("*" = any), the technician, and created_at as an age tick
+\* (smaller = older).
 Rules == {
-    [id |-> "r1", cat |-> "*",  school |-> "*", tech |-> "t1", age |-> 1],
-    [id |-> "r2", cat |-> "hw", school |-> "*", tech |-> "t2", age |-> 2],
-    [id |-> "r3", cat |-> "hw", school |-> "*", tech |-> "t1", age |-> 2],
-    [id |-> "r4", cat |-> "hw", school |-> "a", tech |-> "t2", age |-> 3]
+    [id |-> 1, cat |-> "*",  school |-> "*", tech |-> "t1", age |-> 1],
+    [id |-> 2, cat |-> "hw", school |-> "*", tech |-> "t2", age |-> 2],
+    [id |-> 3, cat |-> "hw", school |-> "*", tech |-> "t1", age |-> 2],
+    [id |-> 4, cat |-> "hw", school |-> "a", tech |-> "t2", age |-> 3]
 }
 Cats    == {"hw", "net", "none"}
 Schools == {"a", "b", "none"}

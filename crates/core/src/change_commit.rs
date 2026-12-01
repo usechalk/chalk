@@ -246,6 +246,121 @@ pub async fn commit_change_set_with(
     Ok(Ok(outcome))
 }
 
+/// A re-arm that went through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rearmed {
+    /// Items moved back to `pending`.
+    pub items: i64,
+    /// Of those, how many had an unknown outcome and may already have landed.
+    pub indeterminate: i64,
+    /// The commit job queued to apply them.
+    pub job_id: String,
+}
+
+/// Why a re-arm was refused. Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RearmRefusal {
+    NotFound,
+    /// No failed, unknown or never-attempted item.
+    NothingToRetry,
+    /// Planned or discarded (nothing to come back from), or `committing`
+    /// inside the liveness window.
+    NotRearmable { shown: ChangeSetDisplayStatus },
+    /// A commit job for this set is still `running`. If its worker died, the
+    /// job queue fails it once its lease lapses, and the re-arm is then
+    /// allowed.
+    CommitStillRunning { job_id: String },
+}
+
+/// `chalk devices changeset retry-failed`: move the failed, unknown and
+/// never-attempted items of a finished (or interrupted) commit back to
+/// `pending`, return the set to `planned`, and queue a commit job for them.
+///
+/// The guard is the point. A set whose stored status cannot become `planned`
+/// is refused; a `committing` set must be interrupted (its claim older than
+/// the liveness window) **and** have no commit job still running — re-arming
+/// under a live commit loop lets a second worker claim the set and apply the
+/// same items concurrently. The repository's own conditional `UPDATE` checks
+/// the status and window again, atomically.
+pub async fn rearm_for_retry(
+    sets: &Arc<dyn ChangeSetRepository>,
+    jobs: &Arc<dyn JobRepository>,
+    change_set_id: &str,
+) -> Result<std::result::Result<Rearmed, RearmRefusal>> {
+    let Some(set) = sets.get_change_set(change_set_id).await? else {
+        return Ok(Err(RearmRefusal::NotFound));
+    };
+    let before = sets.item_status_counts(change_set_id).await?;
+    if before.retryable() == 0 {
+        return Ok(Err(RearmRefusal::NothingToRetry));
+    }
+    let now = chrono::Utc::now();
+    let interrupted_or_finished = match set.status {
+        ChangeSetStatus::Committing => set.is_interrupted(now),
+        status => status.can_transition_to(ChangeSetStatus::Planned),
+    };
+    if !interrupted_or_finished {
+        return Ok(Err(RearmRefusal::NotRearmable {
+            shown: before.display_status(&set, now),
+        }));
+    }
+    if set.status == ChangeSetStatus::Committing {
+        if let Some(job_id) = running_commit_job(jobs, change_set_id).await? {
+            return Ok(Err(RearmRefusal::CommitStillRunning { job_id }));
+        }
+    }
+
+    let items = sets.rearm_failed_items(change_set_id).await?;
+    let after = sets
+        .get_change_set(change_set_id)
+        .await?
+        .ok_or_else(|| ChalkError::Sync(format!("change set {change_set_id} vanished")))?;
+    if after.status != ChangeSetStatus::Planned {
+        // The repository's guard refused: something moved the set between
+        // the read above and the write.
+        let shown = sets
+            .item_status_counts(change_set_id)
+            .await?
+            .display_status(&after, chrono::Utc::now());
+        return Ok(Err(RearmRefusal::NotRearmable { shown }));
+    }
+
+    // The hash and count are unchanged by a re-arm (items are re-armed, not
+    // added), so the payload approves exactly the plan that was approved.
+    let job = jobs.enqueue(&CommitJobPayload::for_set(&after).job()).await?;
+    Ok(Ok(Rearmed {
+        items,
+        indeterminate: before.indeterminate,
+        job_id: job.id,
+    }))
+}
+
+/// The id of a `running` commit job for this set, if there is one.
+async fn running_commit_job(
+    jobs: &Arc<dyn JobRepository>,
+    change_set_id: &str,
+) -> Result<Option<String>> {
+    let filter = JobFilter {
+        kind: Some(JobKind::ChangeSetCommit),
+        status: Some(JobStatus::Running),
+    };
+    let mut offset = 0i64;
+    loop {
+        let page = jobs
+            .list_jobs(&filter, PageRequest::new(BATCH, offset))
+            .await?;
+        if let Some(job) = page.items.iter().find(|j| {
+            CommitJobPayload::from_job(j).is_ok_and(|p| p.change_set_id == change_set_id)
+        }) {
+            return Ok(Some(job.id.clone()));
+        }
+        if page.items.len() < BATCH as usize {
+            return Ok(None);
+        }
+        offset += page.items.len() as i64;
+    }
+}
+
 /// Apply every Google-targeted item, grouped so each operation goes out once.
 ///
 /// Items with no `google_device_id` are failed rather than sent: Google is

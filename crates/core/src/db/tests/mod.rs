@@ -90,31 +90,93 @@ fn close_of(src: &str, open: usize) -> Option<usize> {
 
 /// Every SQL string literal in `body`, in order, whitespace-collapsed.
 pub(crate) fn sql_literals(body: &str) -> Vec<String> {
+    sql_literals_at(body).into_iter().map(|(_, s)| s).collect()
+}
+
+/// [`sql_literals`] with each literal's byte offset in `body`.
+fn sql_literals_at(body: &str) -> Vec<(usize, String)> {
     const KEYWORDS: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "SET LOCAL", "WITH"];
     let mut out = Vec::new();
-    let mut rest = body;
-    while let Some(q) = rest.find('"') {
-        let after = &rest[q + 1..];
-        let mut end = 0;
-        let bytes = after.as_bytes();
+    let mut offset = 0;
+    while let Some(q) = body[offset..].find('"') {
+        let start = offset + q + 1;
+        let bytes = body.as_bytes();
+        let mut end = start;
         while end < bytes.len() && bytes[end] != b'"' {
             if bytes[end] == b'\\' {
                 end += 1;
             }
             end += 1;
         }
-        let lit = &after[..end.min(after.len())];
+        let lit = &body[start..end.min(body.len())];
         let collapsed = lit
             .replace("\\\n", " ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if KEYWORDS.iter().any(|k| collapsed.trim_start().starts_with(k)) {
-            out.push(collapsed);
+        if KEYWORDS.iter().any(|k| collapsed.starts_with(k)) {
+            out.push((start, collapsed));
         }
-        rest = &after[(end + 1).min(after.len())..];
+        offset = (end + 1).min(body.len());
     }
     out
+}
+
+/// The first SQL statement `fn name` executes: its first SQL literal, or —
+/// when a call to another function of `src` comes first (a `lock_*` helper,
+/// say) — that function's first statement.
+pub(crate) fn first_statement(src: &str, name: &str) -> Option<String> {
+    let body = fn_body(src, name);
+    let literal = sql_literals_at(body).into_iter().next();
+    let helper = top_level_fns(src)
+        .into_iter()
+        .filter(|f| f != name)
+        // Only helpers that themselves run SQL (`lock_item_stock`, not
+        // `datetime_to_str`), and only names defined once.
+        .filter(|f| {
+            src.matches(&format!("fn {f}(")).count() + src.matches(&format!("fn {f}<")).count() == 1
+                && statement_calls(fn_body(src, f)) > 0
+        })
+        .filter_map(|f| {
+            let call = format!("{f}(");
+            body.match_indices(&call)
+                .find(|(i, _)| {
+                    let before = body[..*i].chars().next_back();
+                    !matches!(before, Some(c) if c.is_alphanumeric() || c == '_')
+                        && !body[..*i].ends_with("fn ")
+                })
+                .map(|(i, _)| (i, f))
+        })
+        .min_by_key(|(i, _)| *i);
+    match (literal, helper) {
+        (Some((li, sql)), Some((hi, _))) if li < hi => Some(sql),
+        (_, Some((_, f))) => first_statement(src, &f),
+        (Some((_, sql)), None) => Some(sql),
+        (None, None) => None,
+    }
+}
+
+/// How many SQL statements `body` issues directly.
+pub(crate) fn statement_calls(body: &str) -> usize {
+    ["sqlx::query(", "sqlx::query_as(", "sqlx::query_scalar(", "dyn_query("]
+        .iter()
+        .map(|call| body.matches(call).count())
+        .sum()
+}
+
+/// Names of the free functions defined at the top level of `src`.
+fn top_level_fns(src: &str) -> Vec<String> {
+    src.lines()
+        .filter_map(|line| {
+            let rest = line
+                .strip_prefix("async fn ")
+                .or_else(|| line.strip_prefix("fn "))
+                .or_else(|| line.strip_prefix("pub(crate) fn "))
+                .or_else(|| line.strip_prefix("pub(crate) async fn "))?;
+            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+            Some(rest[..end].to_string())
+        })
+        .collect()
 }
 
 #[test]

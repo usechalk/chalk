@@ -61,7 +61,11 @@ Strategy == [
     finish_commit             |-> "single_statement",
     claim_for_commit          |-> "locked_read",
     rearm_failed_items        |-> "write_first",
-    consume_for_repair        |-> "locked_read"
+    create_attestation        |-> "write_first",
+    create_repair             |-> "write_first",
+    consume_for_repair        |-> "write_first",
+    create_holding            |-> "write_first",
+    adjust_item_total         |-> "write_first"
 ]
 Shape == [
     create_ticket             |-> "counter",
@@ -77,7 +81,11 @@ Shape == [
     finish_commit             |-> "guard",
     claim_for_commit          |-> "guard",
     rearm_failed_items        |-> "guard",
-    consume_for_repair        |-> "budget"
+    create_attestation        |-> "guard",
+    create_repair             |-> "guard",
+    consume_for_repair        |-> "budget",
+    create_holding            |-> "budget",
+    adjust_item_total         |-> "budget"
 ]
 \* Change-set status moves, each a conditional write on the stored status:
 \* <<operation, from, to>>. "committing*" is a committing set whose commit

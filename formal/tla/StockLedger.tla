@@ -56,7 +56,7 @@ VARIABLES
     holdings,   \* set of [id, item, qty, open]
     parts,      \* set of [id, item, qty, repairWasOpen]
     repairOpen, \* the one repair: open?
-    nextId,
+    nextId,     \* id counter, and the model's budget of stock movements
     alerts,     \* item -> low-stock emails sent
     crossings,  \* item -> ghost: times available went from above to at/below the threshold
     pc          \* desk -> in-flight issue request
@@ -155,12 +155,14 @@ Adjust(i, t) ==
         after  == t - Issued(i) - Consumed(i)
     IN
     /\ ~deleted[i]
+    /\ nextId <= MaxIds                     \* adjustments spend the move budget too
     /\ t # total[i]
     /\ t >= Issued(i) + Consumed(i)
     /\ total' = [total EXCEPT ![i] = t]
+    /\ nextId' = nextId + 1
     /\ Alert(i, before, after)
     /\ Ghost(i, before, after)
-    /\ UNCHANGED <<deleted, holdings, parts, repairOpen, nextId, pc>>
+    /\ UNCHANGED <<deleted, holdings, parts, repairOpen, pc>>
 
 \* -- return_item: any holding id can be posted under any item's URL ------
 Return(i, h) ==

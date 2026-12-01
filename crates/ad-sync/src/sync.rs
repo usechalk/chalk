@@ -1062,6 +1062,10 @@ fn base_dn_to_domain(base_dn: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "sync/tests.rs"]
+mod engine_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
@@ -2058,12 +2062,15 @@ mod tests {
         let user = make_test_user("u1", "John", "Doe", RoleType::Student);
         let hash = compute_field_hash(&user);
 
+        // The state records the OU the engine places this user in
+        // (/Students/{school}/{grade}); an account in any other OU is moved,
+        // even with an unchanged field hash.
         let sync_state = AdSyncUserState {
             user_sourced_id: "u1".to_string(),
-            ad_dn: "CN=John Doe,OU=Students,DC=example,DC=com".to_string(),
+            ad_dn: "CN=John Doe,OU=09,OU=Lincoln HS,OU=Students,DC=example,DC=com".to_string(),
             ad_sam_account_name: "jdoe".to_string(),
             ad_upn: Some("jdoe@example.com".to_string()),
-            ad_ou: "OU=Students,DC=example,DC=com".to_string(),
+            ad_ou: "OU=09,OU=Lincoln HS,OU=Students,DC=example,DC=com".to_string(),
             field_hash: hash,
             sync_status: AdSyncStatus::Synced,
             initial_password: None,

@@ -270,5 +270,27 @@ mod tests {
         assert!(first_line.contains("username"));
         assert!(first_line.contains("givenName"));
         assert!(first_line.contains("familyName"));
+        // OneRoster 1.1 column names, so any standard consumer can read it.
+        assert!(first_line.contains("orgSourcedIds"));
+        assert!(first_line.contains("agentSourcedIds"));
+        let classes = std::fs::read_to_string(dir.path().join("classes.csv")).unwrap();
+        let header = classes.lines().next().unwrap();
+        for col in ["courseSourcedId", "schoolSourcedId", "termSourcedIds"] {
+            assert!(header.contains(col), "{col} missing from {header}");
+        }
+    }
+
+    #[test]
+    fn test_manifest_marks_unwritten_files_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = SyncPayload {
+            orgs: sample_payload().orgs,
+            ..Default::default()
+        };
+        write_oneroster_csv(&payload, dir.path()).unwrap();
+        let manifest = std::fs::read_to_string(dir.path().join("manifest.csv")).unwrap();
+        assert!(manifest.contains("file.orgs,bulk"));
+        assert!(manifest.contains("file.users,absent"));
+        assert!(manifest.contains("file.demographics,absent"));
     }
 }

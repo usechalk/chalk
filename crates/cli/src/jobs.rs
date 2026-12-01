@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chalk_core::change_commit::commit_change_set_with;
+use chalk_core::change_commit::{commit_change_set_with, CommitJobPayload};
 use chalk_core::config::ChalkConfig;
 use chalk_core::db::repository::{ChangeSetRepository, JobRepository, TenantConfigRepo};
 use chalk_core::error::{ChalkError, Result};
@@ -171,7 +171,7 @@ impl JobHandler for DeviceSyncHandler {
 /// Registering this is what fills the `change_set_commit` kind the runner
 /// previously reported as unhandled at startup. It writes to a district's
 /// records, so `max_attempts` is 1: a failed commit is re-armed by a person
-/// through `chalk jobs retry`, never by the runner.
+/// through `chalk devices changeset retry-failed`, never by the runner.
 pub struct ChangeSetCommitHandler {
     sets: Arc<dyn ChangeSetRepository>,
     /// Shares `DeviceSyncHandler`'s resolver so the commit path and the sync
@@ -234,21 +234,10 @@ impl JobHandler for ChangeSetCommitHandler {
         // The payload carries the hash and count the operator's preview was
         // built from, not just the id — so a set whose rows drifted between
         // preview and worker is refused rather than applied.
-        let id = job
-            .payload
-            .get("changeSetId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ChalkError::Sync("commit job has no changeSetId".into()))?;
-        let plan_hash = job
-            .payload
-            .get("planHash")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ChalkError::Sync("commit job has no planHash".into()))?;
-        let expected = job
-            .payload
-            .get("expectedItemCount")
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| ChalkError::Sync("commit job has no expectedItemCount".into()))?;
+        let payload = CommitJobPayload::from_job(job)?;
+        let id = payload.change_set_id.as_str();
+        let plan_hash = payload.plan_hash.as_str();
+        let expected = payload.expected_item_count;
 
         info!(job_id = job.id, change_set = id, "committing change set");
 
