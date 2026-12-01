@@ -11,4 +11,15 @@ ignore = [
     # rsa Marvin Attack — applies to decryption only; we use rsa for OIDC
     # JWK generation + signing only. No upstream fix exists.
     "RUSTSEC-2023-0071",
+    # basic-toml unmaintained. Reached only through askama_derive, the
+    # template proc-macro, which uses it at COMPILE time to read askama.toml.
+    # Nothing of it is linked into the binary or sees runtime input. Drop this
+    # once askama moves to `toml` (its successor named in the advisory).
+    "RUSTSEC-2026-0374",
+    # chrono unmaintained. No vulnerability, and no patched release exists by
+    # definition. chrono is the timestamp type of every model, both database
+    # drivers (sqlx's chrono feature) and the serde wire format, so replacing
+    # it with jiff or time is its own migration, not a dependency bump. Track
+    # it as planned work and revisit if an actual vulnerability is filed.
+    "RUSTSEC-2026-0543",
 ]

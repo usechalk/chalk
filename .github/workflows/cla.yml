@@ -28,7 +28,11 @@ jobs:
           path-to-document: "https://github.com/usechalk/chalk/blob/main/CLA.md"
           path-to-signatures: "signatures/cla.json"
           branch: "main"
-          allowlist: "dependabot[bot],renovate[bot],github-actions[bot]"
+          # `Claude` is the git author of commits Claude Code makes on the
+          # maintainers' behalf; it has no GitHub account, so the action can
+          # only match it by author name. The maintainer who directs that work
+          # is the contributor of record and has accepted the CLA terms.
+          allowlist: "dependabot[bot],renovate[bot],github-actions[bot],Claude"
           custom-notsigned-prcomment: >-
             Thank you for your contribution! Before we can merge this PR, you need to sign our
             [Contributor License Agreement](https://github.com/usechalk/chalk/blob/main/CLA.md).
