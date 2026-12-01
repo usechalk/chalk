@@ -4,7 +4,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
-use crate::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 
 /// The `limit` requested on every page of a OneRoster collection.
 pub const PAGE_LIMIT: u64 = 100;

@@ -20,8 +20,8 @@
 \* @covers crates/idp/src/picture.rs
 \* @covers crates/idp/src/qr.rs
 \* @covers crates/idp/src/portal.rs
-\* @covers crates/core/src/models/idp.rs
-\* @covers crates/core/src/models/sso.rs
+\* @covers crates/model/src/models/idp.rs
+\* @covers crates/model/src/models/sso.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

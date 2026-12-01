@@ -6,7 +6,7 @@
 (* Models: crates/console/src/kb.rs (create; edit_page hands out the       *)
 (* article's version; update saves only if that version is still current, *)
 (* otherwise re-shows the form with the current version; the portal's     *)
-(* published-only reads) and crates/core/src/models/kb.rs (a new article  *)
+(* published-only reads) and crates/model/src/models/kb.rs (a new article  *)
 (* is a draft).                                                             *)
 (*                                                                         *)
 (* Abstractions: one article; the version is a counter standing for its   *)
@@ -20,7 +20,7 @@
 (* article starts as a draft; every open form can still be resolved.      *)
 (***************************************************************************)
 \* @covers crates/console/src/kb.rs
-\* @covers crates/core/src/models/kb.rs
+\* @covers crates/model/src/models/kb.rs
 EXTENDS Integers
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

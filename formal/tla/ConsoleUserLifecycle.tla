@@ -3,7 +3,7 @@
 (* Console accounts: creation from the console form and the CLI           *)
 (* bootstrap, the Active/Disabled toggle, and what each role may do.       *)
 (*                                                                         *)
-(* Models: crates/core/src/models/console_user.rs (ConsoleRole, its rank   *)
+(* Models: crates/model/src/models/console_user.rs (ConsoleRole, its rank   *)
 (* and capabilities, ConsoleUserStatus and its one transition, the fail-  *)
 (* closed decoders, normalize_console_email, validate_console_password),   *)
 (* crates/cli/src/commands/console_users.rs (`chalk console-users add`),   *)
@@ -23,7 +23,7 @@
 (* names only display_name, password_hash, role and status) nor the role;  *)
 (* status only moves along StatusTransitions.                              *)
 (***************************************************************************)
-\* @covers crates/core/src/models/console_user.rs
+\* @covers crates/model/src/models/console_user.rs
 \* @covers crates/cli/src/commands/console_users.rs
 \* @covers crates/console/src/lib.rs
 EXTENDS Naturals, FiniteSets

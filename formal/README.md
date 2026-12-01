@@ -37,14 +37,14 @@ name the subsystem or protocol (`TicketLifecycle`, `WebhookDelivery`,
 (***************************************************************************)
 (* Helpdesk tickets: status workflow, SLA clock, and concurrent edits.     *)
 (*                                                                         *)
-(* Models: crates/core/src/models/ticket.rs (TicketStatus and its rules),  *)
+(* Models: crates/model/src/models/ticket.rs (TicketStatus and its rules),  *)
 (* crates/core/src/ticket_service.rs (the only writer of status).          *)
 (* Abstractions: tickets are opaque ids; time is a tick counter.           *)
 (* Properties: a closed ticket never reopens except via Reopen; the SLA    *)
 (* clock runs exactly in Open/InProgress; every ticket eventually settles  *)
 (* under weak fairness of technician actions.                              *)
 (***************************************************************************)
-\* @covers crates/core/src/models/ticket.rs
+\* @covers crates/model/src/models/ticket.rs
 \* @covers crates/core/src/ticket_service.rs
 EXTENDS Naturals, FiniteSets
 

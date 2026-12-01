@@ -8,16 +8,16 @@ use chalk_formal::{Spec, Value};
 use chrono::{Duration, Utc};
 
 use super::{first_statement, fn_body, production, statement_calls};
-use crate::db::repository::{
-    AtomicStrategy, ChangeSetRepository, TicketRepository, ATOMIC_OPERATIONS, CHANGE_SET_MOVES,
-};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::change_set::{
+use chalk_model::models::change_set::{
     ChangeSet, ChangeSetKind, ChangeSetOp, ChangeSetStatus, CommitClaim, NewChangeSetItem,
     RemoteTarget,
 };
-use crate::models::ticket::Ticket;
+use chalk_model::models::ticket::Ticket;
+use chalk_model::repository::{
+    AtomicStrategy, ChangeSetRepository, TicketRepository, ATOMIC_OPERATIONS, CHANGE_SET_MOVES,
+};
 
 const SQLITE: &str = include_str!("../sqlite.rs");
 const POSTGRES: &str = include_str!("../postgres.rs");

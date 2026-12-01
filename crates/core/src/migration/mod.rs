@@ -11,8 +11,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::connectors::SyncPayload;
-use crate::error::{ChalkError, Result};
 use crate::oneroster_csv::read_oneroster_csv;
+use chalk_model::error::{ChalkError, Result};
 
 /// The source platform being migrated from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

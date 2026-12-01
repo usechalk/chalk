@@ -3,7 +3,7 @@
 (* The repository operations whose correctness depends on atomicity, run   *)
 (* by two concurrent requests against either driver.                       *)
 (*                                                                         *)
-(* Models: crates/core/src/db/repository.rs (the contracts, and the       *)
+(* Models: crates/model/src/repository.rs (the contracts, and the       *)
 (* ATOMIC_OPERATIONS table naming each operation's implementation          *)
 (* strategy), crates/core/src/db/sqlite.rs and crates/core/src/db/         *)
 (* postgres.rs (the implementations).                                      *)
@@ -33,7 +33,7 @@
 (* at most one commit loop runs per change set and a discarded set stays   *)
 (* discarded; every request finishes.                                      *)
 (***************************************************************************)
-\* @covers crates/core/src/db/repository.rs
+\* @covers crates/model/src/repository.rs
 \* @covers crates/core/src/db/sqlite.rs
 \* @covers crates/core/src/db/postgres.rs
 EXTENDS Naturals, FiniteSets

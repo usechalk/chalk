@@ -14,7 +14,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 
 use super::models::EncryptedPayload;
 
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn conforms_to_tla_webhook_crypto() {
-        use crate::webhooks::models::WebhookSecurityMode;
+        use chalk_model::webhooks::models::WebhookSecurityMode;
         let spec = chalk_formal::Spec::load("WebhookCrypto");
         spec.assert_strings(
             "SecurityModes",

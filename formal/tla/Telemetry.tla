@@ -13,7 +13,7 @@
 (* FirstReportDelaySecs after startup, then one every ReportIntervalSecs,  *)
 (* the last attempt kept outside the task that runs it),                   *)
 (* crates/telemetry/src/lib.rs (off by default),                           *)
-(* crates/core/src/config.rs (TelemetryConfig::validate, run by            *)
+(* crates/model/src/config.rs (TelemetryConfig::validate, run by            *)
 (* ChalkConfig::validate before any process starts: a set `endpoint` must  *)
 (* be an absolute URL with a host, https unless the host is in             *)
 (* PlainHttpHosts), and                                                    *)
@@ -50,7 +50,7 @@
 \* @covers crates/telemetry/src/models.rs
 \* @covers crates/telemetry/src/collector.rs
 \* @covers crates/telemetry/src/reporter.rs
-\* @covers crates/core/src/config.rs
+\* @covers crates/model/src/config.rs
 \* @covers crates/cli/src/commands/serve.rs
 EXTENDS Naturals, Sequences, FiniteSets
 

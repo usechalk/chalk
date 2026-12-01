@@ -8,11 +8,11 @@
 use super::providers::{clean_message_id, parser_for, GenericInbound, PostmarkInbound};
 use super::*;
 
-use crate::config::HelpdeskConfig;
-use crate::db::repository::{TicketRepository, UserRepository};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::common::{RoleType, Status};
+use chalk_model::config::HelpdeskConfig;
+use chalk_model::models::common::{RoleType, Status};
+use chalk_model::repository::{TicketRepository, UserRepository};
 use chrono::{TimeZone, Utc};
 
 /// A repository with the one roster row these tests attribute mail to.
@@ -104,7 +104,7 @@ async fn automatic_mail_never_becomes_a_ticket() {
     assert_eq!(
         repo.count_tickets(
             &Default::default(),
-            &crate::models::ticket::TicketScope::Unrestricted
+            &chalk_model::models::ticket::TicketScope::Unrestricted
         )
         .await
         .unwrap(),
@@ -187,7 +187,7 @@ async fn a_redelivered_message_does_not_make_a_second_ticket() {
     assert_eq!(
         repo.count_tickets(
             &Default::default(),
-            &crate::models::ticket::TicketScope::Unrestricted
+            &chalk_model::models::ticket::TicketScope::Unrestricted
         )
         .await
         .unwrap(),
@@ -280,7 +280,7 @@ async fn a_reply_threads_onto_the_ticket_it_answers() {
     assert_eq!(
         repo.count_tickets(
             &Default::default(),
-            &crate::models::ticket::TicketScope::Unrestricted
+            &chalk_model::models::ticket::TicketScope::Unrestricted
         )
         .await
         .unwrap(),
@@ -846,7 +846,7 @@ async fn a_reply_to_an_earlier_mailed_reply_threads_onto_the_same_ticket() {
     assert_eq!(
         repo.count_tickets(
             &Default::default(),
-            &crate::models::ticket::TicketScope::Unrestricted
+            &chalk_model::models::ticket::TicketScope::Unrestricted
         )
         .await
         .unwrap(),
@@ -871,9 +871,9 @@ async fn the_requesters_mailed_reply_reopens_but_is_not_a_first_response() {
     };
     repo.update_ticket(
         &id,
-        &crate::models::ticket::TicketPatch::status_change(
-            crate::models::ticket::TicketStatus::Open,
-            crate::models::ticket::TicketStatus::Resolved,
+        &chalk_model::models::ticket::TicketPatch::status_change(
+            chalk_model::models::ticket::TicketStatus::Open,
+            chalk_model::models::ticket::TicketStatus::Resolved,
             Utc::now(),
         ),
     )
@@ -896,7 +896,7 @@ async fn the_requesters_mailed_reply_reopens_but_is_not_a_first_response() {
     );
     assert_eq!(
         t.status,
-        crate::models::ticket::TicketStatus::Open,
+        chalk_model::models::ticket::TicketStatus::Open,
         "it came back to IT"
     );
     assert!(t.resolved_at.is_none());
@@ -917,9 +917,9 @@ async fn a_third_partys_mailed_reply_neither_reopens_nor_counts_as_an_answer() {
     };
     repo.update_ticket(
         &id,
-        &crate::models::ticket::TicketPatch::status_change(
-            crate::models::ticket::TicketStatus::Open,
-            crate::models::ticket::TicketStatus::Resolved,
+        &chalk_model::models::ticket::TicketPatch::status_change(
+            chalk_model::models::ticket::TicketStatus::Open,
+            chalk_model::models::ticket::TicketStatus::Resolved,
             Utc::now(),
         ),
     )
@@ -930,7 +930,10 @@ async fn a_third_partys_mailed_reply_neither_reopens_nor_counts_as_an_answer() {
     cc.in_reply_to = vec!["q1@x".into()];
     assert_eq!(replied_to(ing.ingest(cc).await.unwrap()), Some(id.clone()));
     let t = repo.get_ticket(&id).await.unwrap().unwrap();
-    assert_eq!(t.status, crate::models::ticket::TicketStatus::Resolved);
+    assert_eq!(
+        t.status,
+        chalk_model::models::ticket::TicketStatus::Resolved
+    );
     assert!(t.first_response_at.is_none());
 }
 

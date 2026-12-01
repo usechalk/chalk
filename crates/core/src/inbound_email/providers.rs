@@ -16,7 +16,7 @@ use super::{
     auto_submitted_is_automatic, precedence_is_automatic, Authentication, InboundAttachment,
     InboundEmailParser, InboundMessage, AUTOMATIC_HEADERS,
 };
-use crate::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 
 /// The parser an operator asked for, by the name they put in `provider =`.
 pub fn parser_for(name: &str) -> Option<Box<dyn InboundEmailParser>> {
@@ -175,8 +175,9 @@ impl InboundEmailParser for PostmarkInbound {
 /// `X-Spam-Tests` are its own; a copy the sender planted further down is
 /// never the one read.
 pub fn postmark_authentication(from: &str, received_spf: &str, spam_tests: &str) -> Authentication {
-    let Some(from_domain) = crate::email::email_domain(&crate::email::address_from_header(from))
-        .filter(|d| !d.is_empty())
+    let Some(from_domain) =
+        chalk_model::email::email_domain(&chalk_model::email::address_from_header(from))
+            .filter(|d| !d.is_empty())
     else {
         return Authentication::Unverified;
     };
@@ -204,7 +205,7 @@ fn spf_envelope_domain(received_spf: &str) -> Option<String> {
         .chars()
         .take_while(|c| !matches!(c, ';' | ' ' | '\t'))
         .collect();
-    crate::email::email_domain(value.trim_matches(['<', '>', '"'])).filter(|d| !d.is_empty())
+    chalk_model::email::email_domain(value.trim_matches(['<', '>', '"'])).filter(|d| !d.is_empty())
 }
 
 /// Relaxed alignment: the same domain, or one a subdomain of the other at a

@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 
-use crate::db::repository::{OrgRepository, SyncRepository, UserRepository};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::common::{OrgType, RoleType, Status};
-use crate::models::org::Org;
-use crate::models::sync::{AbsenceRequest, AbsenceSweep};
-use crate::models::user::User;
-use crate::webhooks::models::EntityType;
+use chalk_model::models::common::{OrgType, RoleType, Status};
+use chalk_model::models::org::Org;
+use chalk_model::models::sync::{AbsenceRequest, AbsenceSweep};
+use chalk_model::models::user::User;
+use chalk_model::repository::{OrgRepository, SyncRepository, UserRepository};
+use chalk_model::webhooks::models::EntityType;
 
 async fn repo() -> SqliteRepository {
     match DatabasePool::new_sqlite_memory().await.unwrap() {

@@ -22,12 +22,12 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::config::HelpdeskConfig;
-use crate::db::repository::AssetRepository;
-use crate::error::{ChalkError, Result};
-use crate::models::asset::AssetFilter;
-use crate::models::page::PageRequest;
-use crate::models::ticket::{Ticket, TicketPriority, TicketSource};
+use chalk_model::config::HelpdeskConfig;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::asset::AssetFilter;
+use chalk_model::models::page::PageRequest;
+use chalk_model::models::ticket::{Ticket, TicketPriority, TicketSource};
+use chalk_model::repository::AssetRepository;
 
 /// The longest a subject may be. Long enough for a real sentence, short enough
 /// that a queue row stays readable.
@@ -133,7 +133,7 @@ pub struct TicketService {
     assets: Option<Arc<dyn AssetRepository>>,
     /// Absent when no routing rules are configured or the repository is not
     /// wired. Tickets simply arrive unassigned, as they always did.
-    routing: Option<Arc<dyn crate::db::repository::RoutingRuleRepository>>,
+    routing: Option<Arc<dyn chalk_model::repository::RoutingRuleRepository>>,
 }
 
 impl TicketService {
@@ -150,7 +150,7 @@ impl TicketService {
     /// console. That symmetry is the whole reason the service exists.
     pub fn with_routing(
         mut self,
-        routing: Arc<dyn crate::db::repository::RoutingRuleRepository>,
+        routing: Arc<dyn chalk_model::repository::RoutingRuleRepository>,
     ) -> Self {
         self.routing = Some(routing);
         self
@@ -245,7 +245,7 @@ impl TicketService {
     /// guessing an owner we could not check is worse than leaving it in the
     /// unassigned queue where somebody will see it.
     async fn route(
-        routing: &dyn crate::db::repository::RoutingRuleRepository,
+        routing: &dyn chalk_model::repository::RoutingRuleRepository,
         category: Option<&str>,
         school: Option<&str>,
     ) -> Option<String> {
@@ -263,7 +263,7 @@ impl TicketService {
                 return None;
             }
         };
-        crate::models::routing::best_match(&rules, category, school, |tech| {
+        chalk_model::models::routing::best_match(&rules, category, school, |tech| {
             routable
                 .as_ref()
                 .is_none_or(|ids| ids.iter().any(|id| id == tech))

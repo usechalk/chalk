@@ -7,16 +7,18 @@
 use super::*;
 
 use crate::change_plan::{plan_change, PlannedChange};
-use crate::db::repository::{AssetEventRepository, AssetRepository, OrgRepository, UserRepository};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::asset::{Asset, AssetEventFilter, AssetEventType, AssetFilter, AssetSort};
-use crate::models::change_set::ChangeSetStatus;
-use crate::models::common::{OrgType, RoleType, Status};
-use crate::models::device_action::{ChangeStatusAction, DeprovisionReason};
-use crate::models::org::Org;
-use crate::models::user::User;
 use crate::remote_write::{RemoteOutcome, RemoteResult, RemoteWriter};
+use chalk_model::models::asset::{Asset, AssetEventFilter, AssetEventType, AssetFilter, AssetSort};
+use chalk_model::models::change_set::ChangeSetStatus;
+use chalk_model::models::common::{OrgType, RoleType, Status};
+use chalk_model::models::device_action::{ChangeStatusAction, DeprovisionReason};
+use chalk_model::models::org::Org;
+use chalk_model::models::user::User;
+use chalk_model::repository::{
+    AssetEventRepository, AssetRepository, OrgRepository, UserRepository,
+};
 use chrono::{TimeZone, Utc};
 
 struct Fx {
@@ -546,7 +548,7 @@ async fn google_move_set(f: &Fx, id: &str, devices: &[(&str, &str)]) {
     f.sets.create_change_set(&set, &items).await.unwrap();
 }
 
-async fn items(f: &Fx, id: &str) -> Vec<crate::models::change_set::ChangeSetItem> {
+async fn items(f: &Fx, id: &str) -> Vec<chalk_model::models::change_set::ChangeSetItem> {
     f.sets
         .list_items(id, None, PageRequest::new(50, 0))
         .await
@@ -978,7 +980,7 @@ async fn one_bad_item_does_not_abandon_the_others() {
     );
 }
 
-use crate::models::change_set::{ChangeSet, ChangeSetKind, NewChangeSetItem};
+use chalk_model::models::change_set::{ChangeSet, ChangeSetKind, NewChangeSetItem};
 
 // ---------------------------------------------------------------------------
 // The TLA+ model (formal/tla/ChangeSetLifecycle.tla) and its regressions
@@ -986,7 +988,7 @@ use crate::models::change_set::{ChangeSet, ChangeSetKind, NewChangeSetItem};
 
 #[test]
 fn conforms_to_tla_change_set_lifecycle() {
-    use crate::models::change_set::ChangeSetDisplayStatus;
+    use chalk_model::models::change_set::ChangeSetDisplayStatus;
     let spec = chalk_formal::Spec::load("ChangeSetLifecycle");
     spec.assert_strings(
         "SetStatuses",
@@ -1038,7 +1040,7 @@ fn conforms_to_tla_change_set_lifecycle() {
     );
     spec.assert_strings(
         "DriftCheckedColumns",
-        crate::models::change_set::DRIFT_CHECKED_COLUMNS
+        chalk_model::models::change_set::DRIFT_CHECKED_COLUMNS
             .iter()
             .copied(),
     );
@@ -1175,7 +1177,7 @@ async fn re_arming_refuses_a_discarded_set_and_a_live_commit() {
     assert!(matches!(
         rearm_for_retry(&f.sets, &jobs, "cs-c").await.unwrap(),
         Err(RearmRefusal::NotRearmable {
-            shown: crate::models::change_set::ChangeSetDisplayStatus::Committing
+            shown: chalk_model::models::change_set::ChangeSetDisplayStatus::Committing
         })
     ));
 
@@ -1224,7 +1226,7 @@ async fn re_arming_refuses_a_plan_that_was_never_committed() {
     assert!(matches!(
         rearm_for_retry(&f.sets, &jobs, &id).await.unwrap(),
         Err(RearmRefusal::NotRearmable {
-            shown: crate::models::change_set::ChangeSetDisplayStatus::Planned
+            shown: chalk_model::models::change_set::ChangeSetDisplayStatus::Planned
         })
     ));
     let queued = jobs
@@ -1419,8 +1421,8 @@ async fn a_device_changed_since_preview_is_failed_not_overwritten() {
 /// every such item failed with "no commit rule for field".
 #[test]
 fn every_drift_checked_column_has_a_commit_rule() {
-    use crate::models::asset::AssetType;
-    for column in crate::models::change_set::DRIFT_CHECKED_COLUMNS {
+    use chalk_model::models::asset::AssetType;
+    for column in chalk_model::models::change_set::DRIFT_CHECKED_COLUMNS {
         let (op, value) = match *column {
             "assigned_user_sourced_id" => (ChangeSetOp::Assign, "u-1".to_string()),
             "status" => (

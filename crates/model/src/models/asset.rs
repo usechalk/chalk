@@ -8,7 +8,7 @@
 //!
 //! Assets are never hard-deleted. Retirement is a status change, which is why
 //! `asset_events.asset_id` can be `ON DELETE RESTRICT` and why
-//! [`AssetRepository`](crate::db::repository::AssetRepository) has no delete
+//! [`AssetRepository`](crate::repository::AssetRepository) has no delete
 //! method.
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -505,7 +505,7 @@ impl AssetSort {
     }
 }
 
-/// Filters for [`AssetRepository::list_assets`](crate::db::repository::AssetRepository::list_assets).
+/// Filters for [`AssetRepository::list_assets`](crate::repository::AssetRepository::list_assets).
 ///
 /// Everything here is pushed into the `WHERE` clause. Nothing is filtered in
 /// Rust after the fact — at 20k devices that is the difference between a page
@@ -610,7 +610,7 @@ impl AssetFilter {
 /// This type exists so the inventory page costs **one** query instead of one
 /// per row. [`Asset`] carries only `assigned_user_sourced_id` and
 /// `school_org_sourced_id`; resolving those per row is precisely the N+1 that
-/// [`AssetRepository`](crate::db::repository::AssetRepository)'s doc comment
+/// [`AssetRepository`](crate::repository::AssetRepository)'s doc comment
 /// forbids, and at a 250-row page it is 500 extra round trips.
 ///
 /// The joined fields are all `Option` because the join is a `LEFT JOIN`: an
@@ -746,7 +746,7 @@ pub struct AssetEvent {
 }
 
 /// Filters for
-/// [`AssetEventRepository::list_events`](crate::db::repository::AssetEventRepository::list_events).
+/// [`AssetEventRepository::list_events`](crate::repository::AssetEventRepository::list_events).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AssetEventFilter {

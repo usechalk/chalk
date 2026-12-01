@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::error::Result;
+use chalk_model::error::Result;
 
 use super::{parse_export, MigrationPlan, MigrationSource};
 
@@ -19,10 +19,10 @@ mod tests {
     use super::*;
     use crate::connectors::SyncPayload;
     use crate::migration::AppConfig;
-    use crate::models::common::{OrgType, RoleType, Status};
-    use crate::models::org::Org;
-    use crate::models::user::User;
     use crate::oneroster_csv::write_oneroster_csv;
+    use chalk_model::models::common::{OrgType, RoleType, Status};
+    use chalk_model::models::org::Org;
+    use chalk_model::models::user::User;
     use chrono::{TimeZone, Utc};
 
     fn sample_datetime() -> chrono::DateTime<Utc> {

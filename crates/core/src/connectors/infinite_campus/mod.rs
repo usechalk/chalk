@@ -3,10 +3,10 @@ pub mod mapper;
 use async_trait::async_trait;
 use tracing::info;
 
-use crate::config::SisConfig;
 use crate::connectors::oneroster_client::OneRosterClient;
 use crate::connectors::{fetch_oneroster_payload, SisConnector, SyncPayload};
-use crate::error::{ChalkError, Result};
+use chalk_model::config::SisConfig;
+use chalk_model::error::{ChalkError, Result};
 
 use self::mapper::InfiniteCampusMapper;
 

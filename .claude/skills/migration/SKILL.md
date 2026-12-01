@@ -32,7 +32,7 @@ tenants meta table column is `db_schema`, not `schema_name`).
 
 A new column threads through, in order:
 - the model struct + `::new()` + `Patch` enum + `set_clauses` push
-  (`crates/core/src/models/…`)
+  (`crates/model/src/models/…`)
 - both drivers' row mapper, INSERT column list + placeholders + binds, and
   UPDATE — **count the placeholders**; a mismatch is a runtime error, not a
   compile error, and only the round-trip test catches it
@@ -45,7 +45,7 @@ first match is usually not yours.
 
 ## Repository additions
 
-New tables get a trait in `crates/core/src/db/repository.rs` implemented in
+New tables get a trait in `crates/model/src/repository.rs` implemented in
 both drivers. Then:
 - `AppState` builder (`with_*`) in the console
 - `wire_all` in the console tests module — the fixture must stay as wired

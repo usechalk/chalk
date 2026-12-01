@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use tracing::warn;
 
 use crate::connectors::{normalize_each, RosterNormalizer, SyncPayload};
-use crate::error::{ChalkError, Result};
-use crate::models::{
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::{
     academic_session::AcademicSession, class::Class, common::Status, course::Course,
     demographics::Demographics, enrollment::Enrollment, org::Org, user::User,
 };
@@ -283,7 +283,7 @@ impl RosterNormalizer for InfiniteCampusMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::common::{
+    use chalk_model::models::common::{
         ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status,
     };
     use chrono::{NaiveDate, TimeZone, Utc};

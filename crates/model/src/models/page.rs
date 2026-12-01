@@ -2,7 +2,7 @@
 //!
 //! These exist because `console/src/lib.rs`'s user listing fetches every row
 //! and filters in Rust. At 20k devices that is fatal, so every `list_*` method
-//! on [`AssetRepository`](crate::db::repository::AssetRepository) and friends
+//! on [`AssetRepository`](crate::repository::AssetRepository) and friends
 //! takes a [`PageRequest`] that is pushed all the way into `LIMIT`/`OFFSET`,
 //! and filtering happens in SQL, never in a `Vec::retain`.
 
@@ -222,7 +222,7 @@ mod tests {
         for n in [0i64, 1, 49, 50, 51, 499, 500, 501, 999, 1000, 1001, 1200] {
             for cap in [1000i64, 5000] {
                 let widest = AtomicI64::new(0);
-                let page = crate::db::repository::fetch_window(0, cap, |req| {
+                let page = crate::repository::fetch_window(0, cap, |req| {
                     widest.fetch_max(req.limit(), Ordering::Relaxed);
                     let rows: Vec<i64> = (req.offset()..n).take(req.limit() as usize).collect();
                     async move { Ok(Page::new(rows, n, req)) }

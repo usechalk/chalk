@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 
 use super::models::{ChangeAction, EntityChange, EntityType, SyncChangeset};
 
@@ -86,10 +86,10 @@ impl ChangesetBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::common::OrgType;
-    use crate::models::common::{RoleType, Status};
-    use crate::models::org::Org;
-    use crate::models::user::{User, UserIdentifier};
+    use chalk_model::models::common::OrgType;
+    use chalk_model::models::common::{RoleType, Status};
+    use chalk_model::models::org::Org;
+    use chalk_model::models::user::{User, UserIdentifier};
     use chrono::{TimeZone, Utc};
 
     fn sample_user() -> User {

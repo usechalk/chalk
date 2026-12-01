@@ -7,15 +7,15 @@
 
 use super::*;
 
-use crate::db::repository::{AssetEventRepository, OrgRepository, UserRepository};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::asset::{AssetEventFilter, AssetSort};
-use crate::models::change_set::ChangeSetStatus;
-use crate::models::common::{OrgType, RoleType, Status};
-use crate::models::device_action::{ChangeStatusAction, DeprovisionReason};
-use crate::models::org::Org;
-use crate::models::user::User;
+use chalk_model::models::asset::{AssetEventFilter, AssetSort};
+use chalk_model::models::change_set::ChangeSetStatus;
+use chalk_model::models::common::{OrgType, RoleType, Status};
+use chalk_model::models::device_action::{ChangeStatusAction, DeprovisionReason};
+use chalk_model::models::org::Org;
+use chalk_model::models::user::User;
+use chalk_model::repository::{AssetEventRepository, OrgRepository, UserRepository};
 use chrono::{TimeZone, Utc};
 
 struct Fx {

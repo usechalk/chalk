@@ -35,10 +35,10 @@ use std::sync::Arc;
 
 use crate::asset_csv::{AssetCsvRow, CsvRowError};
 use crate::change_plan::{plan_hash, MAX_PLAN_ITEMS};
-use crate::db::repository::{AssetRepository, ChangeSetRepository};
-use crate::error::Result;
-use crate::models::asset::{Asset, AssetSource};
-use crate::models::change_set::{ChangeSet, ChangeSetKind, ChangeSetOp, NewChangeSetItem};
+use chalk_model::error::Result;
+use chalk_model::models::asset::{Asset, AssetSource};
+use chalk_model::models::change_set::{ChangeSet, ChangeSetKind, ChangeSetOp, NewChangeSetItem};
+use chalk_model::repository::{AssetRepository, ChangeSetRepository};
 
 /// The match keys, in the order a row tries them ([`AssetCsvRow::match_key`]).
 pub const MATCH_KEY_ORDER: [&str; 2] = ["serial_number", "asset_tag"];

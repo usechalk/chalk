@@ -3,9 +3,9 @@
 (* A device's lifecycle status and the device page's desk actions: open    *)
 (* and close a repair, mark lost (with the replacement fee), mark found.   *)
 (*                                                                         *)
-(* Models: crates/core/src/models/asset.rs (AssetStatus, DeskAction,       *)
+(* Models: crates/model/src/models/asset.rs (AssetStatus, DeskAction,       *)
 (* AssetPatch::require_status, the status compare-and-set),                *)
-(* crates/core/src/models/repair.rs (RepairRecord), crates/console/src/    *)
+(* crates/model/src/models/repair.rs (RepairRecord), crates/console/src/    *)
 (* fees.rs (open_repair, close_repair, mark_lost, mark_found), and the     *)
 (* repository's guarded UPDATE and atomic create_repair.                   *)
 (*                                                                         *)
@@ -29,8 +29,8 @@
 (* Abstractions: one device; repairs are ids; a lost "episode" counts the  *)
 (* times the device entered Lost, and fees are tagged with their episode.  *)
 (***************************************************************************)
-\* @covers crates/core/src/models/asset.rs
-\* @covers crates/core/src/models/repair.rs
+\* @covers crates/model/src/models/asset.rs
+\* @covers crates/model/src/models/repair.rs
 \* @covers crates/console/src/fees.rs
 EXTENDS Naturals, FiniteSets
 

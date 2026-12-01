@@ -1,9 +1,9 @@
 //! Default password generation from user/demographics data using configurable patterns.
 
-use crate::error::{ChalkError, Result};
-use crate::models::common::RoleType;
-use crate::models::demographics::Demographics;
-use crate::models::user::User;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::common::RoleType;
+use chalk_model::models::demographics::Demographics;
+use chalk_model::models::user::User;
 
 /// Every placeholder [`PasswordGenerator`] resolves. Anything else in braces
 /// is an error, never a literal: a typo must not become everyone's password.
@@ -187,7 +187,7 @@ fn missing_field_error(field: &str, user_id: &str) -> ChalkError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::common::Status;
+    use chalk_model::models::common::Status;
     use chrono::{NaiveDate, TimeZone, Utc};
 
     fn sample_user() -> User {

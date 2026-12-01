@@ -26,7 +26,7 @@ use std::borrow::Cow;
 
 use chrono::NaiveDate;
 
-use crate::models::asset::{Asset, AssetStatus, AssetType};
+use chalk_model::models::asset::{Asset, AssetStatus, AssetType};
 
 /// Columns an import will read. Order is the export order.
 pub const IMPORTABLE_COLUMNS: &[&str] = &[

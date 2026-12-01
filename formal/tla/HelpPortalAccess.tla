@@ -9,9 +9,9 @@
 (* mine/owned_by, reply), crates/console/src/ticket_files.rs (owns, which *)
 (* may_see asks for a portal session; read_multipart's per-message limit),*)
 (* crates/core/src/attachments.rs (check, sniff's inline set),            *)
-(* crates/console/src/kb.rs and crates/core/src/models/kb.rs (draft/      *)
+(* crates/console/src/kb.rs and crates/model/src/models/kb.rs (draft/      *)
 (* published, the portal's published-only reads), crates/console/src/    *)
-(* canned.rs and crates/core/src/models/canned_response.rs (a reply       *)
+(* canned.rs and crates/model/src/models/canned_response.rs (a reply       *)
 (* template needs a title and a body).                                     *)
 (*                                                                         *)
 (* Abstractions: two requesters; three tickets — t1 linked to u1's roster *)
@@ -34,9 +34,9 @@
 \* @covers crates/console/src/ticket_files.rs
 \* @covers crates/core/src/attachments.rs
 \* @covers crates/console/src/kb.rs
-\* @covers crates/core/src/models/kb.rs
+\* @covers crates/model/src/models/kb.rs
 \* @covers crates/console/src/canned.rs
-\* @covers crates/core/src/models/canned_response.rs
+\* @covers crates/model/src/models/canned_response.rs
 EXTENDS Integers, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

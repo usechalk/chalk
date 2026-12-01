@@ -19,14 +19,14 @@ use chrono::Utc;
 use tracing::{error, info, warn};
 
 use crate::connectors::{SisConnector, SyncPayload};
-use crate::db::repository::{ChalkRepository, SyncRepository};
-use crate::error::{ChalkError, Result};
-use crate::models::sync::{
-    sweep_warning, AbsenceRequest, AbsenceSweep, SyncRun, SyncStatus, DEFAULT_MAX_DELETION_FRACTION,
-};
 use crate::passwords::{needs_default_password, ExistingPassword, PasswordGenerator};
 use crate::webhooks::changeset::ChangesetBuilder;
-use crate::webhooks::models::{ChangeAction, EntityType, SyncChangeset};
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::sync::{
+    sweep_warning, AbsenceRequest, AbsenceSweep, SyncRun, SyncStatus, DEFAULT_MAX_DELETION_FRACTION,
+};
+use chalk_model::repository::{ChalkRepository, SyncRepository};
+use chalk_model::webhooks::models::{ChangeAction, EntityType, SyncChangeset};
 
 /// The order entities are persisted in: every entity after everything it
 /// references (see [`depends_on`]). One list, walked by the one persist loop.
@@ -478,12 +478,14 @@ impl<R: ChalkRepository> SyncEngine<R> {
         let generator = PasswordGenerator::new(&config.pattern, &config.roles);
 
         // Build a lookup of demographics by sourced_id for efficient access.
-        let demo_map: std::collections::HashMap<&str, &crate::models::demographics::Demographics> =
-            payload
-                .demographics
-                .iter()
-                .map(|d| (d.sourced_id.as_str(), d))
-                .collect();
+        let demo_map: std::collections::HashMap<
+            &str,
+            &chalk_model::models::demographics::Demographics,
+        > = payload
+            .demographics
+            .iter()
+            .map(|d| (d.sourced_id.as_str(), d))
+            .collect();
 
         let mut generated_count: u64 = 0;
         let mut skipped_count: u64 = 0;
@@ -540,14 +542,11 @@ impl<R: ChalkRepository> SyncEngine<R> {
 mod tests {
     use super::*;
     use crate::connectors::{SnapshotScope, SyncPayload};
-    use crate::db::repository::{
-        AcademicSessionRepository, ClassRepository, CourseRepository, DemographicsRepository,
-        EnrollmentRepository, OrgRepository, SyncRepository, UserRepository,
-    };
     use crate::db::sqlite::SqliteRepository;
     use crate::db::DatabasePool;
-    use crate::error::ChalkError;
-    use crate::models::{
+    use async_trait::async_trait;
+    use chalk_model::error::ChalkError;
+    use chalk_model::models::{
         academic_session::AcademicSession,
         class::Class,
         common::{ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status},
@@ -557,7 +556,10 @@ mod tests {
         org::Org,
         user::User,
     };
-    use async_trait::async_trait;
+    use chalk_model::repository::{
+        AcademicSessionRepository, ClassRepository, CourseRepository, DemographicsRepository,
+        EnrollmentRepository, OrgRepository, SyncRepository, UserRepository,
+    };
     use chrono::{NaiveDate, TimeZone, Utc};
 
     struct MockConnector {
@@ -803,7 +805,7 @@ mod tests {
 
         let users = engine
             .repo
-            .list_users(&crate::models::sync::UserFilter::default())
+            .list_users(&chalk_model::models::sync::UserFilter::default())
             .await
             .unwrap();
         assert_eq!(users.len(), 1);
@@ -909,7 +911,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_engine_generates_passwords_for_matching_roles() {
-        use crate::db::repository::PasswordRepository;
+        use chalk_model::repository::PasswordRepository;
 
         let repo = setup_repo().await;
         let engine = SyncEngine::new(repo);
@@ -942,7 +944,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_engine_skips_existing_passwords() {
-        use crate::db::repository::PasswordRepository;
+        use chalk_model::repository::PasswordRepository;
 
         let repo = setup_repo().await;
         let engine = SyncEngine::new(repo);
@@ -988,7 +990,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_engine_skips_non_matching_roles() {
-        use crate::db::repository::PasswordRepository;
+        use chalk_model::repository::PasswordRepository;
 
         let repo = setup_repo().await;
         let engine = SyncEngine::new(repo);
@@ -1036,7 +1038,7 @@ mod tests {
         let created_count = changeset
             .changes
             .iter()
-            .filter(|c| c.action == crate::webhooks::models::ChangeAction::Created)
+            .filter(|c| c.action == chalk_model::webhooks::models::ChangeAction::Created)
             .count();
         // 2 orgs + 1 session + 1 user + 1 course + 1 class + 1 enrollment + 1 demographics = 8
         assert_eq!(created_count, 8);
@@ -1058,14 +1060,14 @@ mod tests {
         assert!(changeset1
             .changes
             .iter()
-            .all(|c| c.action == crate::webhooks::models::ChangeAction::Created));
+            .all(|c| c.action == chalk_model::webhooks::models::ChangeAction::Created));
 
         // Second sync: all Updated (entities already exist)
         let (_run2, changeset2) = engine.run_with_webhooks(&connector, None).await.unwrap();
         assert!(changeset2
             .changes
             .iter()
-            .all(|c| c.action == crate::webhooks::models::ChangeAction::Updated));
+            .all(|c| c.action == chalk_model::webhooks::models::ChangeAction::Updated));
         assert_eq!(changeset2.changes.len(), 8);
     }
 
@@ -1117,7 +1119,7 @@ mod tests {
             |e| e.as_str(),
             self_referencing,
         );
-        use crate::models::sync::CollectionScope;
+        use chalk_model::models::sync::CollectionScope;
         spec.assert_strings(
             "SnapshotScopes",
             CollectionScope::ALL.iter().map(|s| s.as_str()),
@@ -1251,7 +1253,7 @@ mod tests {
     /// exactly in that window, so the user "chooses" theirs from inside it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_password_chosen_mid_run_is_not_overwritten() {
-        use crate::db::repository::PasswordRepository;
+        use chalk_model::repository::PasswordRepository;
 
         let repo = setup_repo().await;
         let user_side = SqliteRepository::new(repo.pool().clone());
@@ -1299,7 +1301,7 @@ mod tests {
 
     #[tokio::test]
     async fn persist_payload_with_passwords_generates() {
-        use crate::db::repository::PasswordRepository;
+        use chalk_model::repository::PasswordRepository;
 
         let repo = setup_repo().await;
         let engine = SyncEngine::new(repo);
@@ -1329,10 +1331,10 @@ mod tests {
 
     #[test]
     fn conforms_to_tla_roster_absence_sweep() {
-        use crate::models::sync::{
+        use chalk_formal::Value;
+        use chalk_model::models::sync::{
             deletion_refused, CollectionScope, DEFAULT_MAX_DELETION_FRACTION, SWEEPS_UNCLAIMED,
         };
-        use chalk_formal::Value;
         let spec = chalk_formal::Spec::load("RosterAbsenceSweep");
         spec.assert_strings(
             "SnapshotScopes",

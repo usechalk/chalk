@@ -9,13 +9,13 @@ use super::*;
 
 use chrono::TimeZone;
 
-use crate::db::repository::{AssetRepository, OrgRepository, UserRepository};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::asset::Asset;
-use crate::models::common::{OrgType, RoleType, Status};
-use crate::models::org::Org;
-use crate::models::user::User;
+use chalk_model::models::asset::Asset;
+use chalk_model::models::common::{OrgType, RoleType, Status};
+use chalk_model::models::org::Org;
+use chalk_model::models::user::User;
+use chalk_model::repository::{AssetRepository, OrgRepository, UserRepository};
 
 fn at(h: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 3, 2, h, 0, 0).unwrap()
@@ -449,9 +449,9 @@ async fn the_service_does_not_invent_a_number() {
 /// with no routing wired leaves the ticket unassigned as before.
 #[tokio::test]
 async fn a_matching_rule_assigns_the_ticket_at_creation() {
-    use crate::db::repository::{ConsoleUserRepository, RoutingRuleRepository};
-    use crate::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
-    use crate::models::routing::RoutingRule;
+    use chalk_model::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+    use chalk_model::models::routing::RoutingRule;
+    use chalk_model::repository::{ConsoleUserRepository, RoutingRuleRepository};
 
     let repo = repo().await;
     repo.create_console_user(&ConsoleUser {
@@ -513,9 +513,9 @@ async fn a_matching_rule_assigns_the_ticket_at_creation() {
 /// now passed over for the next-best rule, or for nobody.
 #[tokio::test]
 async fn a_suspended_technicians_rule_is_passed_over() {
-    use crate::db::repository::{ConsoleUserRepository, RoutingRuleRepository};
-    use crate::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
-    use crate::models::routing::RoutingRule;
+    use chalk_model::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+    use chalk_model::models::routing::RoutingRule;
+    use chalk_model::repository::{ConsoleUserRepository, RoutingRuleRepository};
 
     let repo = repo().await;
     for (id, status) in [

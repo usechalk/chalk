@@ -21,12 +21,12 @@ use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 
-use crate::error::Result;
-use crate::models::access_token::AccessToken;
-use crate::models::sso::{
+use chalk_model::error::Result;
+use chalk_model::models::access_token::AccessToken;
+use chalk_model::models::sso::{
     OidcAuthorizationCode, PortalSession, SsoAudience, SsoPartner, SsoPartnerSource, SsoProtocol,
 };
-use crate::models::{
+use chalk_model::models::{
     academic_session::AcademicSession,
     ad_sync::{AdSyncRun, AdSyncRunStatus, AdSyncStatus, AdSyncUserState},
     audit::{AdminAuditEntry, AdminSession},
@@ -42,7 +42,7 @@ use crate::models::{
     sync::{SyncRun, SyncStatus, UserCounts, UserFilter},
     user::{User, UserIdentifier},
 };
-use crate::webhooks::models::{
+use chalk_model::webhooks::models::{
     DeliveryStatus, WebhookDelivery, WebhookEndpoint, WebhookMode, WebhookScoping,
     WebhookSecurityMode, WebhookSource,
 };
@@ -1773,7 +1773,7 @@ impl SyncRepository for PostgresRepository {
 
     async fn claim_roster_records(
         &self,
-        collection: &crate::webhooks::models::EntityType,
+        collection: &chalk_model::webhooks::models::EntityType,
         source: &str,
         sourced_ids: &[&str],
     ) -> Result<()> {
@@ -1795,8 +1795,8 @@ impl SyncRepository for PostgresRepository {
 
     async fn mark_absent_records(
         &self,
-        request: &crate::models::sync::AbsenceRequest<'_>,
-    ) -> Result<crate::models::sync::AbsenceSweep> {
+        request: &chalk_model::models::sync::AbsenceRequest<'_>,
+    ) -> Result<chalk_model::models::sync::AbsenceSweep> {
         let table = super::roster_table(&request.collection);
         // The read locks the rows it returns (FOR UPDATE), so the guard
         // judges exactly the rows the update then marks.
@@ -1817,7 +1817,7 @@ impl SyncRepository for PostgresRepository {
             .map(|r| r.get::<String, _>("sourced_id"))
             .filter(|id| !request.listed.contains(id))
             .collect();
-        let mut sweep = crate::models::sync::AbsenceSweep::plan(
+        let mut sweep = chalk_model::models::sync::AbsenceSweep::plan(
             request.collection.clone(),
             absent.len() as u64,
             request.kept_active,
@@ -2049,7 +2049,7 @@ impl QrBadgeRepository for PostgresRepository {
 impl PicturePasswordRepository for PostgresRepository {
     async fn upsert_picture_password(&self, pp: &PicturePassword) -> Result<()> {
         let sequence_json = serde_json::to_string(&pp.image_sequence)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
         sqlx::query(
             "INSERT INTO picture_passwords (user_sourced_id, image_sequence) VALUES ($1, $2)
              ON CONFLICT (user_sourced_id) DO UPDATE SET image_sequence = EXCLUDED.image_sequence",
@@ -2072,7 +2072,7 @@ impl PicturePasswordRepository for PostgresRepository {
             Some(r) => {
                 let json_str: String = r.get("image_sequence");
                 let image_sequence: Vec<String> = serde_json::from_str(&json_str)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
                 Ok(Some(PicturePassword {
                     user_sourced_id: r.get("user_sourced_id"),
                     image_sequence,
@@ -2536,13 +2536,13 @@ fn row_to_sso_partner(r: &sqlx::postgres::PgRow) -> SsoPartner {
 impl SsoPartnerRepository for PostgresRepository {
     async fn upsert_sso_partner(&self, partner: &SsoPartner) -> Result<()> {
         let roles_json = serde_json::to_value(&partner.roles)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
         let uris_json = serde_json::to_value(&partner.oidc_redirect_uris)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
         let audience_json = match &partner.audience {
             Some(a) => Some(
                 serde_json::to_string(a)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?,
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?,
             ),
             None => None,
         };
@@ -2938,7 +2938,7 @@ impl WebhookDeliveryRepository for PostgresRepository {
         &self,
         id: i64,
         expected_attempts: i32,
-        outcome: &crate::webhooks::models::DeliveryOutcome,
+        outcome: &chalk_model::webhooks::models::DeliveryOutcome,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3,
@@ -3260,7 +3260,7 @@ async fn claim_directory_sync_run(
          WHERE status = 'running' AND started_at < $3"
     )))
     .bind(now)
-    .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+    .bind(chalk_model::models::ad_sync::ABANDONED_RUN_DETAILS)
     .bind(stale_before)
     .execute(&mut *tx)
     .await?;
@@ -3592,13 +3592,18 @@ impl AccessTokenRepository for PostgresRepository {
 
 #[async_trait]
 impl ApiTokenRepository for PostgresRepository {
-    async fn create_api_token(&self, token: &crate::models::api_token::ApiToken) -> Result<()> {
+    async fn create_api_token(
+        &self,
+        token: &chalk_model::models::api_token::ApiToken,
+    ) -> Result<()> {
         let scope_json = token
             .scope
             .as_ref()
             .map(serde_json::to_value)
             .transpose()
-            .map_err(|e| crate::error::ChalkError::Serialization(format!("token scope: {e}")))?;
+            .map_err(|e| {
+                chalk_model::error::ChalkError::Serialization(format!("token scope: {e}"))
+            })?;
         sqlx::query(
             "INSERT INTO api_tokens \
              (id, name, token_hash, token_prefix, created_at, last_used_at, revoked_at, scope) \
@@ -3617,7 +3622,7 @@ impl ApiTokenRepository for PostgresRepository {
         Ok(())
     }
 
-    async fn list_api_tokens(&self) -> Result<Vec<crate::models::api_token::ApiToken>> {
+    async fn list_api_tokens(&self) -> Result<Vec<chalk_model::models::api_token::ApiToken>> {
         let rows: Vec<(
             String,
             String,
@@ -3636,8 +3641,8 @@ impl ApiTokenRepository for PostgresRepository {
         .await?;
         Ok(rows
             .into_iter()
-            .map(
-                |(id, name, h, prefix, ca, lu, rv, scope)| crate::models::api_token::ApiToken {
+            .map(|(id, name, h, prefix, ca, lu, rv, scope)| {
+                chalk_model::models::api_token::ApiToken {
                     id,
                     name,
                     token_hash: h,
@@ -3648,15 +3653,15 @@ impl ApiTokenRepository for PostgresRepository {
                     // Display path: tolerate a malformed scope by showing the
                     // token as unscoped rather than failing the whole listing.
                     scope: scope.and_then(|v| serde_json::from_value(v).ok()),
-                },
-            )
+                }
+            })
             .collect())
     }
 
     async fn find_active_api_token_by_hash(
         &self,
         token_hash: &str,
-    ) -> Result<Option<crate::models::api_token::ApiToken>> {
+    ) -> Result<Option<chalk_model::models::api_token::ApiToken>> {
         let row: Option<(
             String,
             String,
@@ -3679,9 +3684,9 @@ impl ApiTokenRepository for PostgresRepository {
         // closed rather than open.
         row.map(|(id, name, h, prefix, ca, lu, rv, scope)| {
             let scope = scope.map(serde_json::from_value).transpose().map_err(|e| {
-                crate::error::ChalkError::Serialization(format!("token scope: {e}"))
+                chalk_model::error::ChalkError::Serialization(format!("token scope: {e}"))
             })?;
-            Ok(crate::models::api_token::ApiToken {
+            Ok(chalk_model::models::api_token::ApiToken {
                 id,
                 name,
                 token_hash: h,
@@ -4188,37 +4193,37 @@ impl TenantConfigRepo for PostgresRepository {
 //     closed enums: `AssetSort::as_sql_column()` and `SortDirection::as_sql()`.
 // ===========================================================================
 
-use crate::error::ChalkError;
-use crate::models::asset::{
+use chalk_model::error::ChalkError;
+use chalk_model::models::asset::{
     ActorKind, Asset, AssetEvent, AssetEventFilter, AssetEventType, AssetFilter, AssetGroupCount,
     AssetPatch, AssetRow, AssetSource, AssetStatus, AssetType, MatchState, NewAssetEvent,
     PatchValue,
 };
-use crate::models::attestation::{AttestCondition, Attestation};
-use crate::models::canned_response::CannedResponse;
-use crate::models::change_set::{
+use chalk_model::models::attestation::{AttestCondition, Attestation};
+use chalk_model::models::canned_response::CannedResponse;
+use chalk_model::models::change_set::{
     ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetKind, ChangeSetOp,
     ChangeSetProgress, ChangeSetStatus, CommitClaim, NewChangeSetItem, RemoteTarget,
 };
-use crate::models::charge::{Charge, ChargeKind, ChargeStatus, NewCharge};
-use crate::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
-use crate::models::csat::{CsatResponse, CsatStats};
-use crate::models::custody::CustodyRecord;
-use crate::models::device_sync::{
+use chalk_model::models::charge::{Charge, ChargeKind, ChargeStatus, NewCharge};
+use chalk_model::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+use chalk_model::models::csat::{CsatResponse, CsatStats};
+use chalk_model::models::custody::CustodyRecord;
+use chalk_model::models::device_sync::{
     DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
     DeviceSyncResource, DeviceSyncRun, DeviceSyncRunStatus,
 };
-use crate::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
-use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
-use crate::models::kb::KbArticle;
-use crate::models::page::{Page, PageRequest};
-use crate::models::permission::{ConsoleAuthz, Permission, PermissionSet};
-use crate::models::procurement::{FundingSource, PurchaseOrder, PurchaseOrderRow};
-use crate::models::repair::RepairRecord;
-use crate::models::report::{AssetReport, ReportBucket, ReportDimension};
-use crate::models::routing::RoutingRule;
-use crate::models::saved_view::SavedView;
-use crate::models::ticket::{
+use chalk_model::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
+use chalk_model::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
+use chalk_model::models::kb::KbArticle;
+use chalk_model::models::page::{Page, PageRequest};
+use chalk_model::models::permission::{ConsoleAuthz, Permission, PermissionSet};
+use chalk_model::models::procurement::{FundingSource, PurchaseOrder, PurchaseOrderRow};
+use chalk_model::models::repair::RepairRecord;
+use chalk_model::models::report::{AssetReport, ReportBucket, ReportDimension};
+use chalk_model::models::routing::RoutingRule;
+use chalk_model::models::saved_view::SavedView;
+use chalk_model::models::ticket::{
     NewTicketComment, RequesterIdentity, Ticket, TicketAttachment, TicketComment, TicketFilter,
     TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
@@ -5162,7 +5167,7 @@ impl JobRepository for PostgresRepository {
 
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool> {
         if !status.is_settlement() {
-            return Err(crate::error::ChalkError::Sync(format!(
+            return Err(chalk_model::error::ChalkError::Sync(format!(
                 "a running job cannot be finished as {}",
                 status.as_str()
             )));
@@ -5756,7 +5761,7 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
              error_message = $2 WHERE status = 'running' AND started_at < $3",
         )
         .bind(started_at)
-        .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+        .bind(chalk_model::models::ad_sync::ABANDONED_RUN_DETAILS)
         .bind(stale_before)
         .execute(&mut *tx)
         .await?;
@@ -6142,7 +6147,7 @@ impl ChangeSetRepository for PostgresRepository {
         // Google items are not checked: Google already applied them.
         let local = row.get::<String, _>("remote_target") == RemoteTarget::Local.as_str()
             && row.get::<String, _>("op") != ChangeSetOp::Create.as_str();
-        let column = crate::models::change_set::drift_checked_column(
+        let column = chalk_model::models::change_set::drift_checked_column(
             row.get::<Option<String>, _>("field").as_deref(),
         );
         if let (true, Some(_), Some(column), Some(asset_id)) =
@@ -6157,7 +6162,7 @@ impl ChangeSetRepository for PostgresRepository {
             .await?
             .and_then(|r| r.get("v"));
             let previewed: Option<String> = row.get("old_value");
-            if let Some(reason) = crate::models::change_set::drift_reason(
+            if let Some(reason) = chalk_model::models::change_set::drift_reason(
                 column,
                 previewed.as_deref(),
                 current.as_deref(),
@@ -7301,7 +7306,7 @@ impl PermissionSetRepository for PostgresRepository {
     async fn get_console_access(
         &self,
         console_user_id: &str,
-    ) -> Result<Option<crate::models::permission::ConsoleAccess>> {
+    ) -> Result<Option<chalk_model::models::permission::ConsoleAccess>> {
         // ONE statement (one snapshot under READ COMMITTED): the account row
         // and its site grants from the same committed state. Two statements
         // let a concurrent set_console_authz land in between and yield the
@@ -7320,7 +7325,7 @@ impl PermissionSetRepository for PostgresRepository {
         let Some(first) = rows.first() else {
             return Ok(None);
         };
-        Ok(Some(crate::models::permission::ConsoleAccess {
+        Ok(Some(chalk_model::models::permission::ConsoleAccess {
             role: ConsoleRole::from_stored(&first.get::<String, _>("role")),
             status: ConsoleUserStatus::from_stored(&first.get::<String, _>("status")),
             authz: ConsoleAuthz {

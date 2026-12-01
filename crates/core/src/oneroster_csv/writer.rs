@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use crate::error::{ChalkError, Result};
-use crate::models::sync::SyncPayload;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::sync::SyncPayload;
 
 use super::manifest::Manifest;
 use super::rows::{
@@ -103,7 +103,7 @@ fn write_csv<S: serde::Serialize>(path: &Path, rows: impl Iterator<Item = S>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
+    use chalk_model::models::{
         academic_session::AcademicSession,
         class::Class,
         common::*,

@@ -38,7 +38,7 @@
 (* completed run of a complete snapshot did sweep.                         *)
 (***************************************************************************)
 \* @covers crates/core/src/sync.rs
-\* @covers crates/core/src/models/sync.rs
+\* @covers crates/model/src/models/sync.rs
 \* @covers crates/core/src/webhooks/changeset.rs
 \* @covers crates/cli/src/commands/sync.rs
 EXTENDS Naturals, Sequences, FiniteSets

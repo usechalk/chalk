@@ -191,7 +191,7 @@ fn remove_field_by_path(value: &mut serde_json::Value, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::webhooks::models::ChangeAction;
+    use chalk_model::webhooks::models::ChangeAction;
 
     fn make_user_change(sourced_id: &str, role: &str, orgs: Vec<&str>) -> EntityChange {
         EntityChange {

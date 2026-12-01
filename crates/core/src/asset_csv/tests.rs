@@ -8,7 +8,7 @@
 
 use super::*;
 
-use crate::models::asset::Asset;
+use chalk_model::models::asset::Asset;
 
 fn sample() -> Asset {
     let mut a = Asset::new("a-1");

@@ -7,12 +7,12 @@ pub mod skyward;
 use serde::de::DeserializeOwned;
 use tracing::info;
 
-use crate::error::Result;
-use crate::models::{
+use async_trait::async_trait;
+use chalk_model::error::Result;
+use chalk_model::models::{
     academic_session::AcademicSession, class::Class, course::Course, demographics::Demographics,
     enrollment::Enrollment, org::Org, user::User,
 };
-use async_trait::async_trait;
 
 use self::oneroster_client::OneRosterClient;
 use self::powerschool::models::{
@@ -20,7 +20,7 @@ use self::powerschool::models::{
     EnrollmentsResponse, OrgsResponse, UsersResponse,
 };
 
-pub use crate::models::sync::{SnapshotScope, SyncPayload};
+pub use chalk_model::models::sync::{SnapshotScope, SyncPayload};
 
 /// Trait for SIS connector implementations.
 #[async_trait]

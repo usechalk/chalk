@@ -36,14 +36,14 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::db::repository::{AssetRepository, ChangeSetRepository};
-use crate::error::Result;
-use crate::models::asset::{Asset, AssetFilter, AssetStatus, MatchState};
-use crate::models::change_set::{
+use chalk_model::error::Result;
+use chalk_model::models::asset::{Asset, AssetFilter, AssetStatus, MatchState};
+use chalk_model::models::change_set::{
     ChangeSet, ChangeSetKind, ChangeSetOp, NewChangeSetItem, RemoteTarget,
 };
-use crate::models::device_action::ChangeStatusAction;
-use crate::models::page::{PageRequest, MAX_PAGE_LIMIT};
+use chalk_model::models::device_action::ChangeStatusAction;
+use chalk_model::models::page::{PageRequest, MAX_PAGE_LIMIT};
+use chalk_model::repository::{AssetRepository, ChangeSetRepository};
 
 /// How many assets one plan may cover.
 ///

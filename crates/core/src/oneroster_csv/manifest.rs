@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 
 /// Every entity file a Chalk bundle can carry, in the order they are written.
 pub const BUNDLE_FILES: [&str; 7] = [

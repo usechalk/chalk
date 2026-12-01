@@ -4,10 +4,10 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use crate::error::{ChalkError, Result};
-use crate::models::sync::CollectionScope;
-use crate::models::sync::{SnapshotScope, SyncPayload};
-use crate::webhooks::models::EntityType;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::sync::CollectionScope;
+use chalk_model::models::sync::{SnapshotScope, SyncPayload};
+use chalk_model::webhooks::models::EntityType;
 
 use super::manifest::{Manifest, ProcessingMode};
 use super::rows::{
@@ -147,7 +147,8 @@ fn read_csv<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
+    use crate::oneroster_csv::writer::write_oneroster_csv;
+    use chalk_model::models::{
         academic_session::AcademicSession,
         class::Class,
         common::*,
@@ -157,7 +158,6 @@ mod tests {
         org::Org,
         user::{User, UserIdentifier},
     };
-    use crate::oneroster_csv::writer::write_oneroster_csv;
     use chrono::{NaiveDate, TimeZone, Utc};
 
     fn sample_datetime() -> chrono::DateTime<Utc> {
@@ -537,7 +537,7 @@ mod tests {
         // ...and the reader applies it: Chalk's export vouches for what it
         // wrote and nothing else.
         let back = read_oneroster_csv(dir.path()).unwrap();
-        for collection in crate::webhooks::models::EntityType::ALL {
+        for collection in chalk_model::webhooks::models::EntityType::ALL {
             let written = collection_file(&collection) == "orgs.csv";
             assert_eq!(
                 back.snapshot.scope(&collection).marks_absences(),

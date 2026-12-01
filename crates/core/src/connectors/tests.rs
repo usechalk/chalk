@@ -3,10 +3,10 @@
 //! through the real connectors.
 
 use super::*;
-use crate::config::SisConfig;
 use crate::connectors::infinite_campus::InfiniteCampusConnector;
 use crate::connectors::powerschool::PowerSchoolConnector;
 use crate::connectors::skyward::SkywardConnector;
+use chalk_model::config::SisConfig;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use wiremock::matchers::{method, path};
@@ -139,7 +139,7 @@ async fn powerschool_full_sync_reads_a_standard_oneroster_server() {
     assert_eq!(payload.demographics[0].white, Some(true));
     // Every page of every collection, or an error: the payload vouches for
     // all seven as complete, so absent records may be marked.
-    for collection in crate::webhooks::models::EntityType::ALL {
+    for collection in chalk_model::webhooks::models::EntityType::ALL {
         assert!(
             payload.snapshot.scope(&collection).marks_absences(),
             "{collection:?}"
@@ -251,7 +251,7 @@ fn without_users_removes_dependents_and_nothing_else() {
 /// absence sweep never marks it.
 #[test]
 fn without_users_withholds_what_it_drops() {
-    use crate::webhooks::models::EntityType;
+    use chalk_model::webhooks::models::EntityType;
     let raw = SyncPayload {
         users: ["a", "b"]
             .iter()
@@ -276,7 +276,7 @@ fn without_users_withholds_what_it_drops() {
 /// way the hosted loader does, and construct the connector.
 #[tokio::test]
 async fn per_provider_token_urls_round_trip_and_build_connectors() {
-    use crate::db::repository::TenantConfigRepo;
+    use chalk_model::repository::TenantConfigRepo;
 
     let crate::db::DatabasePool::Sqlite(pool) =
         crate::db::DatabasePool::new_sqlite_memory().await.unwrap()
@@ -284,7 +284,7 @@ async fn per_provider_token_urls_round_trip_and_build_connectors() {
         unreachable!("an in-memory pool is SQLite")
     };
     let repo = crate::db::sqlite::SqliteRepository::new(pool);
-    let record = crate::db::repository::SisConfigRecord {
+    let record = chalk_model::repository::SisConfigRecord {
         enabled: true,
         provider: Some("skyward".into()),
         skyward_base_url: Some("https://skyward.example.org/API/v1".into()),
@@ -348,8 +348,8 @@ mod roster_mapping {
         skyward::{mapper::SkywardMapper, PROVIDER_NAME as SKY},
         RosterNormalizer, SyncPayload,
     };
-    use crate::models::common::{RoleType, Status};
-    use crate::models::user::User;
+    use chalk_model::models::common::{RoleType, Status};
+    use chalk_model::models::user::User;
     use chrono::TimeZone;
 
     const PROVIDERS: [&str; 3] = [PS, IC, SKY];
@@ -377,7 +377,7 @@ mod roster_mapping {
         }
     }
 
-    fn normalize_with(provider: &str, users: Vec<User>) -> crate::error::Result<SyncPayload> {
+    fn normalize_with(provider: &str, users: Vec<User>) -> chalk_model::error::Result<SyncPayload> {
         let raw = SyncPayload {
             users,
             ..Default::default()

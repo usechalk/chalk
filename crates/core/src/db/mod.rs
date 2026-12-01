@@ -1,5 +1,5 @@
 pub mod postgres;
-pub mod repository;
+pub use chalk_model::repository;
 pub mod sealing;
 pub mod sqlite;
 
@@ -11,8 +11,8 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgPool, SqlitePool};
 use std::str::FromStr;
 
-use crate::config::is_valid_pg_schema;
-use crate::error::{ChalkError, Result};
+use chalk_model::config::is_valid_pg_schema;
+use chalk_model::error::{ChalkError, Result};
 
 /// Error text the SQLite runner treats as "this statement already ran on an
 /// earlier boot": `ALTER TABLE ADD COLUMN` raises "duplicate column name",
@@ -49,8 +49,8 @@ pub(crate) fn dyn_query<'a, DB: sqlx::Database>(
 /// The table holding a roster collection's rows: what an absence sweep reads
 /// and marks. A fixed mapping, so the name spliced into the SQL is never
 /// caller input.
-pub(crate) fn roster_table(collection: &crate::webhooks::models::EntityType) -> &'static str {
-    use crate::webhooks::models::EntityType as E;
+pub(crate) fn roster_table(collection: &chalk_model::webhooks::models::EntityType) -> &'static str {
+    use chalk_model::webhooks::models::EntityType as E;
     match collection {
         E::Org => "orgs",
         E::AcademicSession => "academic_sessions",
@@ -64,10 +64,10 @@ pub(crate) fn roster_table(collection: &crate::webhooks::models::EntityType) -> 
 
 /// The owner condition of an absence sweep's read (`s` is the row's
 /// `roster_record_sources` entry, if any): rows the source claimed, and,
-/// per [`SWEEPS_UNCLAIMED`](crate::models::sync::SWEEPS_UNCLAIMED), rows no
+/// per [`SWEEPS_UNCLAIMED`](chalk_model::models::sync::SWEEPS_UNCLAIMED), rows no
 /// feed has. `source` is the driver's placeholder for the source's bind.
 pub(crate) fn sweep_owner_condition(source: &str) -> String {
-    if crate::models::sync::SWEEPS_UNCLAIMED {
+    if chalk_model::models::sync::SWEEPS_UNCLAIMED {
         format!("(s.source IS NULL OR s.source = {source})")
     } else {
         format!("s.source = {source}")
@@ -133,7 +133,7 @@ pub(crate) fn change_set_move_guard(op: &str, cutoff: &str) -> String {
 }
 
 /// The status `op` moves a change set to.
-pub(crate) fn change_set_move_target(op: &str) -> crate::models::change_set::ChangeSetStatus {
+pub(crate) fn change_set_move_target(op: &str) -> chalk_model::models::change_set::ChangeSetStatus {
     repository::CHANGE_SET_MOVES
         .iter()
         .find(|m| m.op == op)
@@ -145,7 +145,7 @@ pub(crate) fn change_set_move_target(op: &str) -> crate::models::change_set::Cha
 pub(crate) fn change_set_interrupted_cutoff(
     now: chrono::DateTime<chrono::Utc>,
 ) -> chrono::DateTime<chrono::Utc> {
-    now - chrono::Duration::minutes(crate::models::change_set::COMMIT_LIVENESS_WINDOW_MINUTES)
+    now - chrono::Duration::minutes(chalk_model::models::change_set::COMMIT_LIVENESS_WINDOW_MINUTES)
 }
 
 pub enum DatabasePool {
@@ -943,10 +943,10 @@ mod tests {
         );
     }
     use super::*;
-    use crate::db::repository::AssetRepository;
     use crate::db::sqlite::SqliteRepository;
-    use crate::models::asset::{Asset, AssetFilter};
-    use crate::models::page::PageRequest;
+    use chalk_model::models::asset::{Asset, AssetFilter};
+    use chalk_model::models::page::PageRequest;
+    use chalk_model::repository::AssetRepository;
 
     /// Strip `--` line comments, returning what SQLite would actually parse.
     fn strip_line_comments(sql: &str) -> String {

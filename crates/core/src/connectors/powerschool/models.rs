@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::models::{
+use chalk_model::models::{
     academic_session::AcademicSession, class::Class, course::Course, demographics::Demographics,
     enrollment::Enrollment, org::Org, user::User,
 };

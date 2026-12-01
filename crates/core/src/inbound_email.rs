@@ -33,11 +33,11 @@
 
 use std::sync::Arc;
 
-use crate::db::repository::TicketRepository;
-use crate::error::Result;
-use crate::models::ticket::{NewTicketComment, Ticket, TicketPriority, TicketSource};
-use crate::models::user::User;
 use crate::ticket_service::{NewTicket, TicketService};
+use chalk_model::error::Result;
+use chalk_model::models::ticket::{NewTicketComment, Ticket, TicketPriority, TicketSource};
+use chalk_model::models::user::User;
+use chalk_model::repository::TicketRepository;
 
 /// What the sending domain proved about itself.
 ///
@@ -331,7 +331,7 @@ impl EmailIngestor {
         let comment = NewTicketComment {
             ticket_id: ticket.id.clone(),
             author_user_sourced_id: author.as_ref().map(|u| u.sourced_id.clone()),
-            author_email: Some(crate::email::address_from_header(&message.from)),
+            author_email: Some(chalk_model::email::address_from_header(&message.from)),
             body: text,
             // A message from outside is never an internal note. There is no
             // path here that could make one.
@@ -347,7 +347,7 @@ impl EmailIngestor {
         let user = self.roster_user(message);
         let new = NewTicket {
             requester_user_sourced_id: user.as_ref().map(|u| u.sourced_id.clone()),
-            requester_email: Some(crate::email::address_from_header(&message.from)),
+            requester_email: Some(chalk_model::email::address_from_header(&message.from)),
             subject: if subject.is_empty() {
                 "(no subject)".to_string()
             } else {
@@ -378,7 +378,7 @@ impl EmailIngestor {
         if message.authentication != Authentication::Passed {
             return None;
         }
-        (self.resolve)(&crate::email::address_from_header(&message.from))
+        (self.resolve)(&chalk_model::email::address_from_header(&message.from))
     }
 }
 

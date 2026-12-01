@@ -6,7 +6,7 @@
 (*                                                                         *)
 (* Models: DeviceSyncEngine::run_sync / execute / fail_at / persist_cursor *)
 (* (crates/devices/src/sync.rs); the cursor and run enums and their rules  *)
-(* (crates/core/src/models/device_sync.rs: after_page, is_terminal,        *)
+(* (crates/model/src/models/device_sync.rs: after_page, is_terminal,        *)
 (* can_transition_to); `chalk devices sync`, which is one more engine      *)
 (* (crates/cli/src/commands/devices.rs); the cursor upsert in both         *)
 (* backends, which keeps the GREATEST last_full_sync_at; and claim_run /   *)
@@ -58,7 +58,7 @@
 (* is eventually ended (StaleRunRecovered); and the sync is never wedged.  *)
 (***************************************************************************)
 \* @covers crates/devices/src/sync.rs
-\* @covers crates/core/src/models/device_sync.rs
+\* @covers crates/model/src/models/device_sync.rs
 \* @covers crates/cli/src/commands/devices.rs
 EXTENDS Naturals, FiniteSets
 

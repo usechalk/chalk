@@ -13,10 +13,10 @@
 (* reconcile group membership. The directory operations are the Directory *)
 (* trait (crates/ad-sync/src/client.rs), built from the per-server schema *)
 (* tables of DirectoryFlavor (crates/ad-sync/src/flavor.rs), chosen by    *)
-(* `[ad_sync] directory` (DirectoryKind, crates/core/src/models/ad_sync.rs,*)
-(* read by crates/core/src/config.rs); DNs are built and re-parented by   *)
+(* `[ad_sync] directory` (DirectoryKind, crates/model/src/models/ad_sync.rs,*)
+(* read by crates/model/src/config.rs); DNs are built and re-parented by   *)
 (* crates/ad-sync/src/ou.rs; the persisted per-user state is              *)
-(* AdSyncUserState (crates/core/src/models/ad_sync.rs; crates/ad-sync/    *)
+(* AdSyncUserState (crates/model/src/models/ad_sync.rs; crates/ad-sync/    *)
 (* src/models.rs is the LDAP-side attribute DTO).                         *)
 (*                                                                         *)
 (* The flavour is fixed for a behaviour and TLC explores both. They       *)
@@ -58,8 +58,8 @@
 \* @covers crates/ad-sync/src/flavor.rs
 \* @covers crates/ad-sync/src/ou.rs
 \* @covers crates/ad-sync/src/models.rs
-\* @covers crates/core/src/models/ad_sync.rs
-\* @covers crates/core/src/config.rs
+\* @covers crates/model/src/models/ad_sync.rs
+\* @covers crates/model/src/config.rs
 EXTENDS Naturals, FiniteSets, Sequences
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

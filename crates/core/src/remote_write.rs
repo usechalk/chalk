@@ -31,7 +31,7 @@
 
 use async_trait::async_trait;
 
-use crate::models::device_action::ChangeStatusAction;
+use chalk_model::models::device_action::ChangeStatusAction;
 
 /// What happened to one device.
 #[derive(Debug, Clone, PartialEq, Eq)]

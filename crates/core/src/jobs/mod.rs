@@ -50,9 +50,9 @@ use std::time::{Duration as StdDuration, Instant};
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 
-use crate::db::repository::JobRepository;
-use crate::error::Result;
-use crate::models::job::{Job, JobKind, JobStatus};
+use chalk_model::error::Result;
+use chalk_model::models::job::{Job, JobKind, JobStatus};
+use chalk_model::repository::JobRepository;
 
 /// How long a `running` job's lease may go unrenewed before the sweep
 /// decides its worker is gone.

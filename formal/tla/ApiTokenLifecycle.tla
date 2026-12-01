@@ -3,8 +3,8 @@
 (* API bearer tokens: minting, revocation, the bearer gate, and the read  *)
 (* scope a token carries.                                                  *)
 (*                                                                         *)
-(* Models: crates/core/src/models/api_token.rs (ApiToken::mint, the digest *)
-(* the gate looks tokens up by, is_active), crates/core/src/models/        *)
+(* Models: crates/model/src/models/api_token.rs (ApiToken::mint, the digest *)
+(* the gate looks tokens up by, is_active), crates/model/src/models/        *)
 (* token_scope.rs (TokenScope: an empty dimension is unrestricted, an      *)
 (* absent resource is allowed, an explicit false denies), the bearer gate  *)
 (* `oneroster_bearer_middleware` in crates/console/src/auth.rs, and        *)
@@ -23,8 +23,8 @@
 (* time; an admitted request only sees what its scope allows; the          *)
 (* plaintext is shown once.                                                *)
 (***************************************************************************)
-\* @covers crates/core/src/models/api_token.rs
-\* @covers crates/core/src/models/token_scope.rs
+\* @covers crates/model/src/models/api_token.rs
+\* @covers crates/model/src/models/token_scope.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

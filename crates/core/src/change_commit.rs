@@ -38,17 +38,19 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::repository::{ChangeSetRepository, JobRepository};
-use crate::error::{ChalkError, Result};
-use crate::models::asset::{ActorKind, AssetPatch, AssetStatus, MatchState, NewAssetEvent, Patch};
-use crate::models::change_set::{
+use crate::remote_write::{RemoteResult, RemoteWriter, UnavailableWriter};
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::asset::{
+    ActorKind, AssetPatch, AssetStatus, MatchState, NewAssetEvent, Patch,
+};
+use chalk_model::models::change_set::{
     ChangeSet, ChangeSetDisplayStatus, ChangeSetItem, ChangeSetItemStatus, ChangeSetOp,
     ChangeSetStatus, CommitClaim, RemoteTarget,
 };
-use crate::models::device_action::ChangeStatusAction;
-use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
-use crate::models::page::PageRequest;
-use crate::remote_write::{RemoteResult, RemoteWriter, UnavailableWriter};
+use chalk_model::models::device_action::ChangeStatusAction;
+use chalk_model::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
+use chalk_model::models::page::PageRequest;
+use chalk_model::repository::{ChangeSetRepository, JobRepository};
 
 /// How many items one commit pass reads at a time.
 const BATCH: i64 = 500;
@@ -559,14 +561,14 @@ fn remote_patch(item: &ChangeSetItem) -> Result<AssetPatch> {
                     ..Default::default()
                 },
                 other => {
-                    return Err(crate::error::ChalkError::Sync(format!(
+                    return Err(chalk_model::error::ChalkError::Sync(format!(
                         "no local mirror for field {other:?}"
                     )))
                 }
             }
         }
         other => {
-            return Err(crate::error::ChalkError::Sync(format!(
+            return Err(chalk_model::error::ChalkError::Sync(format!(
                 "no local mirror for op {}",
                 other.as_str()
             )))
@@ -620,8 +622,8 @@ async fn apply_one(
     // approved in the preview is exactly the row that gets written.
     if item.op == ChangeSetOp::Create {
         let raw = item.new_value.as_deref().unwrap_or_default();
-        let asset: crate::models::asset::Asset = serde_json::from_str(raw).map_err(|e| {
-            crate::error::ChalkError::Sync(format!(
+        let asset: chalk_model::models::asset::Asset = serde_json::from_str(raw).map_err(|e| {
+            chalk_model::error::ChalkError::Sync(format!(
                 "change set item {} is not an asset: {e}",
                 item.id
             ))
@@ -630,7 +632,7 @@ async fn apply_one(
             asset_id: asset.id.clone(),
             actor: actor.to_string(),
             actor_kind: ActorKind::Admin,
-            event_type: crate::models::asset::AssetEventType::Imported,
+            event_type: chalk_model::models::asset::AssetEventType::Imported,
             payload: Some(serde_json::json!({
                 "assetTag": asset.asset_tag,
                 "serialNumber": asset.serial_number,
@@ -719,7 +721,7 @@ fn patch_for(item: &ChangeSetItem) -> Result<AssetPatch> {
                 ..Default::default()
             },
             Some("asset_type") => AssetPatch {
-                asset_type: Some(crate::models::asset::AssetType::parse(
+                asset_type: Some(chalk_model::models::asset::AssetType::parse(
                     new.unwrap_or_default(),
                 )?),
                 ..Default::default()
@@ -763,13 +765,13 @@ fn patch_for(item: &ChangeSetItem) -> Result<AssetPatch> {
                 ..Default::default()
             },
             other => {
-                return Err(crate::error::ChalkError::Sync(format!(
+                return Err(chalk_model::error::ChalkError::Sync(format!(
                     "no commit rule for field {other:?}"
                 )))
             }
         },
         other => {
-            return Err(crate::error::ChalkError::Sync(format!(
+            return Err(chalk_model::error::ChalkError::Sync(format!(
                 "no commit rule for op {}",
                 other.as_str()
             )))
@@ -794,11 +796,11 @@ fn date(new: Option<&str>) -> Result<Patch<chrono::NaiveDate>> {
     };
     chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d")
         .map(Patch::Set)
-        .map_err(|_| crate::error::ChalkError::Sync(format!("{v:?} is not a date")))
+        .map_err(|_| chalk_model::error::ChalkError::Sync(format!("{v:?} is not a date")))
 }
 
-fn event_type_for(op: ChangeSetOp) -> crate::models::asset::AssetEventType {
-    use crate::models::asset::AssetEventType as E;
+fn event_type_for(op: ChangeSetOp) -> chalk_model::models::asset::AssetEventType {
+    use chalk_model::models::asset::AssetEventType as E;
     match op {
         ChangeSetOp::Assign => E::Assigned,
         ChangeSetOp::Unassign => E::Unassigned,

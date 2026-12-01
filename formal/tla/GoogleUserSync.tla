@@ -4,7 +4,7 @@
 (* GoogleSyncEngine::run_sync (crates/google-sync/src/sync.rs) plans and   *)
 (* does for each roster user, how it treats an account that already holds *)
 (* the address it means to create (crates/google-sync/src/adopt.rs), the   *)
-(* stored state it keeps (crates/core/src/models/google_sync.rs), and the  *)
+(* stored state it keeps (crates/model/src/models/google_sync.rs), and the  *)
 (* Directory payloads it sends (models.rs, client.rs).                     *)
 (*                                                                         *)
 (* Runs happen one after another (GoogleSyncRunGuard proves two live runs  *)
@@ -56,7 +56,7 @@
 (***************************************************************************)
 \* @covers crates/google-sync/src/sync.rs
 \* @covers crates/google-sync/src/adopt.rs
-\* @covers crates/core/src/models/google_sync.rs
+\* @covers crates/model/src/models/google_sync.rs
 \* @covers crates/google-sync/src/models.rs
 \* @covers crates/google-sync/src/client.rs
 EXTENDS Integers, FiniteSets, Sequences

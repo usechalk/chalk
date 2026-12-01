@@ -11,7 +11,7 @@
 //! Concurrency: `chalk serve` runs a retry worker and an operator can run
 //! `chalk webhook retry-pending` beside it. A worker must *claim* a due row
 //! (one guarded UPDATE, see
-//! [`crate::db::repository::WebhookDeliveryRepository::claim_delivery_attempt`])
+//! [`chalk_model::repository::WebhookDeliveryRepository::claim_delivery_attempt`])
 //! before sending, and records the outcome with a compare-and-set on the
 //! attempt count, so two workers never make the same attempt and a terminal
 //! outcome is never overwritten. Modelled in `formal/tla/WebhookDelivery.tla`.
@@ -21,9 +21,9 @@ use reqwest::Client;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use crate::config::WebhookConfig;
-use crate::db::repository::ChalkRepository;
-use crate::error::{ChalkError, Result};
+use chalk_model::config::WebhookConfig;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::repository::ChalkRepository;
 
 use super::crypto::{encrypt_payload, signature_header};
 use super::models::{
@@ -616,10 +616,10 @@ pub fn next_retry_at(attempt: i32) -> chrono::DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::repository::{WebhookDeliveryRepository, WebhookEndpointRepository};
     use crate::db::sqlite::SqliteRepository;
     use crate::db::DatabasePool;
-    use crate::webhooks::models::{
+    use chalk_model::repository::{WebhookDeliveryRepository, WebhookEndpointRepository};
+    use chalk_model::webhooks::models::{
         ChangeAction, EntityChange, EntityType, WebhookMode, WebhookScoping, WebhookSecurityMode,
         WebhookSource,
     };

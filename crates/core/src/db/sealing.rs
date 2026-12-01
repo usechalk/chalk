@@ -34,12 +34,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::crypto;
-use crate::db::repository::{
+use chalk_model::crypto;
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::repository::{
     AdSyncConfigRecord, DeviceConfigRecord, GoogleSyncConfigRecord, IdpConfigRecord,
     SisConfigRecord, TenantConfigRepo,
 };
-use crate::error::{ChalkError, Result};
 
 /// Wraps a `TenantConfigRepo`, applying AES-256-GCM to the secret-bearing
 /// fields.

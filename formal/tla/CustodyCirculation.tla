@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* The circulation desk: device check-out and check-in, loans, overdue.    *)
 (*                                                                         *)
-(* Models: crates/core/src/models/custody.rs (CustodyRecord, is_overdue,   *)
+(* Models: crates/model/src/models/custody.rs (CustodyRecord, is_overdue,   *)
 (* CHECKOUT_STATUSES), crates/console/src/custody.rs (check_out, check_in, *)
 (* circulation), and the repository's check_out_custody /                  *)
 (* check_in_custody transactions.                                          *)
@@ -24,7 +24,7 @@
 (* Abstractions: loans are records with a model-value id counter; time is  *)
 (* a bounded tick; a due date is a tick or NoDue.                          *)
 (***************************************************************************)
-\* @covers crates/core/src/models/custody.rs
+\* @covers crates/model/src/models/custody.rs
 \* @covers crates/console/src/custody.rs
 EXTENDS Naturals, FiniteSets
 

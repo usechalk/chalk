@@ -7,7 +7,7 @@
 
 use super::*;
 
-use crate::models::device_action::{ChangeStatusAction, DeprovisionReason};
+use chalk_model::models::device_action::{ChangeStatusAction, DeprovisionReason};
 
 fn ids() -> Vec<String> {
     vec!["g-1".to_string(), "g-2".to_string()]

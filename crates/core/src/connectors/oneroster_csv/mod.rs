@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tracing::info;
 
-use crate::config::SisConfig;
 use crate::connectors::{SisConnector, SyncPayload};
-use crate::error::{ChalkError, Result};
 use crate::oneroster_csv::read_oneroster_csv;
+use chalk_model::config::SisConfig;
+use chalk_model::error::{ChalkError, Result};
 
 pub const PROVIDER_NAME: &str = "oneroster_csv";
 
@@ -91,12 +91,12 @@ impl SisConnector for OneRosterCsvConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
+    use crate::oneroster_csv::write_oneroster_csv;
+    use chalk_model::models::{
         common::{OrgType, RoleType, Status},
         org::Org,
         user::User,
     };
-    use crate::oneroster_csv::write_oneroster_csv;
     use chrono::Utc;
     use tempfile::TempDir;
 

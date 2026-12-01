@@ -12,8 +12,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::manifest::ProcessingMode;
-use crate::error::{ChalkError, Result};
-use crate::models::{
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::{
     academic_session::AcademicSession,
     class::Class,
     common::{ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status},

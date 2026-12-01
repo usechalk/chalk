@@ -6,8 +6,8 @@
 (* Models: crates/console/src/authz.rs (route_authz, Principal,            *)
 (* AppState::resolve_principal), the permission gate in                    *)
 (* crates/console/src/auth.rs (auth_middleware), the presets in            *)
-(* crates/core/src/models/permission.rs, SiteScope in                      *)
-(* crates/core/src/models/site_scope.rs, and the admin surfaces that       *)
+(* crates/model/src/models/permission.rs, SiteScope in                      *)
+(* crates/model/src/models/site_scope.rs, and the admin surfaces that       *)
 (* change a user's access in crates/console/src/permissions_ui.rs and      *)
 (* crates/console/src/lib.rs (console_users_toggle).                       *)
 (*                                                                         *)
@@ -34,8 +34,8 @@
 (***************************************************************************)
 \* @covers crates/console/src/authz.rs
 \* @covers crates/console/src/permissions_ui.rs
-\* @covers crates/core/src/models/permission.rs
-\* @covers crates/core/src/models/site_scope.rs
+\* @covers crates/model/src/models/permission.rs
+\* @covers crates/model/src/models/site_scope.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

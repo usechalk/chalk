@@ -4,7 +4,7 @@
 (* commit (claim, apply local items one atom at a time, then Google items  *)
 (* grouped, record every outcome) -> re-arm what failed.                   *)
 (*                                                                         *)
-(* Models: crates/core/src/models/change_set.rs (set and item statuses,    *)
+(* Models: crates/model/src/models/change_set.rs (set and item statuses,    *)
 (* RETRYABLE, the derived display status), crates/core/src/change_plan.rs  *)
 (* (a plan is items, all `pending`, under one set), crates/core/src/       *)
 (* change_commit.rs (claim, the local pass over a page snapshot, the       *)
@@ -47,7 +47,7 @@
 (* it, so a site technician could plan and apply a district-wide change   *)
 (* (NoCrossScopeChangeSet).                                               *)
 (***************************************************************************)
-\* @covers crates/core/src/models/change_set.rs
+\* @covers crates/model/src/models/change_set.rs
 \* @covers crates/core/src/change_plan.rs
 \* @covers crates/core/src/change_commit.rs
 \* @covers crates/core/src/remote_write.rs

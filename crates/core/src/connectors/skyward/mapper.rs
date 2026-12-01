@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use tracing::warn;
 
 use crate::connectors::{normalize_each, RosterNormalizer, SyncPayload};
-use crate::error::Result;
-use crate::models::{
+use chalk_model::error::Result;
+use chalk_model::models::{
     academic_session::AcademicSession, class::Class, common::RoleType, course::Course,
     demographics::Demographics, enrollment::Enrollment, org::Org, user::User,
 };
@@ -215,7 +215,7 @@ impl RosterNormalizer for SkywardMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::common::{
+    use chalk_model::models::common::{
         ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status,
     };
     use chrono::{NaiveDate, TimeZone, Utc};
@@ -614,7 +614,7 @@ mod tests {
         // Withheld, not gone (RosterMapping NothingSentLooksAbsent): the
         // dropped user and its enrollment still count as listed, so the
         // absence sweep never marks them tobedeleted.
-        use crate::webhooks::models::EntityType;
+        use chalk_model::webhooks::models::EntityType;
         let withheld = out.listed(&EntityType::User).contains("ghost")
             && out.listed(&EntityType::Enrollment).contains("e-ghost");
         chalk_formal::Spec::load("RosterMapping").assert_value("WithheldCountAsListed", withheld);

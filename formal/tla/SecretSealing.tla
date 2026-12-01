@@ -4,7 +4,7 @@
 (*                                                                         *)
 (* Models: crates/core/src/db/sealing.rs (SealingConfigRepo: seal on put,  *)
 (* unseal on get, empty is unset, a wrong key or tampering is an error,    *)
-(* load_key's exact length) over crates/core/src/crypto.rs (AES-256-GCM:   *)
+(* load_key's exact length) over crates/model/src/crypto.rs (AES-256-GCM:   *)
 (* a fresh nonce per encryption, nonce || ciphertext || tag).              *)
 (*                                                                         *)
 (* Concurrency: two console tabs save a secret through the wrapper while   *)
@@ -23,7 +23,7 @@
 (* seals reuse a nonce.                                                    *)
 (***************************************************************************)
 \* @covers crates/core/src/db/sealing.rs
-\* @covers crates/core/src/crypto.rs
+\* @covers crates/model/src/crypto.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

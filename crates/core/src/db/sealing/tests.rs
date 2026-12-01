@@ -6,9 +6,9 @@
 
 use super::*;
 
-use crate::crypto;
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
+use chalk_model::crypto;
 
 async fn inner() -> Arc<SqliteRepository> {
     let pool = DatabasePool::new_sqlite_memory().await.unwrap();

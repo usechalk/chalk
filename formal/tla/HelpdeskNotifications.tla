@@ -5,8 +5,8 @@
 (* carries both.                                                           *)
 (*                                                                         *)
 (* Models: crates/console/src/csat.rs (send_survey_on_resolve: create the *)
-(* row, then send; rate: first click wins), crates/core/src/models/       *)
-(* csat.rs (the score scale), crates/core/src/mail.rs (Notifier,          *)
+(* row, then send; rate: first click wins), crates/model/src/models/       *)
+(* csat.rs (the score scale), crates/model/src/mail.rs (Notifier,          *)
 (* SmtpSecurity) and the reply notification in crates/console/src/        *)
 (* tickets.rs (add_comment -> notify_requester_of_reply).                  *)
 (*                                                                         *)
@@ -26,8 +26,8 @@
 (* named; every survey step finishes.                                      *)
 (***************************************************************************)
 \* @covers crates/console/src/csat.rs
-\* @covers crates/core/src/models/csat.rs
-\* @covers crates/core/src/mail.rs
+\* @covers crates/model/src/models/csat.rs
+\* @covers crates/model/src/mail.rs
 \* @covers crates/console/src/tickets.rs
 EXTENDS Naturals, FiniteSets
 

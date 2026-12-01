@@ -3,7 +3,7 @@
 (* The fees ledger: assessing a charge, waiving it or recording it settled *)
 (* elsewhere, and the balance a family is quoted.                          *)
 (*                                                                         *)
-(* Models: crates/core/src/models/charge.rs (ChargeStatus,                 *)
+(* Models: crates/model/src/models/charge.rs (ChargeStatus,                 *)
 (* is_outstanding, can_transition_to, outstanding_balance_cents),          *)
 (* crates/console/src/fees.rs (parse_dollars_to_cents, assess_charge,      *)
 (* close_repair's fee, mark_lost's fee, waive/settle via set_disposition)  *)
@@ -24,7 +24,7 @@
 (* Abstractions: typed amounts come from the ParseDollars table; charges   *)
 (* are bounded by MaxCharges.                                              *)
 (***************************************************************************)
-\* @covers crates/core/src/models/charge.rs
+\* @covers crates/model/src/models/charge.rs
 \* @covers crates/console/src/fees.rs
 EXTENDS Naturals, Integers, FiniteSets
 

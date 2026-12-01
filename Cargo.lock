@@ -657,6 +657,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chalk-formal",
+ "chalk-model",
  "chrono",
  "csv",
  "futures-util",
@@ -763,6 +764,31 @@ name = "chalk-marketplace"
 version = "1.48.0"
 dependencies = [
  "chalk-formal",
+]
+
+[[package]]
+name = "chalk-model"
+version = "1.48.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "chalk-formal",
+ "chrono",
+ "lettre",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "urlencoding",
+ "uuid",
 ]
 
 [[package]]

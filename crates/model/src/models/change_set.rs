@@ -456,7 +456,7 @@ impl ChangeSetDisplayStatus {
 /// Outcome of claiming a change set for commit.
 ///
 /// Returned by
-/// [`ChangeSetRepository::claim_for_commit`](crate::db::repository::ChangeSetRepository::claim_for_commit),
+/// [`ChangeSetRepository::claim_for_commit`](crate::repository::ChangeSetRepository::claim_for_commit),
 /// which is a conditional `UPDATE` — exactly one caller can win.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "outcome")]

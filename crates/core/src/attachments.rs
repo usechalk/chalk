@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use crate::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 
 /// The largest file a requester may attach.
 ///

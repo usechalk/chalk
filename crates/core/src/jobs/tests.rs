@@ -12,8 +12,8 @@ use std::sync::Mutex;
 
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::error::ChalkError;
-use crate::models::job::NewJob;
+use chalk_model::error::ChalkError;
+use chalk_model::models::job::NewJob;
 
 async fn repo() -> Arc<SqliteRepository> {
     let pool = DatabasePool::new_sqlite_memory().await.unwrap();

@@ -13,12 +13,12 @@ use super::*;
 
 use crate::asset_csv;
 use crate::change_commit::commit_change_set;
-use crate::db::repository::AssetEventRepository;
 use crate::db::sqlite::SqliteRepository;
 use crate::db::DatabasePool;
-use crate::models::asset::{AssetEventFilter, AssetStatus, AssetType};
-use crate::models::change_set::ChangeSetItemStatus;
-use crate::models::page::PageRequest;
+use chalk_model::models::asset::{AssetEventFilter, AssetStatus, AssetType};
+use chalk_model::models::change_set::ChangeSetItemStatus;
+use chalk_model::models::page::PageRequest;
+use chalk_model::repository::AssetEventRepository;
 
 struct Fx {
     assets: Arc<dyn AssetRepository>,
@@ -58,7 +58,7 @@ async fn plan(f: &Fx, csv: &[u8]) -> CsvImportPlan {
         .unwrap()
 }
 
-async fn items(f: &Fx, id: &str) -> Vec<crate::models::change_set::ChangeSetItem> {
+async fn items(f: &Fx, id: &str) -> Vec<chalk_model::models::change_set::ChangeSetItem> {
     f.sets
         .list_items(id, None, PageRequest::new(200, 0))
         .await
@@ -267,7 +267,7 @@ async fn a_row_matching_nothing_creates_a_device_marked_csv() {
     assert_eq!(events.items.len(), 1);
     assert_eq!(
         events.items[0].event_type,
-        crate::models::asset::AssetEventType::Imported
+        chalk_model::models::asset::AssetEventType::Imported
     );
     assert_eq!(
         events.items[0].payload.as_ref().unwrap()["via"],
@@ -447,7 +447,7 @@ async fn rejected_rows_are_carried_in_the_change_set_summary() {
     assert_eq!(set.summary["createdCount"], 0);
     assert_eq!(
         set.kind,
-        crate::models::change_set::ChangeSetKind::CsvImport,
+        chalk_model::models::change_set::ChangeSetKind::CsvImport,
         "which entry point produced this is part of the record"
     );
 }

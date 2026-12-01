@@ -7,7 +7,7 @@
 (* died is failed by the sweep -- never re-queued, because a job that    *)
 (* writes to Google may already have applied part of its work.          *)
 (*                                                                         *)
-(* Models: crates/core/src/models/job.rs (JobStatus, JobKind and the      *)
+(* Models: crates/model/src/models/job.rs (JobStatus, JobKind and the      *)
 (* per-kind attempt budget), crates/core/src/jobs/mod.rs (JobRunner:      *)
 (* select, claim, heartbeat, finish/requeue, periodic sweep, and the     *)
 (* graceful stop `chalk serve` drains on shutdown),                       *)
@@ -33,7 +33,7 @@
 (* worker finished the job in hand and claimed nothing after the stop,   *)
 (* so a graceful shutdown leaves no lease for the sweep to fail.         *)
 (***************************************************************************)
-\* @covers crates/core/src/models/job.rs
+\* @covers crates/model/src/models/job.rs
 \* @covers crates/core/src/jobs/mod.rs
 \* @covers crates/cli/src/jobs.rs
 \* @covers crates/cli/src/commands/jobs.rs

@@ -9,7 +9,7 @@
 (*                                                                         *)
 (* Models: crates/core/src/sync.rs (sweep_absences and the engine's       *)
 (* order: upsert, claim, sweep, then the counts and the warning),         *)
-(* crates/core/src/models/sync.rs (deletion_refused, AbsenceSweep),       *)
+(* crates/model/src/models/sync.rs (deletion_refused, AbsenceSweep),       *)
 (* crates/core/src/connectors/mod.rs (SnapshotScope: which collections a  *)
 (* payload holds completely, and the records a normalizer withheld, which *)
 (* count as listed), and the repository's claim_roster_records (one        *)
@@ -39,10 +39,10 @@
 (* run does unless another run wrote in between; every run ends.          *)
 (***************************************************************************)
 \* @covers crates/core/src/sync.rs
-\* @covers crates/core/src/models/sync.rs
+\* @covers crates/model/src/models/sync.rs
 \* @covers crates/core/src/connectors/mod.rs
 \* @covers crates/core/src/oneroster_csv/reader.rs
-\* @covers crates/core/src/db/repository.rs
+\* @covers crates/model/src/repository.rs
 \* @covers crates/core/src/db/sqlite.rs
 \* @covers crates/core/src/db/postgres.rs
 \* @covers crates/cli/src/commands/sync.rs

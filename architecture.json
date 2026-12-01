@@ -3,13 +3,13 @@
   "$comment": "Enforced by scripts/architecture-lint.sh. Crates and modules are derived from cargo metadata and each src tree, so a new crate or module fails CI until it is declared here with tags. Run `scripts/architecture-lint.sh --graph <crate>` to see the derived module graph.",
   "version": 1,
   "projects": {
-    "chalk-core": {
-      "root": "crates/core",
-      "description": "Domain core: OneRoster models, config, repository ports and their SQLite/Postgres implementations, SIS connectors, and the domain services every other crate builds on.",
-      "tags": ["layer:domain"],
+    "chalk-model": {
+      "root": "crates/model",
+      "description": "The bottom of the domain: OneRoster and product data types, configuration, the repository ports (traits only), and the foundation helpers (errors, crypto, auth, cookies, the mail seam) every other crate builds on.",
+      "tags": ["layer:domain", "domain:model"],
       "modules": {
         "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
-        "error": {"tags": ["tier:foundation"], "description": "ChalkError / Result for the whole crate."},
+        "error": {"tags": ["tier:foundation"], "description": "ChalkError / Result for the whole domain."},
         "crypto": {"tags": ["tier:foundation"], "description": "AES-256-GCM for secrets at rest."},
         "totp": {"tags": ["tier:foundation"], "description": "RFC 6238 TOTP for console two-factor auth."},
         "auth": {"tags": ["tier:foundation"], "description": "Argon2id password hashing helpers."},
@@ -23,12 +23,43 @@
           "description": "Outbound mail seam (Notifier) and SMTP transport. A leaf: config embeds its SmtpConfig."
         },
         "models": {"tags": ["tier:types"], "description": "OneRoster and product data types."},
-        "webhooks::models": {"tags": ["tier:types"], "description": "Webhook endpoint/delivery data types."},
+        "webhooks": {
+          "tags": ["tier:types"],
+          "description": "Webhook endpoint/delivery data types (webhooks::models); delivery itself is a service."
+        },
         "config": {"tags": ["tier:types"], "description": "TOML configuration types and validation."},
-        "db::repository": {
+        "repository": {
           "tags": ["tier:ports"],
           "description": "Repository traits: the only persistence surface services may use."
+        }
+      },
+      "moduleConstraints": [
+        {
+          "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
+          "bannedExternalImports": ["sqlx"],
+          "description": "Only the persistence crate links sqlx; everything above it goes through the repository ports."
         },
+        {
+          "sourceTag": "tier:types",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types"],
+          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
+          "description": "Types are plain data: no database, network or runtime."
+        },
+        {
+          "sourceTag": "tier:ports",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports"],
+          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
+          "description": "Repository traits stay implementation-free."
+        }
+      ]
+    },
+    "chalk-core": {
+      "root": "crates/core",
+      "description": "Domain core: the repository ports' SQLite/Postgres implementations, SIS connectors, and the domain services every other crate builds on; re-exports chalk-model under its historical paths.",
+      "tags": ["layer:domain"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations and chalk-model re-exports only."},
         "db": {
           "tags": ["tier:persistence"],
           "description": "Pool setup, SQLite/Postgres repository implementations, secret sealing."
@@ -57,39 +88,21 @@
       },
       "moduleConstraints": [
         {
-          "sourceTag": "tier:foundation",
-          "onlyDependOnModulesWithTags": ["tier:foundation"],
-          "bannedExternalImports": ["sqlx"],
-          "description": "Only the persistence tier (db) links sqlx; everything above it goes through db::repository."
-        },
-        {
-          "sourceTag": "tier:types",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types"],
-          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
-          "description": "Types are plain data: no database, network or runtime."
-        },
-        {
-          "sourceTag": "tier:ports",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports"],
-          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
-          "description": "Repository traits stay implementation-free."
-        },
-        {
           "sourceTag": "tier:persistence",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:persistence"],
+          "onlyDependOnModulesWithTags": ["tier:persistence"],
           "bannedExternalImports": ["reqwest", "lettre"],
           "description": "Persistence makes no network calls."
         },
         {
           "sourceTag": "tier:connector",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:connector"],
+          "onlyDependOnModulesWithTags": ["tier:connector"],
           "bannedExternalImports": ["sqlx", "lettre"]
         },
         {
           "sourceTag": "tier:service",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:connector", "tier:service"],
+          "onlyDependOnModulesWithTags": ["tier:connector", "tier:service"],
           "bannedExternalImports": ["sqlx", "lettre"],
-          "description": "Services reach storage through db::repository and mail through mail::Notifier."
+          "description": "Services reach storage through chalk-model's repository ports and mail through mail::Notifier."
         }
       ]
     },
@@ -371,8 +384,13 @@
     },
     {
       "sourceTag": "layer:domain",
-      "onlyDependOnLibsWithTags": ["layer:foundation"],
+      "onlyDependOnLibsWithTags": ["layer:domain", "layer:foundation"],
       "bannedExternalImports": ["axum", "askama*", "tower", "tower-*", "clap", "tracing-subscriber"]
+    },
+    {
+      "sourceTag": "domain:model",
+      "onlyDependOnLibsWithTags": ["layer:foundation"],
+      "description": "The model is the bottom of the domain: it depends on no other domain crate, so an edit above it never rebuilds it."
     },
     {
       "sourceTag": "layer:foundation",
@@ -463,9 +481,9 @@
       "reason": "ticket_files::may_see asks help::signed_in_user who the portal requester is, while help uses ticket_files to store uploads: a cycle inside scope:helpdesk. Fix: move signed_in_user (the portal-session lookup) into auth, next to the console session code."
     },
     {
-      "from": "chalk-core::error",
+      "from": "chalk-model::error",
       "to": "extern:sqlx",
-      "reason": "ChalkError::Database / ::Migration wrap sqlx errors via #[from], so the foundation tier links sqlx. Fix (when splitting core): give persistence its own error type, or carry the sqlx error as a boxed source, and convert at the db boundary."
+      "reason": "ChalkError::Database / ::Migration wrap sqlx errors via #[from], so the foundation tier links sqlx, and the orphan rule keeps those From impls beside ChalkError, so chalk-model (not just chalk-db) depends on sqlx. Fix: give persistence its own error type in chalk-db, or carry the sqlx error as a boxed source, and convert at the db boundary; chalk-model then drops sqlx."
     },
     {
       "from": "chalk-idp::portal",

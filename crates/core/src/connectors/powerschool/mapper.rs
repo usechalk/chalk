@@ -1,5 +1,5 @@
 use crate::connectors::RosterNormalizer;
-use crate::models::{
+use chalk_model::models::{
     academic_session::AcademicSession, class::Class, course::Course, demographics::Demographics,
     enrollment::Enrollment, org::Org, user::User,
 };
@@ -169,7 +169,7 @@ impl RosterNormalizer for PowerSchoolMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::common::{
+    use chalk_model::models::common::{
         ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status,
     };
     use chrono::{NaiveDate, TimeZone, Utc};

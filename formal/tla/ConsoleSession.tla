@@ -7,11 +7,11 @@
 (* Models: crates/console/src/auth.rs (login_submit, login_totp_submit,    *)
 (* spend_recovery_code, login_verify, finish_login, logout, the session    *)
 (* check in auth_middleware), crates/console/src/account.rs (totp_start,   *)
-(* totp_confirm, totp_disable, accept_totp_code), crates/core/src/totp.rs  *)
-(* (the +-1 step window), crates/core/src/auth.rs (password verification), *)
-(* crates/core/src/cookies.rs (the session cookie), the AdminSession row   *)
-(* in crates/core/src/models/audit.rs, and the account fields in           *)
-(* crates/core/src/models/console_user.rs (TotpState).                     *)
+(* totp_confirm, totp_disable, accept_totp_code), crates/model/src/totp.rs  *)
+(* (the +-1 step window), crates/model/src/auth.rs (password verification), *)
+(* crates/model/src/cookies.rs (the session cookie), the AdminSession row   *)
+(* in crates/model/src/models/audit.rs, and the account fields in           *)
+(* crates/model/src/models/console_user.rs (TotpState).                     *)
 (*                                                                         *)
 (* Concurrency: two browsers. Either may hold the password, adopt a       *)
 (* challenge token or a magic link the other received (an intercepted      *)
@@ -36,10 +36,10 @@
 (***************************************************************************)
 \* @covers crates/console/src/auth.rs
 \* @covers crates/console/src/account.rs
-\* @covers crates/core/src/auth.rs
-\* @covers crates/core/src/totp.rs
-\* @covers crates/core/src/cookies.rs
-\* @covers crates/core/src/models/audit.rs
+\* @covers crates/model/src/auth.rs
+\* @covers crates/model/src/totp.rs
+\* @covers crates/model/src/cookies.rs
+\* @covers crates/model/src/models/audit.rs
 EXTENDS Integers, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

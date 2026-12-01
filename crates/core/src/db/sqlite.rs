@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{Row, SqlitePool};
 
-use crate::error::{ChalkError, Result};
-use crate::models::{
+use chalk_model::error::{ChalkError, Result};
+use chalk_model::models::{
     academic_session::AcademicSession,
     ad_sync::{AdSyncRun, AdSyncRunStatus, AdSyncStatus, AdSyncUserState},
     audit::{AdminAuditEntry, AdminSession},
@@ -19,47 +19,47 @@ use crate::models::{
     sync::{SyncRun, SyncStatus, UserCounts, UserFilter},
     user::{User, UserIdentifier},
 };
-use crate::webhooks::models::{
+use chalk_model::webhooks::models::{
     DeliveryStatus, WebhookDelivery, WebhookEndpoint, WebhookMode, WebhookScoping,
     WebhookSecurityMode, WebhookSource,
 };
 
-use crate::models::sso::{
+use chalk_model::models::sso::{
     OidcAuthorizationCode, PortalSession, SsoAudience, SsoPartner, SsoPartnerSource, SsoProtocol,
 };
 
-use crate::models::access_token::AccessToken;
-use crate::models::asset::push_patch;
-use crate::models::asset::{
+use chalk_model::models::access_token::AccessToken;
+use chalk_model::models::asset::push_patch;
+use chalk_model::models::asset::{
     ActorKind, Asset, AssetEvent, AssetEventFilter, AssetEventType, AssetFilter, AssetGroupCount,
     AssetPatch, AssetRow, AssetSource, AssetStatus, AssetType, MatchState, NewAssetEvent,
     PatchValue,
 };
-use crate::models::attestation::{AttestCondition, Attestation};
-use crate::models::canned_response::CannedResponse;
-use crate::models::change_set::{
+use chalk_model::models::attestation::{AttestCondition, Attestation};
+use chalk_model::models::canned_response::CannedResponse;
+use chalk_model::models::change_set::{
     ChangeSet, ChangeSetFilter, ChangeSetItem, ChangeSetItemStatus, ChangeSetKind, ChangeSetOp,
     ChangeSetProgress, ChangeSetStatus, CommitClaim, NewChangeSetItem, RemoteTarget,
 };
-use crate::models::charge::{Charge, ChargeKind, ChargeStatus, NewCharge};
-use crate::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
-use crate::models::csat::{CsatResponse, CsatStats};
-use crate::models::custody::CustodyRecord;
-use crate::models::device_sync::{
+use chalk_model::models::charge::{Charge, ChargeKind, ChargeStatus, NewCharge};
+use chalk_model::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+use chalk_model::models::csat::{CsatResponse, CsatStats};
+use chalk_model::models::custody::CustodyRecord;
+use chalk_model::models::device_sync::{
     DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
     DeviceSyncResource, DeviceSyncRun, DeviceSyncRunStatus,
 };
-use crate::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
-use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
-use crate::models::kb::KbArticle;
-use crate::models::page::{Page, PageRequest};
-use crate::models::permission::{ConsoleAuthz, Permission, PermissionSet};
-use crate::models::procurement::{FundingSource, PurchaseOrder, PurchaseOrderRow};
-use crate::models::repair::RepairRecord;
-use crate::models::report::{AssetReport, ReportBucket, ReportDimension};
-use crate::models::routing::RoutingRule;
-use crate::models::saved_view::SavedView;
-use crate::models::ticket::{
+use chalk_model::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
+use chalk_model::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
+use chalk_model::models::kb::KbArticle;
+use chalk_model::models::page::{Page, PageRequest};
+use chalk_model::models::permission::{ConsoleAuthz, Permission, PermissionSet};
+use chalk_model::models::procurement::{FundingSource, PurchaseOrder, PurchaseOrderRow};
+use chalk_model::models::repair::RepairRecord;
+use chalk_model::models::report::{AssetReport, ReportBucket, ReportDimension};
+use chalk_model::models::routing::RoutingRule;
+use chalk_model::models::saved_view::SavedView;
+use chalk_model::models::ticket::{
     NewTicketComment, RequesterIdentity, Ticket, TicketAttachment, TicketComment, TicketFilter,
     TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
@@ -1608,7 +1608,7 @@ impl SyncRepository for SqliteRepository {
 
     async fn claim_roster_records(
         &self,
-        collection: &crate::webhooks::models::EntityType,
+        collection: &chalk_model::webhooks::models::EntityType,
         source: &str,
         sourced_ids: &[&str],
     ) -> Result<()> {
@@ -1631,8 +1631,8 @@ impl SyncRepository for SqliteRepository {
 
     async fn mark_absent_records(
         &self,
-        request: &crate::models::sync::AbsenceRequest<'_>,
-    ) -> Result<crate::models::sync::AbsenceSweep> {
+        request: &chalk_model::models::sync::AbsenceRequest<'_>,
+    ) -> Result<chalk_model::models::sync::AbsenceSweep> {
         let table = super::roster_table(&request.collection);
         // BEGIN IMMEDIATE, the counterpart of Postgres' FOR UPDATE: no other
         // writer between reading the active rows and marking them, so the
@@ -1654,7 +1654,7 @@ impl SyncRepository for SqliteRepository {
             .map(|r| r.get::<String, _>("sourced_id"))
             .filter(|id| !request.listed.contains(id))
             .collect();
-        let mut sweep = crate::models::sync::AbsenceSweep::plan(
+        let mut sweep = chalk_model::models::sync::AbsenceSweep::plan(
             request.collection.clone(),
             absent.len() as u64,
             request.kept_active,
@@ -1952,7 +1952,7 @@ impl QrBadgeRepository for SqliteRepository {
 impl PicturePasswordRepository for SqliteRepository {
     async fn upsert_picture_password(&self, pp: &PicturePassword) -> Result<()> {
         let sequence_json = serde_json::to_string(&pp.image_sequence)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
         let sql = upsert_sql(
             "picture_passwords",
             &["user_sourced_id", "image_sequence"],
@@ -1979,7 +1979,7 @@ impl PicturePasswordRepository for SqliteRepository {
             Some(r) => {
                 let json_str: String = r.get("image_sequence");
                 let image_sequence: Vec<String> = serde_json::from_str(&json_str)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
                 Ok(Some(PicturePassword {
                     user_sourced_id: r.get("user_sourced_id"),
                     image_sequence,
@@ -2555,16 +2555,16 @@ fn row_to_sso_partner(r: &sqlx::sqlite::SqliteRow) -> SsoPartner {
 impl SsoPartnerRepository for SqliteRepository {
     async fn upsert_sso_partner(&self, partner: &SsoPartner) -> Result<()> {
         let roles_json = serde_json::to_string(&partner.roles)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
         let audience_json = match &partner.audience {
             Some(a) => Some(
                 serde_json::to_string(a)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?,
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?,
             ),
             None => None,
         };
         let uris_json = serde_json::to_string(&partner.oidc_redirect_uris)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
 
         sqlx::query(
             "INSERT INTO sso_partners (id, name, logo_url, protocol, enabled, source, tenant_id, roles_json, audience_json, saml_entity_id, saml_acs_url, oidc_client_id, oidc_client_secret, oidc_redirect_uris_json, launch_url, created_at, updated_at)
@@ -3047,7 +3047,7 @@ impl WebhookDeliveryRepository for SqliteRepository {
         &self,
         id: i64,
         expected_attempts: i32,
-        outcome: &crate::webhooks::models::DeliveryOutcome,
+        outcome: &chalk_model::webhooks::models::DeliveryOutcome,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3,
@@ -3426,7 +3426,7 @@ async fn claim_directory_sync_run(
             )))
             .bind(&id)
             .bind(datetime_to_str(&now))
-            .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+            .bind(chalk_model::models::ad_sync::ABANDONED_RUN_DETAILS)
             .execute(pool)
             .await?;
         }
@@ -3651,7 +3651,7 @@ impl ExternalIdRepository for SqliteRepository {
         ids: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<()> {
         let json_str = serde_json::to_string(ids)
-            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
+            .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?;
         sqlx::query("UPDATE users SET external_ids = ?2 WHERE sourced_id = ?1")
             .bind(user_sourced_id)
             .bind(&json_str)
@@ -3741,13 +3741,18 @@ impl AccessTokenRepository for SqliteRepository {
 
 #[async_trait]
 impl ApiTokenRepository for SqliteRepository {
-    async fn create_api_token(&self, token: &crate::models::api_token::ApiToken) -> Result<()> {
+    async fn create_api_token(
+        &self,
+        token: &chalk_model::models::api_token::ApiToken,
+    ) -> Result<()> {
         let scope_json = token
             .scope
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
-            .map_err(|e| crate::error::ChalkError::Serialization(format!("token scope: {e}")))?;
+            .map_err(|e| {
+                chalk_model::error::ChalkError::Serialization(format!("token scope: {e}"))
+            })?;
         sqlx::query(
             "INSERT INTO api_tokens \
              (id, name, token_hash, token_prefix, created_at, last_used_at, revoked_at, scope) \
@@ -3766,7 +3771,7 @@ impl ApiTokenRepository for SqliteRepository {
         Ok(())
     }
 
-    async fn list_api_tokens(&self) -> Result<Vec<crate::models::api_token::ApiToken>> {
+    async fn list_api_tokens(&self) -> Result<Vec<chalk_model::models::api_token::ApiToken>> {
         let rows: Vec<(
             String,
             String,
@@ -3785,8 +3790,8 @@ impl ApiTokenRepository for SqliteRepository {
         .await?;
         Ok(rows
             .into_iter()
-            .map(
-                |(id, name, h, prefix, ca, lu, rv, scope)| crate::models::api_token::ApiToken {
+            .map(|(id, name, h, prefix, ca, lu, rv, scope)| {
+                chalk_model::models::api_token::ApiToken {
                     id,
                     name,
                     token_hash: h,
@@ -3797,15 +3802,15 @@ impl ApiTokenRepository for SqliteRepository {
                     // Display path: tolerate a malformed scope by showing the
                     // token as unscoped rather than failing the whole listing.
                     scope: scope.and_then(|s| serde_json::from_str(&s).ok()),
-                },
-            )
+                }
+            })
             .collect())
     }
 
     async fn find_active_api_token_by_hash(
         &self,
         token_hash: &str,
-    ) -> Result<Option<crate::models::api_token::ApiToken>> {
+    ) -> Result<Option<chalk_model::models::api_token::ApiToken>> {
         let row: Option<(
             String,
             String,
@@ -3831,9 +3836,9 @@ impl ApiTokenRepository for SqliteRepository {
                 .map(|s| serde_json::from_str(&s))
                 .transpose()
                 .map_err(|e| {
-                    crate::error::ChalkError::Serialization(format!("token scope: {e}"))
+                    chalk_model::error::ChalkError::Serialization(format!("token scope: {e}"))
                 })?;
-            Ok(crate::models::api_token::ApiToken {
+            Ok(chalk_model::models::api_token::ApiToken {
                 id,
                 name,
                 token_hash: h,
@@ -4229,10 +4234,9 @@ impl TenantConfigRepo for SqliteRepository {
                 let updated_at_str: String = r.get("updated_at");
                 let roles_str: Option<String> = r.get("default_password_roles");
                 let default_password_roles = match roles_str {
-                    Some(s) if !s.is_empty() => Some(
-                        serde_json::from_str(&s)
-                            .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?,
-                    ),
+                    Some(s) if !s.is_empty() => Some(serde_json::from_str(&s).map_err(|e| {
+                        chalk_model::error::ChalkError::Serialization(e.to_string())
+                    })?),
                     _ => None,
                 };
                 Ok(Some(IdpConfigRecord {
@@ -4255,7 +4259,7 @@ impl TenantConfigRepo for SqliteRepository {
         let roles_str = match &record.default_password_roles {
             Some(v) => Some(
                 serde_json::to_string(v)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?,
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?,
             ),
             None => None,
         };
@@ -4315,7 +4319,7 @@ impl TenantConfigRepo for SqliteRepository {
                     match s {
                         Some(s) if !s.is_empty() => {
                             Ok(Some(serde_json::from_str(&s).map_err(|e| {
-                                crate::error::ChalkError::Serialization(e.to_string())
+                                chalk_model::error::ChalkError::Serialization(e.to_string())
                             })?))
                         }
                         _ => Ok(None),
@@ -4345,14 +4349,14 @@ impl TenantConfigRepo for SqliteRepository {
         let ou_str = match &record.ou_mapping {
             Some(v) => Some(
                 serde_json::to_string(v)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?,
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?,
             ),
             None => None,
         };
         let groups_str = match &record.groups {
             Some(v) => Some(
                 serde_json::to_string(v)
-                    .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?,
+                    .map_err(|e| chalk_model::error::ChalkError::Serialization(e.to_string()))?,
             ),
             None => None,
         };
@@ -6066,7 +6070,7 @@ impl PermissionSetRepository for SqliteRepository {
     async fn get_console_access(
         &self,
         console_user_id: &str,
-    ) -> Result<Option<crate::models::permission::ConsoleAccess>> {
+    ) -> Result<Option<chalk_model::models::permission::ConsoleAccess>> {
         // ONE statement: the account row and its site grants from the same
         // committed state. Two reads let an administrator's change land in
         // between and yield the old set with the new grants (ConsoleAuthorization
@@ -6085,7 +6089,7 @@ impl PermissionSetRepository for SqliteRepository {
         let Some(first) = rows.first() else {
             return Ok(None);
         };
-        Ok(Some(crate::models::permission::ConsoleAccess {
+        Ok(Some(chalk_model::models::permission::ConsoleAccess {
             role: ConsoleRole::from_stored(&first.get::<String, _>("role")),
             status: ConsoleUserStatus::from_stored(&first.get::<String, _>("status")),
             authz: ConsoleAuthz {
@@ -7248,7 +7252,7 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
                 )
                 .bind(id)
                 .bind(datetime_to_str(&started_at))
-                .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+                .bind(chalk_model::models::ad_sync::ABANDONED_RUN_DETAILS)
                 .execute(&self.pool)
                 .await?;
             }
@@ -7642,7 +7646,7 @@ impl ChangeSetRepository for SqliteRepository {
         // applied them, and the mirror records what it now holds.
         let local = row.get::<String, _>("remote_target") == RemoteTarget::Local.as_str()
             && row.get::<String, _>("op") != ChangeSetOp::Create.as_str();
-        let column = crate::models::change_set::drift_checked_column(
+        let column = chalk_model::models::change_set::drift_checked_column(
             row.get::<Option<String>, _>("field").as_deref(),
         );
         if let (true, Some(_), Some(column), Some(asset_id)) =
@@ -7657,7 +7661,7 @@ impl ChangeSetRepository for SqliteRepository {
             .await?
             .and_then(|r| r.get("v"));
             let previewed: Option<String> = row.get("old_value");
-            if let Some(reason) = crate::models::change_set::drift_reason(
+            if let Some(reason) = chalk_model::models::change_set::drift_reason(
                 column,
                 previewed.as_deref(),
                 current.as_deref(),
@@ -8487,18 +8491,20 @@ pub(crate) fn ticket_patch_changes(patch: &TicketPatch) -> Vec<(&'static str, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::repository::{
+    use crate::db::DatabasePool;
+    use chalk_model::models::charge::{
+        outstanding_balance_cents, ChargeKind, ChargeStatus, NewCharge,
+    };
+    use chalk_model::models::common::{
+        ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status,
+    };
+    use chalk_model::repository::{
         AccessTokenRepository, AdminAuditRepository, AdminSessionRepository, AssetEventRepository,
         AssetRepository, CannedResponseRepository, ChangeSetRepository, ChargeRepository,
         ConfigRepository, ConsoleUserRepository, DeviceConfigRecord, GoogleDeviceSyncRepository,
         GoogleSyncRunRepository, GoogleSyncStateRepository, IdpAuthLogRepository,
         IdpSessionRepository, PasswordRepository, PicturePasswordRepository, QrBadgeRepository,
         TenantConfigRepo, UserRepository, WebhookDeliveryRepository, WebhookEndpointRepository,
-    };
-    use crate::db::DatabasePool;
-    use crate::models::charge::{outstanding_balance_cents, ChargeKind, ChargeStatus, NewCharge};
-    use crate::models::common::{
-        ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status,
     };
     use chrono::Duration;
     use chrono::TimeZone;
@@ -8516,7 +8522,7 @@ mod tests {
     /// atomically refusing when there is not enough left.
     #[tokio::test]
     async fn repairs_consume_item_stock_and_respect_availability() {
-        use crate::models::item::{Item, ItemType};
+        use chalk_model::models::item::{Item, ItemType};
         let repo = setup().await;
         repo.create_item(&Item {
             id: "part-1".into(),
@@ -8536,11 +8542,11 @@ mod tests {
         // The FK demands a real repair — consumption belongs to an open one,
         // and one open repair per device, so two devices.
         for (rid, aid) in [("rep-1", "dev-r"), ("rep-2", "dev-r2")] {
-            let mut a = crate::models::asset::Asset::new(aid);
+            let mut a = chalk_model::models::asset::Asset::new(aid);
             a.serial_number = Some(format!("SN-{aid}"));
             repo.create_asset(&a).await.unwrap();
             assert!(repo
-                .create_repair(&crate::models::repair::RepairRecord {
+                .create_repair(&chalk_model::models::repair::RepairRecord {
                     id: rid.into(),
                     asset_id: aid.into(),
                     ticket_id: None,
@@ -8562,7 +8568,7 @@ mod tests {
             .expect("2 of 3 available");
         assert_eq!(
             level,
-            crate::models::item::StockLevel {
+            chalk_model::models::item::StockLevel {
                 before: 3,
                 after: 1
             },
@@ -8605,7 +8611,7 @@ mod tests {
     /// in one of the move's starting statuses.
     #[tokio::test]
     async fn a_status_guarded_patch_writes_nothing_outside_its_from_statuses() {
-        use crate::models::asset::{
+        use chalk_model::models::asset::{
             ActorKind, Asset, AssetEventFilter, AssetEventType, AssetStatus, DeskAction,
             NewAssetEvent,
         };
@@ -8656,10 +8662,10 @@ mod tests {
     /// transaction; a returned loan gets none.
     #[tokio::test]
     async fn attestations_are_one_per_open_loan() {
-        use crate::models::asset::Asset;
-        use crate::models::attestation::Attestation;
-        use crate::models::custody::CustodyRecord;
-        use crate::models::user::User;
+        use chalk_model::models::asset::Asset;
+        use chalk_model::models::attestation::Attestation;
+        use chalk_model::models::custody::CustodyRecord;
+        use chalk_model::models::user::User;
         let repo = setup().await;
         repo.upsert_user(&User {
             sourced_id: "u-att".into(),
@@ -8721,7 +8727,7 @@ mod tests {
         repo.respond_attestation(
             "tok-a1",
             true,
-            crate::models::attestation::AttestCondition::Good,
+            chalk_model::models::attestation::AttestCondition::Good,
             None,
         )
         .await
@@ -8738,8 +8744,8 @@ mod tests {
     /// and a holding is returned only through its own item.
     #[tokio::test]
     async fn item_stock_movements_never_overdraw_and_returns_stay_on_their_item() {
-        use crate::models::item::{Item, ItemHolding, ItemType, StockLevel};
-        use crate::models::user::User;
+        use chalk_model::models::item::{Item, ItemHolding, ItemType, StockLevel};
+        use chalk_model::models::user::User;
         let repo = setup().await;
         let user = User {
             sourced_id: "u-stock".into(),
@@ -8832,7 +8838,7 @@ mod tests {
 
     #[tokio::test]
     async fn procurement_round_trips_and_guards_deletion() {
-        use crate::models::procurement::{FundingSource, PurchaseOrder};
+        use chalk_model::models::procurement::{FundingSource, PurchaseOrder};
         let repo = setup().await;
 
         repo.create_funding_source(&FundingSource {
@@ -8863,7 +8869,7 @@ mod tests {
         assert_eq!(rows[0].asset_count, 0);
 
         // An asset received against the PO blocks both deletions.
-        let mut a = crate::models::asset::Asset::new("dev-po");
+        let mut a = chalk_model::models::asset::Asset::new("dev-po");
         a.po_number = Some("PO-2026-114".into());
         a.funding_source = Some("ESSER III".into());
         repo.create_asset(&a).await.unwrap();
@@ -8872,9 +8878,9 @@ mod tests {
         assert!(!repo.delete_funding_source("fs-1").await.unwrap());
 
         // Clearing the asset's references frees them.
-        let patch = crate::models::asset::AssetPatch {
-            po_number: crate::models::asset::Patch::Clear,
-            funding_source: crate::models::asset::Patch::Clear,
+        let patch = chalk_model::models::asset::AssetPatch {
+            po_number: chalk_model::models::asset::Patch::Clear,
+            funding_source: chalk_model::models::asset::Patch::Clear,
             ..Default::default()
         };
         repo.update_asset("dev-po", &patch).await.unwrap();
@@ -8884,7 +8890,7 @@ mod tests {
 
     #[tokio::test]
     async fn permission_sets_round_trip_and_guard_deletion() {
-        use crate::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
+        use chalk_model::models::console_user::{ConsoleRole, ConsoleUser, ConsoleUserStatus};
         let repo = setup().await;
 
         let set = PermissionSet {
@@ -8953,7 +8959,7 @@ mod tests {
         assert!(cleared.sites.is_empty());
         assert!(matches!(
             cleared.site_scope(),
-            crate::models::site_scope::SiteScope::Unrestricted
+            chalk_model::models::site_scope::SiteScope::Unrestricted
         ));
         assert!(repo.delete_permission_set("ps-1").await.unwrap());
 
@@ -8983,7 +8989,7 @@ mod tests {
 
     #[tokio::test]
     async fn canned_responses_round_trip_and_delete() {
-        use crate::models::canned_response::CannedResponse;
+        use chalk_model::models::canned_response::CannedResponse;
         let repo = setup().await;
 
         repo.create_canned_response(&CannedResponse::new(
@@ -9008,7 +9014,7 @@ mod tests {
     fn console_user(
         id: &str,
         email: &str,
-        role: crate::models::console_user::ConsoleRole,
+        role: chalk_model::models::console_user::ConsoleRole,
     ) -> ConsoleUser {
         ConsoleUser {
             id: id.into(),
@@ -9027,7 +9033,7 @@ mod tests {
 
     #[tokio::test]
     async fn console_user_round_trips_and_updates() {
-        use crate::models::console_user::ConsoleRole;
+        use chalk_model::models::console_user::ConsoleRole;
         let repo = setup().await;
 
         assert_eq!(repo.count_console_users().await.unwrap(), 0);
@@ -9057,7 +9063,7 @@ mod tests {
 
     #[tokio::test]
     async fn console_user_email_is_unique() {
-        use crate::models::console_user::ConsoleRole;
+        use chalk_model::models::console_user::ConsoleRole;
         let repo = setup().await;
         repo.create_console_user(&console_user("u-1", "dup@d.org", ConsoleRole::Technician))
             .await
@@ -10915,7 +10921,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_token_consume_returns_user_then_consumed() {
-        use crate::db::repository::PasswordResetTokenRepository;
+        use chalk_model::repository::PasswordResetTokenRepository;
         let repo = setup().await;
         repo.upsert_org(&sample_org()).await.unwrap();
         let user = sample_user();
@@ -10939,7 +10945,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_token_consume_unknown_returns_none() {
-        use crate::db::repository::PasswordResetTokenRepository;
+        use chalk_model::repository::PasswordResetTokenRepository;
         let repo = setup().await;
         let got = repo.consume_reset_token("not-a-real-token").await.unwrap();
         assert!(got.is_none());
@@ -10949,7 +10955,7 @@ mod tests {
 
     #[tokio::test]
     async fn magic_login_token_single_use_and_expiry() {
-        use crate::db::repository::MagicLoginRepository;
+        use chalk_model::repository::MagicLoginRepository;
         let repo = setup().await;
         repo.upsert_org(&sample_org()).await.unwrap();
         let user = sample_user();
@@ -10998,7 +11004,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_token_expired_not_consumable() {
-        use crate::db::repository::PasswordResetTokenRepository;
+        use chalk_model::repository::PasswordResetTokenRepository;
         let repo = setup().await;
         repo.upsert_org(&sample_org()).await.unwrap();
         let user = sample_user();
@@ -11017,7 +11023,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_token_delete_expired_removes_only_expired() {
-        use crate::db::repository::PasswordResetTokenRepository;
+        use chalk_model::repository::PasswordResetTokenRepository;
         let repo = setup().await;
         repo.upsert_org(&sample_org()).await.unwrap();
         let user = sample_user();
@@ -11102,7 +11108,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_and_get_admin_session() {
-        use crate::models::audit::AdminSession;
+        use chalk_model::models::audit::AdminSession;
         let repo = setup().await;
         let session = AdminSession {
             token: "test-session-token".to_string(),
@@ -11131,7 +11137,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_admin_session() {
-        use crate::models::audit::AdminSession;
+        use chalk_model::models::audit::AdminSession;
         let repo = setup().await;
         let session = AdminSession {
             token: "del-token".to_string(),
@@ -11157,7 +11163,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_expired_admin_sessions() {
-        use crate::models::audit::AdminSession;
+        use chalk_model::models::audit::AdminSession;
         let repo = setup().await;
 
         // Create an already-expired session
@@ -11374,8 +11380,8 @@ mod tests {
         let mut endpoint = sample_webhook_endpoint();
         endpoint.scoping = WebhookScoping {
             entity_types: vec![
-                crate::webhooks::models::EntityType::User,
-                crate::webhooks::models::EntityType::Enrollment,
+                chalk_model::webhooks::models::EntityType::User,
+                chalk_model::webhooks::models::EntityType::Enrollment,
             ],
             org_sourced_ids: vec!["org-1".to_string()],
             roles: vec!["student".to_string()],
@@ -11624,8 +11630,8 @@ mod tests {
 
     // -- AccessToken repository tests --
 
-    fn sample_access_token() -> crate::models::access_token::AccessToken {
-        crate::models::access_token::AccessToken {
+    fn sample_access_token() -> chalk_model::models::access_token::AccessToken {
+        chalk_model::models::access_token::AccessToken {
             token: "tok-abc123".to_string(),
             client_id: "client-001".to_string(),
             user_sourced_id: "user-001".to_string(),
@@ -11714,8 +11720,8 @@ mod tests {
 
     // -- TenantConfigRepo round-trip tests --
 
-    fn sample_sis() -> crate::db::repository::SisConfigRecord {
-        crate::db::repository::SisConfigRecord {
+    fn sample_sis() -> chalk_model::repository::SisConfigRecord {
+        chalk_model::repository::SisConfigRecord {
             enabled: true,
             provider: Some("powerschool".into()),
             powerschool_base_url: Some("https://ps.example.com".into()),
@@ -11737,8 +11743,8 @@ mod tests {
         }
     }
 
-    fn sample_google() -> crate::db::repository::GoogleSyncConfigRecord {
-        crate::db::repository::GoogleSyncConfigRecord {
+    fn sample_google() -> chalk_model::repository::GoogleSyncConfigRecord {
+        chalk_model::repository::GoogleSyncConfigRecord {
             enabled: true,
             workspace_domain: Some("example.edu".into()),
             admin_email: Some("admin@example.edu".into()),
@@ -11752,8 +11758,8 @@ mod tests {
         }
     }
 
-    fn sample_idp() -> crate::db::repository::IdpConfigRecord {
-        crate::db::repository::IdpConfigRecord {
+    fn sample_idp() -> chalk_model::repository::IdpConfigRecord {
+        chalk_model::repository::IdpConfigRecord {
             enabled: true,
             qr_badge_login: true,
             picture_passwords: false,
@@ -11767,8 +11773,8 @@ mod tests {
         }
     }
 
-    fn sample_ad() -> crate::db::repository::AdSyncConfigRecord {
-        crate::db::repository::AdSyncConfigRecord {
+    fn sample_ad() -> chalk_model::repository::AdSyncConfigRecord {
+        chalk_model::repository::AdSyncConfigRecord {
             enabled: true,
             host: Some("ldap.example.com".into()),
             port: Some(636),
@@ -11894,8 +11900,8 @@ mod tests {
     // Assets / events / device sync / change sets (migrations 019, 021, 022)
     // =======================================================================
 
-    use crate::models::asset::{AssetSort, Patch};
-    use crate::models::page::SortDirection;
+    use chalk_model::models::asset::{AssetSort, Patch};
+    use chalk_model::models::page::SortDirection;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
@@ -13701,7 +13707,7 @@ mod tests {
         assert_eq!(abandoned.status, DeviceSyncRunStatus::Failed);
         assert_eq!(
             abandoned.error_message.as_deref(),
-            Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+            Some(chalk_model::models::ad_sync::ABANDONED_RUN_DETAILS)
         );
         assert!(abandoned.completed_at.is_some());
 
@@ -14544,7 +14550,7 @@ mod tests {
             DatabasePool::Sqlite(p) => std::sync::Arc::new(SqliteRepository::new(p)),
             DatabasePool::Postgres(_) => unreachable!("tests use sqlite memory"),
         };
-        repo.upsert_org(&crate::models::org::Org {
+        repo.upsert_org(&chalk_model::models::org::Org {
             sourced_id: "org-hs".into(),
             status: Status::Active,
             date_last_modified: Utc::now(),
@@ -14558,7 +14564,7 @@ mod tests {
         .await
         .unwrap();
         for sid in ["teacher-1", "tech-1"] {
-            repo.upsert_user(&crate::models::user::User {
+            repo.upsert_user(&chalk_model::models::user::User {
                 sourced_id: sid.into(),
                 status: Status::Active,
                 date_last_modified: Utc::now(),
@@ -14585,13 +14591,13 @@ mod tests {
         // of the assignee FK — distinct from the roster users above).
         for (id, name) in [("tech-ana", "Ana Tech"), ("tech-1", "First Responder")] {
             let now = Utc::now();
-            repo.create_console_user(&crate::models::console_user::ConsoleUser {
+            repo.create_console_user(&chalk_model::models::console_user::ConsoleUser {
                 id: id.into(),
                 email: format!("{id}@district.test"),
                 display_name: name.into(),
                 password_hash: None,
-                role: crate::models::console_user::ConsoleRole::Technician,
-                status: crate::models::console_user::ConsoleUserStatus::Active,
+                role: chalk_model::models::console_user::ConsoleRole::Technician,
+                status: chalk_model::models::console_user::ConsoleUserStatus::Active,
                 totp_secret: None,
                 totp_confirmed: false,
                 totp_recovery: None,
@@ -14942,7 +14948,7 @@ mod tests {
     #[tokio::test]
     async fn the_school_set_filter_intersects_rather_than_replaces() {
         let repo = ticket_fixture().await;
-        repo.upsert_org(&crate::models::org::Org {
+        repo.upsert_org(&chalk_model::models::org::Org {
             sourced_id: "org-ms".into(),
             status: Status::Active,
             date_last_modified: Utc::now(),
@@ -15192,10 +15198,10 @@ mod tests {
     /// circulation list orders by due date with overdue detectable.
     #[tokio::test]
     async fn custody_round_trips_and_enforces_one_open_loan() {
-        use crate::models::custody::CustodyRecord;
+        use chalk_model::models::custody::CustodyRecord;
         let repo = ticket_fixture().await;
         // A device to lend. The fixture has roster users already.
-        let mut a = crate::models::asset::Asset::new("dev-1");
+        let mut a = chalk_model::models::asset::Asset::new("dev-1");
         a.asset_tag = Some("CB-1".into());
         repo.create_asset(&a).await.unwrap();
 
@@ -15264,7 +15270,7 @@ mod tests {
     /// Saved views store the queue's own query string and round-trip.
     #[tokio::test]
     async fn saved_views_round_trip_and_delete() {
-        use crate::models::saved_view::SavedView;
+        use chalk_model::models::saved_view::SavedView;
         let repo = ticket_fixture().await;
 
         repo.create_saved_view(&SavedView::new(
