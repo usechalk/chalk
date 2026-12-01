@@ -73,6 +73,11 @@ impl InitFile {
     }
 }
 
+/// How long a run that finds a SAML key without its cert waits for the
+/// concurrent run that wrote the key to write the cert.
+const CERT_WAIT_POLLS: u32 = 20;
+const CERT_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Whether a file was made by this run or was already there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -253,8 +258,13 @@ fn ensure_master_key(path: &Path) -> anyhow::Result<Outcome> {
 /// rebuild the certificate and will not replace a key partners may trust.
 fn ensure_saml_keypair(cert: &Path, key: &Path) -> anyhow::Result<Outcome> {
     if key.exists() {
-        if cert.exists() {
-            return Ok(Outcome::Kept);
+        // A concurrent init that has just committed its key writes the cert
+        // next: give it a moment before calling the key stranded.
+        for _ in 0..CERT_WAIT_POLLS {
+            if cert.exists() {
+                return Ok(Outcome::Kept);
+            }
+            std::thread::sleep(CERT_WAIT_POLL);
         }
         anyhow::bail!(
             "{key} exists but {cert} does not. init cannot rebuild a certificate for an \

@@ -29,7 +29,9 @@
 (* Properties: at most one live committer per set; a confirmed-applied     *)
 (* item never changes again; a local item is written at most once; a      *)
 (* discarded set is never written; a committed set has no item left       *)
-(* `pending`; a struck-out item is never written while struck out; the    *)
+(* `pending`; a struck-out item is never written while struck out; an     *)
+(* edit made to the device after the preview is never silently written    *)
+(* over (the item is failed "changed since preview"); the                 *)
 (* display status says `interrupted` only for a stale claim; and a live   *)
 (* commit always finishes.                                                 *)
 (***************************************************************************)
@@ -212,23 +214,29 @@ Claim(w, s) ==
     /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, remote, crashes>>
 
 \* apply_one over the snapshot: a Google item is held back; a device whose
-\* asset row is gone is failed with a reason; anything else is the atom
-\* (asset write + audit event + item applied, one transaction).
+\* asset row is gone is failed with a reason; a device whose column no longer
+\* holds what the preview showed is failed ("changed since preview") inside
+\* mark_item_applied's transaction, writing nothing; anything else is the
+\* atom (asset write + audit event + item applied, one transaction).
+Drifted(i) == FieldOf(i) \in DriftCheckedColumns /\ device[i] # "previewed"
+
 ApplyLocal(w, i) ==
     /\ wpc[w] = "local"
     /\ i \in snap[w]
     /\ snap' = [snap EXCEPT ![w] = @ \ {i}]
     /\ IF i \in RemoteItems
           THEN /\ remote' = [remote EXCEPT ![w] = @ \cup {i}]
-               /\ UNCHANGED <<item, writes, confirmed, wroteStruck>>
-          ELSE IF assetGone[i]
+               /\ UNCHANGED <<item, writes, confirmed, wroteStruck, device, overwrote>>
+          ELSE IF assetGone[i] \/ Drifted(i)
                   THEN /\ item' = [item EXCEPT ![i] = "failed"]
-                       /\ UNCHANGED <<writes, confirmed, wroteStruck, remote>>
+                       /\ UNCHANGED <<writes, confirmed, wroteStruck, remote, device, overwrote>>
                   ELSE /\ item' = [item EXCEPT ![i] = "applied"]
                        /\ Write(i)
                        /\ confirmed' = [confirmed EXCEPT ![i] = TRUE]
+                       /\ overwrote' = (overwrote \/ device[i] = "edited")
+                       /\ device' = [device EXCEPT ![i] = "planned"]
                        /\ UNCHANGED remote
-    /\ UNCHANGED <<set, assetGone, device, overwrote, claimFresh, claimedOnce, queued, wpc, wset, jobRunning, crashes>>
+    /\ UNCHANGED <<set, assetGone, claimFresh, claimedOnce, queued, wpc, wset, jobRunning, crashes>>
 
 LocalPassDone(w) ==
     /\ wpc[w] = "local"
@@ -297,8 +305,17 @@ DeleteAsset(i) ==
     /\ i \in LocalItems
     /\ ~assetGone[i]
     /\ assetGone' = [assetGone EXCEPT ![i] = TRUE]
-    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, claimFresh, claimedOnce, queued,
-                   wpc, wset, snap, remote, jobRunning, crashes>>
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, device, overwrote, claimFresh,
+                   claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
+
+\* A technician in another tab (or the unmatched queue, or a sync) changes
+\* the device's column after the preview was built.
+EditDevice(i) ==
+    /\ i \in LocalItems
+    /\ device[i] = "previewed"
+    /\ device' = [device EXCEPT ![i] = "edited"]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, overwrote,
+                   claimFresh, claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* ---- `chalk devices changeset retry-failed` ------------------------------
 
@@ -331,7 +348,7 @@ WorkerStep(w) ==
 Next ==
     \/ \E s \in Sets : Discard(s) \/ Enqueue(s) \/ Age(s) \/ Rearm(s)
     \/ \E s \in Sets, i \in Items : Exclude(s, i)
-    \/ \E i \in Items : DeleteAsset(i)
+    \/ \E i \in Items : DeleteAsset(i) \/ EditDevice(i)
     \/ \E w \in Workers : WorkerStep(w) \/ Crash(w)
 
 Spec == Init /\ [][Next]_vars /\ \A w \in Workers : WF_vars(WorkerStep(w))
@@ -360,6 +377,10 @@ ConfirmedStaysApplied == \A i \in Items : confirmed[i] => item[i] = "applied"
 \* `indeterminate` may be sent again by design: both operations are
 \* idempotent, and the CLI says so before acting.)
 LocalWrittenAtMostOnce == \A i \in LocalItems : writes[i] <= 1
+
+\* A change made to the device after the preview is never silently written
+\* over: the item is failed with the reason instead.
+NoSilentOverwrite == ~overwrote
 
 \* The operator's "no" is honoured.
 StruckOutNeverWritten == ~wroteStruck
