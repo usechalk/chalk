@@ -23,7 +23,6 @@ use chalk_core::db::repository::ChalkRepository;
 use chalk_core::error::ChalkError;
 use chalk_core::models::sso::{SsoPartner, SsoProtocol};
 use chrono::{Duration, Utc};
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 
 use crate::compat_common::{
@@ -385,19 +384,6 @@ struct IdTokenClaims {
     role: String,
 }
 
-/// Sign `claims` as an RS256 JWT whose `kid` names the published key.
-pub(crate) fn sign_id_token<T: Serialize>(
-    signing_key: &[u8],
-    claims: &T,
-) -> Result<String, String> {
-    let kid = crate::certs::jwk_from_pem(signing_key)?.kid;
-    let encoding_key =
-        EncodingKey::from_rsa_pem(signing_key).map_err(|e| format!("signing key error: {e}"))?;
-    let mut jwt_header = Header::new(Algorithm::RS256);
-    jwt_header.kid = Some(kid);
-    encode(&jwt_header, claims, &encoding_key).map_err(|e| format!("JWT encoding error: {e}"))
-}
-
 async fn oidc_token(
     State(state): State<Arc<OidcState>>,
     headers: HeaderMap,
@@ -460,7 +446,8 @@ async fn oidc_token(
         family_name: user.family_name.clone(),
         role: role_name(&user.role),
     };
-    let id_token = sign_id_token(&state.signing_key, &claims).map_err(OidcError::internal)?;
+    let id_token =
+        crate::certs::sign_id_token(&state.signing_key, &claims).map_err(OidcError::internal)?;
 
     let access = issue_access_token(
         state.repo.as_ref(),

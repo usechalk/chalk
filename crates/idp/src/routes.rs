@@ -78,10 +78,27 @@ impl IdpState {
 /// administrators included) and sign in as them, or list a user's badge
 /// tokens outright. Badges are managed from the console (`/identity/badges`,
 /// behind admin auth) and, for their own students, by teachers in the portal.
+/// Where `chalk serve` mounts [`router`].
+pub const IDP_MOUNT: &str = "/idp";
+
+/// The SP-initiated SSO endpoint, relative to [`router`]. It is the one place
+/// a SAMLRequest is read, and the metadata advertises exactly this URL.
+const SAML_SSO_ROUTE: &str = "/saml/sso";
+
+/// The absolute SSO URL the metadata publishes for every binding it lists.
+///
+/// The metadata used to advertise `/idp/login`, which never reads a
+/// SAMLRequest: an SP configured from the metadata sent its AuthnRequests
+/// there, they were silently dropped, and the user landed on a bare login
+/// page that could not answer the SP.
+fn saml_sso_url(public_url: &str) -> String {
+    format!("{public_url}{IDP_MOUNT}{SAML_SSO_ROUTE}")
+}
+
 pub fn router(state: Arc<IdpState>) -> Router {
     Router::new()
         .route("/saml/metadata", get(saml_metadata))
-        .route("/saml/sso", get(saml_sso))
+        .route(SAML_SSO_ROUTE, get(saml_sso).post(saml_sso_post))
         .route("/saml/initiate/{partner_id}", post(saml_initiate))
         .route("/login", get(login_page))
         .route("/login/password", post(login_password))
@@ -247,7 +264,7 @@ struct LoginContinuation {
 
 async fn saml_metadata(State(state): State<Arc<IdpState>>) -> Response {
     let entity_id = state.public_url();
-    let sso_url = format!("{}/idp/login", entity_id);
+    let sso_url = saml_sso_url(entity_id);
 
     // Hosted mode hands the unsealed cert in via `IdpState::signing_cert` as
     // base64 (PEM body with the BEGIN/END lines stripped). OSS mode reads
@@ -278,13 +295,28 @@ async fn saml_metadata(State(state): State<Arc<IdpState>>) -> Response {
         .into_response()
 }
 
-/// SP-initiated SAML SSO endpoint.
-/// Accepts a SAMLRequest query param, parses the AuthnRequest, looks up the SP,
-/// and redirects to the login page with SP context.
+/// SP-initiated SAML SSO, HTTP-Redirect binding: the SAMLRequest (deflated)
+/// arrives in the query string.
 async fn saml_sso(
     State(state): State<Arc<IdpState>>,
     Query(query): Query<SamlSsoQuery>,
 ) -> Response {
+    sp_initiated_login(&state, query)
+}
+
+/// SP-initiated SAML SSO, HTTP-POST binding: the SAMLRequest (not deflated)
+/// arrives as a form field. The metadata advertises both bindings at the
+/// same URL, so both must be answered there.
+async fn saml_sso_post(
+    State(state): State<Arc<IdpState>>,
+    Form(form): Form<SamlSsoQuery>,
+) -> Response {
+    sp_initiated_login(&state, form)
+}
+
+/// Parse the AuthnRequest, look up the SP by its issuer, and render the login
+/// page carrying the SP context onward.
+fn sp_initiated_login(state: &IdpState, query: SamlSsoQuery) -> Response {
     let parsed = match crate::saml::parse_authn_request(&query.saml_request) {
         Ok(p) => p,
         Err(e) => return render_error(&format!("Invalid SAMLRequest: {e}")),
@@ -306,7 +338,7 @@ async fn saml_sso(
 
     // Redirect to login page with SP context via query params
     render_login(
-        &state,
+        state,
         LoginContinuation {
             relay_state: query.relay_state,
             saml_request_id: Some(parsed.request_id),
@@ -948,6 +980,79 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(content_type.contains("samlmetadata+xml"));
+    }
+
+    /// An SP configured from the metadata must reach the endpoint that reads
+    /// its AuthnRequest, on every binding the metadata lists. The metadata
+    /// used to advertise `/idp/login`, which ignores SAMLRequest, so every
+    /// SP-initiated login from a metadata-configured SP was dropped.
+    #[tokio::test]
+    async fn metadata_sso_url_accepts_authn_requests_on_every_binding() {
+        let state = setup_state_with_partners().await;
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/saml/metadata")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let xml = String::from_utf8(body.to_vec()).unwrap();
+
+        // Every advertised SingleSignOnService, read from the document itself.
+        let services: Vec<(String, String)> = xml
+            .split("<md:SingleSignOnService")
+            .skip(1)
+            .map(|el| {
+                let attr = |name: &str| {
+                    let start = el.find(&format!("{name}=\"")).unwrap() + name.len() + 2;
+                    el[start..start + el[start..].find('"').unwrap()].to_string()
+                };
+                (attr("Binding"), attr("Location"))
+            })
+            .collect();
+        assert_eq!(services.len(), 2, "{xml}");
+        assert!(!xml.contains("/idp/login"), "{xml}");
+
+        let authn_request = r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
+                             xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
+                             ID="_req_from_metadata" Version="2.0">
+          <saml:Issuer>https://clever.com</saml:Issuer>
+        </samlp:AuthnRequest>"#;
+        let encoded = urlencoding::encode(&BASE64.encode(authn_request)).into_owned();
+        for (binding, location) in services {
+            let path = location
+                .strip_prefix(&format!("https://chalk.test{IDP_MOUNT}"))
+                .unwrap_or_else(|| panic!("{location} is not under the IdP mount"))
+                .to_string();
+            let request = if binding.ends_with("HTTP-POST") {
+                Request::builder()
+                    .method("POST")
+                    .uri(&path)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("SAMLRequest={encoded}&RelayState=rs-1")))
+            } else {
+                Request::builder()
+                    .uri(format!("{path}?SAMLRequest={encoded}&RelayState=rs-1"))
+                    .body(Body::empty())
+            }
+            .unwrap();
+            let response = router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{binding} {location}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let page = String::from_utf8_lossy(&body);
+            assert!(
+                page.contains(r#"name="saml_request_id" value="_req_from_metadata""#),
+                "{binding}: the login page must carry the AuthnRequest onward"
+            );
+            assert!(page.contains(r#"name="partner_id" value="partner-clever""#));
+        }
     }
 
     #[tokio::test]

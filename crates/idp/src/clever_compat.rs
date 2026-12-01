@@ -324,7 +324,7 @@ async fn clever_token(
         family_name: user.family_name.clone(),
     };
     let id_token =
-        crate::oidc::sign_id_token(&state.signing_key, &claims).map_err(CleverError::internal)?;
+        crate::certs::sign_id_token(&state.signing_key, &claims).map_err(CleverError::internal)?;
 
     let access = issue_access_token(
         state.repo.as_ref(),

@@ -143,6 +143,25 @@ pub fn jwks_for_key(pem: &[u8]) -> std::result::Result<JwkSet, String> {
     })
 }
 
+/// Sign `claims` as an RS256 JWT whose `kid` names the published key.
+///
+/// Lives here, beside the JWK it must agree with, so every endpoint that
+/// issues an id_token (OIDC and the Clever-compatible one) signs through the
+/// same function: the header's kid is always the kid the JWKS publishes.
+pub fn sign_id_token<T: Serialize>(
+    signing_key: &[u8],
+    claims: &T,
+) -> std::result::Result<String, String> {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+
+    let kid = jwk_from_pem(signing_key)?.kid;
+    let encoding_key =
+        EncodingKey::from_rsa_pem(signing_key).map_err(|e| format!("signing key error: {e}"))?;
+    let mut jwt_header = Header::new(Algorithm::RS256);
+    jwt_header.kid = Some(kid);
+    encode(&jwt_header, claims, &encoding_key).map_err(|e| format!("JWT encoding error: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +227,32 @@ mod tests {
             rsa_jwk_thumbprint(n, "AQAB"),
             "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
         );
+    }
+
+    /// Every id_token issuer signs through `sign_id_token`, so its header kid
+    /// must be the kid the JWKS publishes and the signature must verify
+    /// against the published key.
+    #[test]
+    fn signed_id_token_names_and_verifies_against_the_published_key() {
+        use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+
+        let (_pkcs1, pkcs8) = pem_pair();
+        let claims =
+            serde_json::json!({"sub": "user-1", "aud": "client-1", "exp": 4_102_444_800_i64});
+        let token = sign_id_token(pkcs8.as_bytes(), &claims).unwrap();
+
+        let jwk = jwk_from_pem(pkcs8.as_bytes()).unwrap();
+        let header = decode_header(&token).unwrap();
+        assert_eq!(header.alg, Algorithm::RS256);
+        assert_eq!(header.kid.as_deref(), Some(jwk.kid.as_str()));
+
+        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e).unwrap();
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&["client-1"]);
+        let decoded = decode::<serde_json::Value>(&token, &key, &validation).unwrap();
+        assert_eq!(decoded.claims["sub"], "user-1");
+
+        assert!(sign_id_token(b"not a key", &claims).is_err());
     }
 
     #[test]
