@@ -28,6 +28,9 @@
             <td>{{ run.classes_synced }}</td>
             <td>{{ run.enrollments_synced }}</td>
         </tr>
+        {% if !run.warning.is_empty() %}
+        <tr><td colspan="9"><strong>Warning:</strong> {{ run.warning }}</td></tr>
+        {% endif %}
         {% endfor %}
     </tbody>
 </table>

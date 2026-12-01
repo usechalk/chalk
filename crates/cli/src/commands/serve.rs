@@ -16,7 +16,11 @@ use chalk_idp::classlink_compat::{classlink_compat_router, ClassLinkCompatState}
 use chalk_idp::clever_compat::{clever_compat_router, CleverCompatState};
 use chalk_idp::oidc::{oidc_router, OidcState};
 use chalk_idp::routes::{router as idp_router, IdpState};
-use chrono::Utc;
+use chalk_telemetry::{
+    Cadence, ScheduledReports, TelemetryCollector, TelemetryInput, TelemetryReport,
+    TelemetryReporter,
+};
+use chrono::{DateTime, Utc};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -482,13 +486,30 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
     });
     info!("Webhook retry worker started");
 
+    // Anonymous telemetry, only with `[chalk.telemetry] enabled = true`
+    // (formal/tla/Telemetry.tla): one report shortly after startup, then one
+    // a day. The schedule is built here, once, so a restart after a panic
+    // keeps it. The task is not awaited at shutdown and a failed report is
+    // logged and dropped: telemetry can neither fail nor hold up the server.
+    if let Some(telemetry) = TelemetryTask::from_config(&config, repo.clone(), Cadence::DAILY) {
+        info!(
+            "Anonymous telemetry is on: a report goes to {} {} minutes after startup and \
+             once a day after that. RUST_LOG=chalk_telemetry=debug logs each report's body.",
+            telemetry.endpoint(),
+            Cadence::DAILY.first.as_secs() / 60
+        );
+        supervise("telemetry", RESTART_DELAY, drain.stop(), move || {
+            telemetry.clone().run()
+        });
+    }
+
     // Serving SAML, OIDC, the launcher portal and the Clever/ClassLink compat
     // endpoints is Chalk acting as an identity provider *for the rest of the
     // district* — the `roster_sso` module. `idp.enabled` remains the operator's
     // own switch; the module is whether this deployment has the capability at
     // all, and a module the tenant does not have must not be reachable however
     // the rest of the file is configured.
-    if !config.modules.roster_sso && config.idp.enabled {
+    if config.idp.enabled && !idp_mounted(&config) {
         info!("IDP configured but the roster/SSO module is off — not mounting it");
     }
     let idp = IdpRoutes {
@@ -658,7 +679,7 @@ struct IdpRoutes {
 impl IdpRoutes {
     /// Whether this install serves the IdP at all.
     fn mounted(&self) -> bool {
-        self.config.modules.roster_sso && self.config.idp.enabled
+        idp_mounted(&self.config)
     }
 
     /// The SSO partners as they are now: TOML, database, legacy Google, and
@@ -908,6 +929,137 @@ async fn webhook_retry_loop(repo: Arc<dyn ChalkRepository>) {
     }
 }
 
+/// Whether this install serves the IdP: the roster/SSO module is on and
+/// `[idp] enabled` says so.
+fn idp_mounted(config: &ChalkConfig) -> bool {
+    config.modules.roster_sso && config.idp.enabled
+}
+
+/// Most sync runs [`sis_syncs_since`] reads back: a day of one a minute.
+const MAX_SYNC_RUNS_READ: i64 = 24 * 60;
+
+/// Anonymous telemetry for `serve`, when the operator opted in.
+///
+/// Each time a report falls due it reads the numbers from the database: the
+/// student count (which the collector buckets), the SIS sync runs of the
+/// last 24 hours, and the hours since startup. Only `TelemetryReport`'s
+/// fields leave the process; if the numbers cannot be read, nothing does.
+struct TelemetryTask {
+    schedule: ScheduledReports,
+    collector: TelemetryCollector,
+    input: TelemetryInput,
+    repo: Arc<dyn ChalkRepository>,
+    sync_provider: &'static str,
+    started: tokio::time::Instant,
+}
+
+impl TelemetryTask {
+    /// The task, with its schedule starting now, or `None` unless
+    /// `[chalk.telemetry] enabled = true`: then no reporter exists and
+    /// nothing is ever sent.
+    fn from_config(
+        config: &ChalkConfig,
+        repo: Arc<dyn ChalkRepository>,
+        cadence: Cadence,
+    ) -> Option<Arc<Self>> {
+        let reporter = TelemetryReporter::opted_in(
+            config.chalk.telemetry.enabled,
+            config.chalk.telemetry.endpoint.clone(),
+        )?;
+        Some(Arc::new(Self {
+            schedule: ScheduledReports::new(reporter, cadence),
+            collector: TelemetryCollector::new(env!("CARGO_PKG_VERSION").to_string()),
+            input: telemetry_input(config),
+            repo,
+            sync_provider: super::status::sync_run_provider_label(config),
+            started: tokio::time::Instant::now(),
+        }))
+    }
+
+    fn endpoint(&self) -> &str {
+        self.schedule.endpoint()
+    }
+
+    /// Report on the schedule until cancelled.
+    async fn run(self: Arc<Self>) {
+        self.schedule.run(|| self.collect()).await
+    }
+
+    /// This moment's report, or `None` if the database cannot say.
+    async fn collect(&self) -> Option<TelemetryReport> {
+        let since = Utc::now() - chrono::Duration::hours(24);
+        let counts = async {
+            let students = self.repo.get_user_counts().await?.students;
+            let syncs = sis_syncs_since(self.repo.as_ref(), self.sync_provider, since).await?;
+            chalk_core::error::Result::Ok((students, syncs))
+        };
+        match counts.await {
+            Ok((students, syncs)) => Some(self.collector.collect_report(
+                &self.input,
+                u64::try_from(students).unwrap_or(0),
+                syncs,
+                u32::try_from(self.started.elapsed().as_secs() / 3600).unwrap_or(u32::MAX),
+            )),
+            Err(e) => {
+                tracing::debug!(
+                    "no telemetry report this time: the counts could not be read ({e})"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// What the collector is told about this install: the SIS *type* (never
+/// its URL), the database driver, and which features are on. Nothing that
+/// names the district.
+fn telemetry_input(config: &ChalkConfig) -> TelemetryInput {
+    let sis_provider = match (&config.sis.provider, config.sis.enabled) {
+        (Some(provider), true) => provider.wire_name(),
+        _ => "none",
+    };
+    let db_driver = match config.chalk.database.driver {
+        DatabaseDriver::Sqlite => "sqlite",
+        DatabaseDriver::Postgres => "postgres",
+    };
+    TelemetryInput {
+        sis_provider: sis_provider.to_string(),
+        db_driver: db_driver.to_string(),
+        idp_enabled: idp_mounted(config),
+        google_sync_enabled: config.google_sync.enabled,
+        agent_enabled: config.agent.enabled,
+        marketplace_enabled: config.marketplace.enabled,
+    }
+}
+
+/// Sync runs recorded under `provider` that started at or after `since`.
+/// Runs are numbered as they start, so this reads back from the latest one
+/// and stops at the first older run (or after [`MAX_SYNC_RUNS_READ`]).
+async fn sis_syncs_since(
+    repo: &dyn ChalkRepository,
+    provider: &str,
+    since: DateTime<Utc>,
+) -> chalk_core::error::Result<u32> {
+    let Some(latest) = repo.get_latest_sync_run(provider).await? else {
+        return Ok(0);
+    };
+    let mut count = 0u32;
+    let floor = (latest.id - MAX_SYNC_RUNS_READ).max(0);
+    let mut id = latest.id;
+    while id > floor {
+        if let Some(run) = repo.get_sync_run(id).await? {
+            if run.started_at < since {
+                break;
+            }
+            if run.provider == provider {
+                count += 1;
+            }
+        }
+        id -= 1;
+    }
+    Ok(count)
+}
+
 /// Resolve SSO partners from TOML config, database, and legacy Google config.
 ///
 /// Priority: TOML entries take precedence over DB entries (matched by entity_id
@@ -1133,6 +1285,14 @@ mod tests {
 
     /// Serialises the env-var tests below; the environment is per-process.
     static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A migrated in-memory SQLite repository.
+    async fn memory_repo() -> Arc<dyn ChalkRepository> {
+        match DatabasePool::new_sqlite_memory().await.unwrap() {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        }
+    }
 
     fn config_without_a_password() -> ChalkConfig {
         let mut config = ChalkConfig::generate_default();
@@ -1382,11 +1542,7 @@ mod tests {
         use axum::http::{Request, StatusCode};
         use chalk_console::auth::LOGIN_BUCKET_CAPACITY;
 
-        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
-        let repo: Arc<dyn ChalkRepository> = match pool {
-            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
-            DatabasePool::Postgres(_) => unreachable!(),
-        };
+        let repo = memory_repo().await;
         let mut config = ChalkConfig::generate_default();
         config.chalk.admin_password_hash =
             Some(chalk_console::auth::hash_password("right").unwrap());
@@ -1566,11 +1722,7 @@ mod tests {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
 
-        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
-        let repo: Arc<dyn ChalkRepository> = match pool {
-            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
-            DatabasePool::Postgres(_) => unreachable!(),
-        };
+        let repo = memory_repo().await;
         let mut config = ChalkConfig::generate_default();
         config.modules.roster_sso = true;
         config.idp.enabled = true;
@@ -1677,11 +1829,7 @@ mod tests {
             DeliveryStatus, WebhookDelivery, WebhookEndpoint, WebhookMode, WebhookSecurityMode,
             WebhookSource,
         };
-        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
-        let repo: Arc<dyn ChalkRepository> = match pool {
-            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
-            DatabasePool::Postgres(_) => unreachable!(),
-        };
+        let repo = memory_repo().await;
         let now = Utc::now();
         // Disabled, so the worker settles the row without any network.
         repo.upsert_webhook_endpoint(&WebhookEndpoint {
@@ -1729,5 +1877,277 @@ mod tests {
         }
         worker.abort();
         assert!(settled, "the worker must process the due delivery");
+    }
+
+    /// A report at once and then not for a day, so a send that should not
+    /// happen shows up within milliseconds.
+    fn report_at_once() -> Cadence {
+        Cadence {
+            first: std::time::Duration::ZERO,
+            ..Cadence::DAILY
+        }
+    }
+
+    /// Start the telemetry worker the way `run` does, on `cadence`.
+    fn spawn_telemetry(
+        config: &ChalkConfig,
+        repo: Arc<dyn ChalkRepository>,
+        drain: &Drain,
+        cadence: Cadence,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let telemetry = TelemetryTask::from_config(config, repo, cadence)?;
+        Some(supervise(
+            "telemetry",
+            RESTART_DELAY,
+            drain.stop(),
+            move || telemetry.clone().run(),
+        ))
+    }
+
+    /// A district's config, with telemetry `enabled` or not and aimed at
+    /// `endpoint`.
+    fn telemetry_config(enabled: bool, endpoint: String) -> ChalkConfig {
+        let mut config = ChalkConfig::generate_default();
+        config.chalk.instance_name = "Springfield Unified".into();
+        config.chalk.public_url = Some("https://chalk.springfield.example".into());
+        config.sis.enabled = true;
+        config.sis.provider = Some(chalk_core::config::SisProvider::PowerSchool);
+        config.idp.enabled = false;
+        config.google_sync.enabled = true;
+        config.agent.enabled = false;
+        config.marketplace.enabled = false;
+        config.chalk.telemetry.enabled = enabled;
+        config.chalk.telemetry.endpoint = Some(endpoint);
+        config
+    }
+
+    /// What `server` has received once it holds at least `n` requests.
+    async fn received_at_least(server: &wiremock::MockServer, n: usize) -> Vec<wiremock::Request> {
+        for _ in 0..100 {
+            let received = server.received_requests().await.unwrap();
+            if received.len() >= n {
+                return received;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the endpoint never received {n} telemetry request(s)");
+    }
+
+    /// Opt-in only: with `enabled` false (or left at its default) nothing
+    /// reaches the endpoint, even one the config names, and no worker runs.
+    #[tokio::test]
+    async fn telemetry_left_off_sends_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let drain = Drain::new();
+        let off = telemetry_config(false, server.uri());
+        let mut default = ChalkConfig::generate_default();
+        default.chalk.telemetry.endpoint = Some(server.uri());
+
+        let workers = [
+            spawn_telemetry(&off, memory_repo().await, &drain, report_at_once()),
+            spawn_telemetry(&default, memory_repo().await, &drain, report_at_once()),
+        ];
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(workers.iter().all(Option::is_none), "no telemetry worker");
+    }
+
+    /// Opted in, serve sends one report, holding the anonymous payload's
+    /// fields and nothing that names the district, and no second one before
+    /// the interval.
+    #[tokio::test]
+    async fn an_opted_in_server_sends_one_anonymous_report() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/report"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let repo = memory_repo().await;
+        for provider in ["powerschool", "oneroster_csv", "powerschool"] {
+            repo.create_sync_run(provider).await.unwrap();
+        }
+        let config = telemetry_config(true, format!("{}/v1/report", server.uri()));
+        let drain = Drain::new();
+        let worker = spawn_telemetry(&config, repo, &drain, report_at_once()).expect("opted in");
+
+        received_at_least(&server, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1, "one report, then none until tomorrow");
+        worker.abort();
+
+        let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+        let spec = chalk_formal::Spec::load("Telemetry");
+        spec.assert_strings("ReportFields", body.as_object().unwrap().keys().cloned());
+        assert_eq!(body["chalk_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["sis_provider"], "powerschool");
+        assert_eq!(body["db_driver"], "sqlite");
+        assert_eq!(body["student_count_bucket"], "0");
+        assert_eq!(body["features_enabled"], serde_json::json!(["google_sync"]));
+        assert_eq!(body["sync_count_24h"], 2, "this provider's runs only");
+        assert_eq!(body["uptime_hours"], 0);
+        let raw = String::from_utf8_lossy(&received[0].body).to_lowercase();
+        for private in ["springfield", "chalk.springfield.example", "/var/lib/chalk"] {
+            assert!(!raw.contains(private), "{private} leaked: {raw}");
+        }
+    }
+
+    /// A refused report is logged and the worker carries on to the next one;
+    /// a POST that hangs is not waited for at shutdown.
+    #[tokio::test]
+    async fn a_failing_telemetry_endpoint_neither_fails_nor_holds_up_serve() {
+        use wiremock::matchers::method;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let config = telemetry_config(true, server.uri());
+        let drain = Drain::new();
+        let every_tick = Cadence {
+            first: std::time::Duration::ZERO,
+            every: std::time::Duration::from_millis(50),
+        };
+        let worker =
+            spawn_telemetry(&config, memory_repo().await, &drain, every_tick).expect("opted in");
+
+        // The second report went out after the first was refused...
+        received_at_least(&server, 2).await;
+        assert!(!worker.is_finished(), "the worker is still running");
+        // ...and hangs; stopping the server does not wait for it.
+        tokio::time::timeout(std::time::Duration::from_secs(1), drain.finish())
+            .await
+            .expect("shutdown is not held up by a telemetry POST");
+    }
+
+    /// Only this provider's runs, only the recent ones.
+    #[tokio::test]
+    async fn sis_syncs_since_counts_recent_runs_of_the_provider() {
+        let repo = memory_repo().await;
+        let day_ago = Utc::now() - chrono::Duration::hours(24);
+        assert_eq!(
+            sis_syncs_since(repo.as_ref(), "skyward", day_ago)
+                .await
+                .unwrap(),
+            0
+        );
+        for provider in ["skyward", "powerschool", "skyward", "skyward"] {
+            repo.create_sync_run(provider).await.unwrap();
+        }
+        let count = |since| sis_syncs_since(repo.as_ref(), "skyward", since);
+        assert_eq!(count(day_ago).await.unwrap(), 3);
+        let later = Utc::now() + chrono::Duration::hours(1);
+        assert_eq!(count(later).await.unwrap(), 0, "none started since");
+    }
+
+    /// The collector hears the SIS type and the driver, never a name.
+    #[test]
+    fn telemetry_input_names_kinds_never_the_district() {
+        let mut config = telemetry_config(true, String::new());
+        config.sis.provider = Some(chalk_core::config::SisProvider::InfiniteCampus);
+        config.chalk.database.driver = DatabaseDriver::Postgres;
+        config.modules.roster_sso = true;
+        config.idp.enabled = true;
+        let input = telemetry_input(&config);
+        assert_eq!(input.sis_provider, "infinite_campus");
+        assert_eq!(input.db_driver, "postgres");
+        assert!(input.idp_enabled && input.google_sync_enabled);
+        assert!(!input.agent_enabled && !input.marketplace_enabled);
+
+        config.sis.enabled = false;
+        config.modules.roster_sso = false;
+        let input = telemetry_input(&config);
+        assert_eq!(
+            input.sis_provider, "none",
+            "a switched-off SIS is not reported"
+        );
+        assert!(
+            !input.idp_enabled,
+            "the IdP is not served without its module"
+        );
+    }
+
+    /// The wiring facts of the Telemetry spec: off by default, the schedule
+    /// built once before its supervisor on the daily cadence, and shutdown
+    /// not waiting for the task.
+    #[test]
+    fn conforms_to_tla_telemetry_wiring() {
+        let spec = chalk_formal::Spec::load("Telemetry");
+        let src = include_str!("serve.rs");
+        let shipped = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let run: String = fn_body(shipped, "pub async fn run(")
+            .split_whitespace()
+            .collect();
+
+        // Off in what `chalk init` writes and in a config that never says.
+        spec.assert_value(
+            "OnByDefault",
+            ChalkConfig::generate_default().chalk.telemetry.enabled,
+        );
+        let silent: ChalkConfig =
+            toml::from_str("[chalk]\ninstance_name = \"T\"\ndata_dir = \"/tmp/c\"\n").unwrap();
+        spec.assert_value("OnByDefault", silent.chalk.telemetry.enabled);
+
+        let built = run.find("TelemetryTask::from_config(&config,repo.clone(),Cadence::DAILY)");
+        let spawned = run.find(
+            "supervise(\"telemetry\",RESTART_DELAY,drain.stop(),move||{telemetry.clone().run()});",
+        );
+        spec.assert_value(
+            "ScheduleSurvivesRestart",
+            matches!((built, spawned), (Some(b), Some(s)) if b < s),
+        );
+        spec.assert_value(
+            "ShutdownAwaitsTelemetry",
+            run.contains("drain.wait_for(\"telemetry\""),
+        );
+
+        // The spec takes an unset endpoint (DefaultEndpoint) as one the
+        // endpoint rule accepts: the reporter's real default must pass it.
+        let default = TelemetryReporter::opted_in(true, None).unwrap();
+        spec.assert_value("DefaultEndpoint", default.endpoint());
+        let mut config = ChalkConfig::generate_default();
+        config.chalk.telemetry.endpoint = Some(default.endpoint().to_string());
+        config.chalk.telemetry.validate().unwrap();
+    }
+
+    /// A malformed telemetry endpoint stops `chalk serve` before it touches
+    /// the database, with an error naming the key, rather than a warning
+    /// logged every day once telemetry is on.
+    #[tokio::test]
+    async fn serve_refuses_a_malformed_telemetry_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chalk.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[chalk]\ninstance_name = \"T\"\ndata_dir = \"{}\"\n\n\
+                 [chalk.database]\ndriver = \"sqlite\"\npath = \"{}\"\n\n\
+                 [chalk.telemetry]\nenabled = true\n\
+                 endpoint = \"http://telemetry.district.example/v1/report\"\n",
+                dir.path().display(),
+                dir.path().join("chalk.db").display(),
+            ),
+        )
+        .unwrap();
+        let signals = ShutdownSignals::install().unwrap();
+        let err = run(path.to_str().unwrap(), 0, signals).await.unwrap_err();
+        assert!(
+            err.to_string().contains("chalk.telemetry.endpoint"),
+            "{err}"
+        );
+        assert!(
+            !dir.path().join("chalk.db").exists(),
+            "refused before the database"
+        );
     }
 }

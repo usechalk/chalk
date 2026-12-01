@@ -18,6 +18,10 @@ use super::common;
 /// The sync-run statuses a roster import may report as success.
 pub const SUCCESS_STATUSES: [SyncStatus; 1] = [SyncStatus::Completed];
 
+/// The source an import's runs and records are recorded under: a bulk
+/// import marks absent only the records an earlier import wrote.
+pub const IMPORT_SOURCE: &str = "csv-import";
+
 /// Turn a finished sync run into the command's outcome.
 ///
 /// `SyncEngine` records a failed persist as a failed sync run and returns it
@@ -57,6 +61,27 @@ pub fn print_run(label: &str, run: &SyncRun, elapsed: std::time::Duration) {
     println!("  Courses:     {}", run.courses_synced);
     println!("  Classes:     {}", run.classes_synced);
     println!("  Enrollments: {}", run.enrollments_synced);
+    super::sync::print_run_warning(run);
+}
+
+/// The import's dry run: what it would mark `tobedeleted` in the database
+/// as it is. Opens an existing database only -- a dry run never creates
+/// one, and with none there is nothing to mark.
+async fn preview_import(config: &ChalkConfig, payload: &SyncPayload) -> anyhow::Result<()> {
+    common::assert_sqlite_only(&config.chalk.database.driver)?;
+    let Some(path) = config.chalk.database.path.as_deref() else {
+        bail!("SQLite path not configured");
+    };
+    if !Path::new(path).exists() {
+        println!("Absences: no database yet, so nothing would be marked tobedeleted.");
+        return Ok(());
+    }
+    let pool = DatabasePool::new_sqlite(&format!("sqlite:{path}?mode=rw")).await?;
+    let engine = SyncEngine::new(SqliteRepository::new(common::unwrap_sqlite_pool(pool)?))
+        .with_max_deletion_fraction(config.sis.max_deletion_fraction);
+    let preview = engine.preview_payload(IMPORT_SOURCE, payload).await?;
+    super::sync::print_absence_preview(&preview, config.sis.max_deletion_fraction);
+    Ok(())
 }
 
 /// Run the `import` command: read OneRoster CSV files and persist to the database.
@@ -82,6 +107,8 @@ pub async fn run(config_path: &str, csv_dir: &str, dry_run: bool) -> anyhow::Res
     println!("  Demographics:      {}", payload.demographics.len());
 
     if dry_run {
+        println!();
+        preview_import(&config, &payload).await?;
         println!("\nDry run mode - no data was written to the database.");
         return Ok(());
     }
@@ -102,7 +129,7 @@ pub async fn run(config_path: &str, csv_dir: &str, dry_run: bool) -> anyhow::Res
 
     let repo = SqliteRepository::new(common::unwrap_sqlite_pool(pool)?);
 
-    let engine = SyncEngine::new(repo);
+    let engine = SyncEngine::new(repo).with_max_deletion_fraction(config.sis.max_deletion_fraction);
     let persist_start = Instant::now();
 
     // Build password generation config if pattern is set
@@ -117,7 +144,7 @@ pub async fn run(config_path: &str, csv_dir: &str, dry_run: bool) -> anyhow::Res
             hash_fn: Box::new(|password: &str| hash_password(password)),
         });
 
-    match persist_completed(&engine, "csv-import", &payload, pw_config.as_ref()).await {
+    match persist_completed(&engine, IMPORT_SOURCE, &payload, pw_config.as_ref()).await {
         Ok(sync_run) => print_run("Import", &sync_run, persist_start.elapsed()),
         Err(e) => {
             error!("Import failed: {e}");
@@ -157,6 +184,7 @@ mod tests {
             courses_synced: 0,
             classes_synced: 0,
             enrollments_synced: 0,
+            warning: None,
         }
     }
 

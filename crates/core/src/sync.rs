@@ -8,13 +8,22 @@
 //! instead — and a failure to record a failure returns the original error
 //! rather than a row still saying `running`. `formal/tla/SisSyncRun.tla`
 //! models the run, two concurrent triggers and failures anywhere.
+//!
+//! Once a payload is persisted the run sweeps for absences
+//! ([`sweep_absences`]): records of a collection the payload holds
+//! completely that are still active, from the same source, and missing from
+//! it are marked `tobedeleted` -- never more than `max_deletion_fraction` of
+//! the collection at once. `formal/tla/RosterAbsenceSweep.tla` models it.
 
+use chrono::Utc;
 use tracing::{error, info, warn};
 
 use crate::connectors::{SisConnector, SyncPayload};
-use crate::db::repository::ChalkRepository;
+use crate::db::repository::{ChalkRepository, SyncRepository};
 use crate::error::{ChalkError, Result};
-use crate::models::sync::{SyncRun, SyncStatus};
+use crate::models::sync::{
+    sweep_warning, AbsenceRequest, AbsenceSweep, SyncRun, SyncStatus, DEFAULT_MAX_DELETION_FRACTION,
+};
 use crate::passwords::{needs_default_password, ExistingPassword, PasswordGenerator};
 use crate::webhooks::changeset::ChangesetBuilder;
 use crate::webhooks::models::{ChangeAction, EntityType, SyncChangeset};
@@ -70,14 +79,114 @@ pub struct PasswordGenConfig {
     pub hash_fn: HashFn,
 }
 
+/// Whether an absence sweep writes, or only reports what it would write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepMode {
+    Apply,
+    /// The dry run: no claims, no marks.
+    DryRun,
+}
+
+/// After a payload is persisted: claim every record it lists, in every
+/// collection, for `source`; then, for each collection the payload holds
+/// completely ([`SnapshotScope`](crate::connectors::SnapshotScope)), mark
+/// the records still active, from `source` (or from no source), and not
+/// listed `tobedeleted` -- one transaction per collection, refused as a
+/// whole when that would be more than `max_fraction` of the collection's
+/// active records.
+///
+/// Returns one sweep per complete collection, in [`PERSIST_ORDER`]. With
+/// [`SweepMode::DryRun`] nothing is written, and the sweeps are what
+/// [`SweepMode::Apply`] would do to the rows as they are now -- persisting
+/// the payload first changes nothing about them (`DryRunMatchesRun`).
+pub async fn sweep_absences<R: SyncRepository + ?Sized>(
+    repo: &R,
+    source: &str,
+    payload: &SyncPayload,
+    max_fraction: f64,
+    mode: SweepMode,
+) -> Result<Vec<AbsenceSweep>> {
+    let now = Utc::now();
+    let mut sweeps = Vec::new();
+    for collection in PERSIST_ORDER {
+        let listed = payload.listed(&collection);
+        if mode == SweepMode::Apply && !listed.is_empty() {
+            let ids: Vec<&str> = listed.iter().map(String::as_str).collect();
+            repo.claim_roster_records(&collection, source, &ids).await?;
+        }
+        if !payload.snapshot.scope(&collection).marks_absences() {
+            continue;
+        }
+        let sweep = repo
+            .mark_absent_records(&AbsenceRequest {
+                collection: collection.clone(),
+                source,
+                listed: &listed,
+                kept_active: payload.kept_active(&collection),
+                max_deletion_fraction: max_fraction,
+                apply: mode == SweepMode::Apply,
+                now,
+            })
+            .await?;
+        if let Some(warning) = sweep.warning(max_fraction) {
+            warn!(source, collection = collection.as_str(), "{warning}");
+        } else if sweep.marked > 0 {
+            info!(
+                source,
+                collection = collection.as_str(),
+                marked = sweep.marked,
+                "Marked records missing from the snapshot tobedeleted"
+            );
+        }
+        sweeps.push(sweep);
+    }
+    Ok(sweeps)
+}
+
 /// Engine that orchestrates a full data sync from an SIS connector into the database.
 pub struct SyncEngine<R: ChalkRepository> {
     pub repo: R,
+    max_deletion_fraction: f64,
 }
 
 impl<R: ChalkRepository> SyncEngine<R> {
     pub fn new(repo: R) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            max_deletion_fraction: DEFAULT_MAX_DELETION_FRACTION,
+        }
+    }
+
+    /// Use `[sis] max_deletion_fraction` instead of the default guard.
+    pub fn with_max_deletion_fraction(mut self, fraction: f64) -> Self {
+        self.max_deletion_fraction = fraction;
+        self
+    }
+
+    /// The dry run: fetch a snapshot and report, per collection it holds
+    /// completely, what a sync would mark `tobedeleted` and whether the
+    /// guard would refuse. Writes nothing -- no run row, no upserts.
+    pub async fn preview(&self, connector: &dyn SisConnector) -> Result<Vec<AbsenceSweep>> {
+        let payload = connector.full_sync().await?;
+        self.preview_payload(connector.provider_name(), &payload)
+            .await
+    }
+
+    /// [`Self::preview`] for a payload already in hand (`chalk import
+    /// --dry-run`). `provider` is the source the import would record.
+    pub async fn preview_payload(
+        &self,
+        provider: &str,
+        payload: &SyncPayload,
+    ) -> Result<Vec<AbsenceSweep>> {
+        sweep_absences(
+            &self.repo,
+            provider,
+            payload,
+            self.max_deletion_fraction,
+            SweepMode::DryRun,
+        )
+        .await
     }
 
     /// Run a full sync: fetch data from the connector and persist it in dependency order.
@@ -99,7 +208,7 @@ impl<R: ChalkRepository> SyncEngine<R> {
         let sync_run = self.repo.create_sync_run(&provider).await?;
         let work = async {
             let payload = connector.full_sync().await?;
-            self.persist(&payload, sync_run.id, password_config, None)
+            self.persist(&provider, &payload, sync_run.id, password_config, None)
                 .await
         }
         .await;
@@ -125,7 +234,7 @@ impl<R: ChalkRepository> SyncEngine<R> {
         info!(provider = %provider, "Starting payload persist");
         let sync_run = self.repo.create_sync_run(provider).await?;
         let work = self
-            .persist(payload, sync_run.id, password_config, None)
+            .persist(provider, payload, sync_run.id, password_config, None)
             .await;
         self.settle(sync_run, work).await
     }
@@ -147,8 +256,14 @@ impl<R: ChalkRepository> SyncEngine<R> {
         let mut builder = ChangesetBuilder::new(sync_id);
         let work = async {
             let payload = connector.full_sync().await?;
-            self.persist(&payload, sync_id, password_config, Some(&mut builder))
-                .await
+            self.persist(
+                &provider,
+                &payload,
+                sync_id,
+                password_config,
+                Some(&mut builder),
+            )
+            .await
         }
         .await;
         let completed = work.is_ok();
@@ -212,11 +327,14 @@ impl<R: ChalkRepository> SyncEngine<R> {
         }
     }
 
-    /// Persist the payload in [`PERSIST_ORDER`], generate passwords, write the
-    /// counts and mark the run completed. With a builder, every entity is
-    /// also recorded as created or updated for the webhook changeset.
+    /// Persist the payload in [`PERSIST_ORDER`], generate passwords, sweep
+    /// for absences, write the counts (and the guard's warning, if it held
+    /// anything back) and mark the run completed. With a builder, every
+    /// entity is also recorded as created or updated for the webhook
+    /// changeset. `source` is the run's provider.
     async fn persist(
         &self,
+        source: &str,
         payload: &SyncPayload,
         sync_id: i64,
         password_config: Option<&PasswordGenConfig>,
@@ -232,6 +350,18 @@ impl<R: ChalkRepository> SyncEngine<R> {
             self.generate_default_passwords(payload, pw_config).await?;
         }
 
+        // Only now, with the whole payload written: a run that failed
+        // before this point marks nothing (SisSyncRun
+        // OnlyCompleteSnapshotsDelete).
+        let sweeps = sweep_absences(
+            &self.repo,
+            source,
+            payload,
+            self.max_deletion_fraction,
+            SweepMode::Apply,
+        )
+        .await?;
+
         // Counts first, so a completed run always carries them.
         self.repo
             .update_sync_counts(
@@ -243,6 +373,9 @@ impl<R: ChalkRepository> SyncEngine<R> {
                 payload.enrollments.len() as i64,
             )
             .await?;
+        if let Some(warning) = sweep_warning(&sweeps, self.max_deletion_fraction) {
+            self.repo.set_sync_warning(sync_id, &warning).await?;
+        }
         self.set_status(sync_id, SyncStatus::Completed, None).await
     }
 
@@ -406,7 +539,7 @@ impl<R: ChalkRepository> SyncEngine<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::SyncPayload;
+    use crate::connectors::{SnapshotScope, SyncPayload};
     use crate::db::repository::{
         AcademicSessionRepository, ClassRepository, CourseRepository, DemographicsRepository,
         EnrollmentRepository, OrgRepository, SyncRepository, UserRepository,
@@ -448,6 +581,7 @@ mod tests {
                 classes: self.payload.classes.clone(),
                 enrollments: self.payload.enrollments.clone(),
                 demographics: self.payload.demographics.clone(),
+                snapshot: self.payload.snapshot.clone(),
             })
         }
 
@@ -620,6 +754,7 @@ mod tests {
             classes: vec![sample_class()],
             enrollments: vec![sample_enrollment()],
             demographics: vec![sample_demographics()],
+            snapshot: Default::default(),
         }
     }
 
@@ -982,6 +1117,17 @@ mod tests {
             |e| e.as_str(),
             self_referencing,
         );
+        use crate::models::sync::CollectionScope;
+        spec.assert_strings(
+            "SnapshotScopes",
+            CollectionScope::ALL.iter().map(|s| s.as_str()),
+        );
+        spec.assert_predicate(
+            "MarksAbsences",
+            CollectionScope::ALL,
+            |s| s.as_str(),
+            |s| s.marks_absences(),
+        );
     }
 
     /// Every entity is persisted after everything it references, and every
@@ -1177,5 +1323,478 @@ mod tests {
         let hash = engine.repo.get_password_hash("user-001").await.unwrap();
         // identifier is None, so pattern resolution fails and user is skipped
         assert!(hash.is_none(), "user without identifier should be skipped");
+    }
+
+    // ---- Absence marking (formal/tla/RosterAbsenceSweep.tla) --------------
+
+    #[test]
+    fn conforms_to_tla_roster_absence_sweep() {
+        use crate::models::sync::{
+            deletion_refused, CollectionScope, DEFAULT_MAX_DELETION_FRACTION, SWEEPS_UNCLAIMED,
+        };
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("RosterAbsenceSweep");
+        spec.assert_strings(
+            "SnapshotScopes",
+            CollectionScope::ALL.iter().map(|s| s.as_str()),
+        );
+        spec.assert_predicate(
+            "MarksAbsences",
+            CollectionScope::ALL,
+            |s| s.as_str(),
+            |s| s.marks_absences(),
+        );
+        spec.assert_value("SweptStatus", Value::from(status_word(&Status::Active)));
+        spec.assert_value(
+            "MarkedStatus",
+            Value::from(status_word(&Status::ToBeDeleted)),
+        );
+        spec.assert_value("SweepsUnclaimed", Value::Bool(SWEEPS_UNCLAIMED));
+        spec.assert_int(
+            "DefaultMaxDeletionPercent",
+            (DEFAULT_MAX_DELETION_FRACTION * 100.0).round() as i64,
+        );
+        let Value::Set(samples) = spec.value("GuardSamples") else {
+            panic!("GuardSamples is a set");
+        };
+        for sample in samples {
+            let Value::Tuple(t) = &sample else {
+                panic!("a sample is a tuple: {sample}")
+            };
+            let int = |v: &Value| match v {
+                Value::Int(i) => *i,
+                other => panic!("{other} is not an integer"),
+            };
+            let refused = matches!(t[3], Value::Bool(true));
+            assert_eq!(
+                deletion_refused(
+                    int(&t[0]) as u64,
+                    int(&t[1]) as u64,
+                    int(&t[2]) as f64 / 100.0
+                ),
+                refused,
+                "deletion_refused disagrees with the spec on {sample}"
+            );
+        }
+    }
+
+    /// The stored spelling of a status, as serde writes it.
+    fn status_word(status: &Status) -> String {
+        serde_json::to_value(status)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn user_with_id(id: &str) -> User {
+        User {
+            sourced_id: id.to_string(),
+            username: id.to_string(),
+            ..sample_user()
+        }
+    }
+
+    /// Orgs and the given users, vouched complete for exactly `complete`.
+    fn roster(ids: &[&str], complete: &[EntityType]) -> SyncPayload {
+        let mut snapshot = SnapshotScope::default();
+        for c in complete {
+            snapshot.set_complete(c.clone());
+        }
+        SyncPayload {
+            orgs: vec![sample_org()],
+            users: ids.iter().map(|id| user_with_id(id)).collect(),
+            snapshot,
+            ..Default::default()
+        }
+    }
+
+    const BOTH: [EntityType; 2] = [EntityType::Org, EntityType::User];
+
+    fn ids(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("u{i}")).collect()
+    }
+
+    fn refs(ids: &[String]) -> Vec<&str> {
+        ids.iter().map(String::as_str).collect()
+    }
+
+    async fn status_of(engine: &SyncEngine<SqliteRepository>, id: &str) -> Status {
+        engine.repo.get_user(id).await.unwrap().unwrap().status
+    }
+
+    async fn marked(engine: &SyncEngine<SqliteRepository>, ids: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for id in ids {
+            if status_of(engine, id).await == Status::ToBeDeleted {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+
+    /// The feature: a person missing from a full snapshot is marked
+    /// `tobedeleted` (with a fresh dateLastModified) so AD, Entra and
+    /// Google deprovision them -- and nobody else is touched.
+    #[tokio::test]
+    async fn a_complete_bulk_snapshot_marks_exactly_the_absent_records() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let all = ids(5);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+        let before = engine.repo.get_user("u5").await.unwrap().unwrap();
+
+        let run = engine
+            .persist_payload("mock_sis", &roster(&refs(&all[..4]), &BOTH))
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, SyncStatus::Completed);
+        assert_eq!(run.warning, None);
+        assert_eq!(marked(&engine, &all).await, vec!["u5".to_string()]);
+        let after = engine.repo.get_user("u5").await.unwrap().unwrap();
+        assert!(after.date_last_modified > before.date_last_modified);
+        assert_eq!(
+            engine
+                .repo
+                .get_org("org-001")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Active
+        );
+    }
+
+    /// A failed fetch and a snapshot nobody vouched complete (a delta, a
+    /// bundle without a manifest) mark nothing, however much is missing.
+    #[tokio::test]
+    async fn a_failed_or_partial_fetch_marks_nothing() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let all = ids(5);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+
+        let failed = engine
+            .run(&MockConnector {
+                payload: roster(&[], &BOTH),
+                should_fail: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(failed.status, SyncStatus::Failed);
+
+        let partial = engine
+            .persist_payload("mock_sis", &roster(&["u1"], &[]))
+            .await
+            .unwrap();
+        assert_eq!(partial.status, SyncStatus::Completed);
+        assert!(marked(&engine, &all).await.is_empty());
+    }
+
+    /// A collection the snapshot does not hold completely is never swept,
+    /// even when another collection of the same snapshot is.
+    #[tokio::test]
+    async fn only_the_collections_the_snapshot_holds_completely_are_swept() {
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        engine
+            .persist_payload("mock_sis", &roster(&["u1", "u2"], &BOTH))
+            .await
+            .unwrap();
+        // Orgs complete, users partial: the missing user stays active.
+        engine
+            .persist_payload("mock_sis", &roster(&["u1"], &[EntityType::Org]))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&engine, "u2").await, Status::Active);
+    }
+
+    /// The mass-deletion guard: two of ten (exactly 20%) is allowed, three
+    /// of ten is refused -- nothing is marked, and the completed run says
+    /// why.
+    #[tokio::test]
+    async fn the_guard_trips_above_the_threshold() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let all = ids(10);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+
+        let refused = engine
+            .persist_payload("mock_sis", &roster(&refs(&all[..7]), &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(refused.status, SyncStatus::Completed);
+        let warning = refused.warning.expect("the refusal is on the run");
+        assert!(warning.contains("3 of 10 active user records"), "{warning}");
+        assert!(marked(&engine, &all).await.is_empty());
+
+        let at_limit = engine
+            .persist_payload("mock_sis", &roster(&refs(&all[..8]), &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(at_limit.warning, None);
+        assert_eq!(marked(&engine, &all).await, vec!["u9", "u10"]);
+    }
+
+    /// An SIS outage that answers with an empty roster: every user would
+    /// go, so none does.
+    #[tokio::test]
+    async fn an_empty_snapshot_deprovisions_nobody() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let all = ids(3);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+        let run = engine
+            .persist_payload("mock_sis", &roster(&[], &BOTH))
+            .await
+            .unwrap();
+        assert!(run.warning.unwrap().contains("3 of 3"));
+        assert!(marked(&engine, &all).await.is_empty());
+    }
+
+    /// `max_deletion_fraction = 1.0` is no limit.
+    #[tokio::test]
+    async fn a_fraction_of_one_marks_whatever_is_missing() {
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        let all = ids(3);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+        engine
+            .persist_payload("mock_sis", &roster(&[], &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(marked(&engine, &all).await.len(), 3);
+    }
+
+    /// A record marked earlier is active again when a later snapshot lists
+    /// it, and the run that lists it never marks it.
+    #[tokio::test]
+    async fn a_record_that_reappears_returns_to_active() {
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        let all = ids(4);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all[..3]), &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&engine, "u4").await, Status::ToBeDeleted);
+
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&engine, "u4").await, Status::Active);
+    }
+
+    /// The dry run reports per collection what the run then does -- the
+    /// count and the guard -- and writes nothing: no run row, no upserts,
+    /// no marks.
+    #[tokio::test]
+    async fn the_dry_run_reports_counts_and_the_guard_without_writing() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let all = ids(10);
+        engine
+            .persist_payload("mock_sis", &roster(&refs(&all), &BOTH))
+            .await
+            .unwrap();
+        let runs_before = engine.repo.get_latest_sync_run("mock_sis").await.unwrap();
+
+        // Two of ten missing, plus a newcomer: 2 of 11 active, allowed.
+        let mut snapshot = roster(&refs(&all[..8]), &BOTH);
+        snapshot.users.push(user_with_id("new"));
+        let preview = engine
+            .preview(&MockConnector {
+                payload: snapshot,
+                should_fail: false,
+            })
+            .await
+            .unwrap();
+        let users = preview
+            .iter()
+            .find(|s| s.collection == EntityType::User)
+            .unwrap();
+        assert_eq!((users.absent, users.active), (2, 11));
+        assert!(!users.refused);
+        assert_eq!((users.would_mark(), users.marked), (2, 0));
+        assert!(marked(&engine, &all).await.is_empty());
+        assert!(engine.repo.get_user("new").await.unwrap().is_none());
+        assert_eq!(
+            engine.repo.get_latest_sync_run("mock_sis").await.unwrap(),
+            runs_before
+        );
+
+        // The run does exactly what was previewed.
+        let mut snapshot = roster(&refs(&all[..8]), &BOTH);
+        snapshot.users.push(user_with_id("new"));
+        engine.persist_payload("mock_sis", &snapshot).await.unwrap();
+        assert_eq!(marked(&engine, &all).await.len() as u64, users.would_mark());
+
+        // A preview that would trip the guard says so.
+        let tripped = engine
+            .preview_payload("mock_sis", &roster(&["u1"], &BOTH))
+            .await
+            .unwrap();
+        let users = tripped
+            .iter()
+            .find(|s| s.collection == EntityType::User)
+            .unwrap();
+        assert!(users.refused);
+        assert_eq!(users.would_mark(), 0);
+    }
+
+    /// Another feed's records are never swept: a CSV import of staff does
+    /// not deprovision SIS students, nor the SIS the CSV's staff.
+    #[tokio::test]
+    async fn a_snapshot_never_marks_another_sources_records() {
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        engine
+            .persist_payload("powerschool", &roster(&["s1", "s2"], &BOTH))
+            .await
+            .unwrap();
+        engine
+            .persist_payload("csv-import", &roster(&["staff1"], &BOTH))
+            .await
+            .unwrap();
+        // csv-import's snapshot lacks s1 and s2, but they are powerschool's.
+        assert_eq!(status_of(&engine, "s1").await, Status::Active);
+
+        engine
+            .persist_payload("powerschool", &roster(&["s1"], &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&engine, "s2").await, Status::ToBeDeleted);
+        assert_eq!(status_of(&engine, "staff1").await, Status::Active);
+    }
+
+    /// Rows written before sources were recorded are swept by the first
+    /// complete snapshot: the departed people an upgrade inherits.
+    #[tokio::test]
+    async fn rows_no_source_claimed_are_swept() {
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        engine.repo.upsert_org(&sample_org()).await.unwrap();
+        for id in ["old1", "old2"] {
+            engine.repo.upsert_user(&user_with_id(id)).await.unwrap();
+        }
+        engine
+            .persist_payload("powerschool", &roster(&["old1"], &BOTH))
+            .await
+            .unwrap();
+        assert_eq!(status_of(&engine, "old2").await, Status::ToBeDeleted);
+    }
+
+    /// A record the source sent but a normalizer withheld (a Skyward user
+    /// with no name) is still in the source: never marked absent.
+    #[tokio::test]
+    async fn a_withheld_record_counts_as_listed() {
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        engine
+            .persist_payload("skyward", &roster(&["u1", "u2"], &BOTH))
+            .await
+            .unwrap();
+        let dropped = std::collections::BTreeSet::from(["u2".to_string()]);
+        let payload = roster(&["u1", "u2"], &BOTH).without_users(&dropped);
+        assert!(payload.users.iter().all(|u| u.sourced_id != "u2"));
+        engine.persist_payload("skyward", &payload).await.unwrap();
+        assert_eq!(status_of(&engine, "u2").await, Status::Active);
+    }
+
+    /// A partial snapshot plans nothing: there is nothing to preview.
+    #[tokio::test]
+    async fn a_partial_snapshot_previews_no_sweep() {
+        let engine = SyncEngine::new(setup_repo().await);
+        let preview = engine
+            .preview_payload("mock_sis", &roster(&[], &[]))
+            .await
+            .unwrap();
+        assert!(preview.is_empty());
+    }
+
+    /// Write `payload` as a Chalk bundle, then give it this manifest.
+    fn bundle(dir: &std::path::Path, payload: &SyncPayload, manifest: &str) {
+        crate::oneroster_csv::write_oneroster_csv(payload, dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.csv"),
+            format!("propertyName,value\nmanifest.version,1.0\noneroster.version,1.1\n{manifest}"),
+        )
+        .unwrap();
+    }
+
+    /// A OneRoster CSV marks absences only for a file its manifest declares
+    /// `bulk`: a delta file, an absent one, or a bundle without a manifest
+    /// marks nothing.
+    #[tokio::test]
+    async fn a_delta_csv_marks_nothing_and_a_bulk_one_marks_the_absent() {
+        use crate::oneroster_csv::read_oneroster_csv;
+        let engine = SyncEngine::new(setup_repo().await).with_max_deletion_fraction(1.0);
+        let dir = tempfile::tempdir().unwrap();
+        let all = ids(3);
+        let full = SyncPayload {
+            courses: vec![sample_course()],
+            ..roster(&refs(&all), &[])
+        };
+        bundle(
+            dir.path(),
+            &full,
+            "file.orgs,bulk\nfile.users,bulk\nfile.courses,bulk\n",
+        );
+        engine
+            .persist_payload("csv-import", &read_oneroster_csv(dir.path()).unwrap())
+            .await
+            .unwrap();
+
+        // users.csv as a delta of one record: nothing is absent.
+        let dir = tempfile::tempdir().unwrap();
+        bundle(
+            dir.path(),
+            &roster(&["u1"], &[]),
+            "file.orgs,bulk\nfile.users,delta\n",
+        );
+        let delta = read_oneroster_csv(dir.path()).unwrap();
+        engine.persist_payload("csv-import", &delta).await.unwrap();
+        assert!(marked(&engine, &all).await.is_empty());
+
+        // No manifest at all: read as bulk, but nothing vouches for it.
+        std::fs::remove_file(dir.path().join("manifest.csv")).unwrap();
+        let unmanifested = read_oneroster_csv(dir.path()).unwrap();
+        engine
+            .persist_payload("csv-import", &unmanifested)
+            .await
+            .unwrap();
+        assert!(marked(&engine, &all).await.is_empty());
+
+        // users.csv bulk with two of three; courses.csv declared absent:
+        // the missing user is marked, the course (not in this snapshot) is not.
+        let dir = tempfile::tempdir().unwrap();
+        bundle(
+            dir.path(),
+            &roster(&refs(&all[..2]), &[]),
+            "file.orgs,bulk\nfile.users,bulk\nfile.courses,absent\n",
+        );
+        let bulk = read_oneroster_csv(dir.path()).unwrap();
+        engine.persist_payload("csv-import", &bulk).await.unwrap();
+        assert_eq!(marked(&engine, &all).await, vec!["u3".to_string()]);
+        assert_eq!(
+            engine
+                .repo
+                .get_course("course-001")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Active
+        );
     }
 }

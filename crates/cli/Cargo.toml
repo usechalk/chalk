@@ -38,3 +38,4 @@ sqlx = { workspace = true }
 
 [dev-dependencies]
 chalk-formal = { path = "../formal" }
+wiremock = { workspace = true }

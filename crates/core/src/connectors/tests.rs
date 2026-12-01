@@ -136,6 +136,14 @@ async fn powerschool_full_sync_reads_a_standard_oneroster_server() {
     assert_eq!(payload.enrollments[0].user, "stu-1");
     assert_eq!(payload.enrollments[0].primary, Some(false));
     assert_eq!(payload.demographics[0].white, Some(true));
+    // Every page of every collection, or an error: the payload vouches for
+    // all seven as complete, so absent records may be marked.
+    for collection in crate::webhooks::models::EntityType::ALL {
+        assert!(
+            payload.snapshot.scope(&collection).marks_absences(),
+            "{collection:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -236,4 +244,24 @@ fn without_users_removes_dependents_and_nothing_else() {
 
     let untouched = SyncPayload::default().without_users(&BTreeSet::new());
     assert!(untouched.users.is_empty());
+}
+
+/// What a normalizer drops is withheld, not gone: it stays listed, so the
+/// absence sweep never marks it.
+#[test]
+fn without_users_withholds_what_it_drops() {
+    use crate::webhooks::models::EntityType;
+    let raw = SyncPayload {
+        users: ["a", "b"]
+            .iter()
+            .map(|id| serde_json::from_value(user(id, "X")).unwrap())
+            .collect(),
+        ..Default::default()
+    };
+    let dropped: BTreeSet<String> = ["a".to_string(), "gone-already".to_string()].into();
+    let out = raw.without_users(&dropped);
+    let listed = out.listed(&EntityType::User);
+    assert!(listed.contains("a") && listed.contains("gone-already") && listed.contains("b"));
+    assert_eq!(out.kept_active(&EntityType::User), 1);
+    assert!(out.listed(&EntityType::Org).is_empty());
 }

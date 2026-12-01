@@ -25,6 +25,17 @@
 (* the run completed; webhooks go out only for completed runs; and every  *)
 (* run settles unless recording the failure itself failed (then the       *)
 (* caller gets the error).                                                *)
+(*                                                                         *)
+(* Absences: once everything is persisted, the run sweeps (sync::         *)
+(* sweep_absences): it claims the records its snapshot lists for its       *)
+(* source and, for each collection the snapshot holds COMPLETELY, marks    *)
+(* the absent ones tobedeleted behind the mass-deletion guard. Here a      *)
+(* fetch's scope is all the sweep depends on; the records, sources, the    *)
+(* guard and the dry run are modelled in RosterAbsenceSweep.tla (folding   *)
+(* them into this model's persist interleavings exceeds TLC's budget).    *)
+(* Properties: only a complete snapshot that persisted in full is swept    *)
+(* for absences, so a failed or partial fetch marks nothing; and every     *)
+(* completed run of a complete snapshot did sweep.                         *)
 (***************************************************************************)
 \* @covers crates/core/src/sync.rs
 \* @covers crates/core/src/models/sync.rs
@@ -51,6 +62,13 @@ DependsOn == { <<"user", "org">>, <<"course", "org">>, <<"class", "org">>,
 \* guardian who lists the student), so no row order satisfies the foreign
 \* key: these persist in two passes, rows first, then the held-back links.
 SelfReferencing == {"user"}
+\* What a fetch holds of each collection (connectors::SnapshotScope): all of
+\* it -- a full REST fetch (SisConnectorFetch OkMeansComplete), a CSV file
+\* the manifest declares `bulk` -- or only part: a `delta` or `absent` file,
+\* a bundle with no manifest. A failed fetch returns no snapshot at all.
+SnapshotScopes == {"bulk", "partial"}
+\* The scopes whose absences are marked.
+MarksAbsences == {"bulk"}
 
 CONSTANTS Triggers,    \* the CLI and the console
           MaxFailures  \* injected failures per behaviour
@@ -69,11 +87,14 @@ VARIABLES
     result,    \* what the engine returned: none | ok | err
     delivered, \* webhooks were delivered for this run
     exitOk,    \* `chalk sync` / the console reported success
-    failures
+    failures,
+    scope,     \* what the run's snapshot holds of a collection ("none": no snapshot)
+    swept      \* the run marked that collection's absences
 
-vars == <<status, pc, done, links, counts, changes, result, delivered, exitOk, failures>>
+vars == <<status, pc, done, links, counts, changes, result, delivered, exitOk, failures,
+          scope, swept>>
 
-PCs == {"idle", "fetch", "persist", "passwords", "counts", "complete",
+PCs == {"idle", "fetch", "persist", "passwords", "sweep", "counts", "complete",
         "read", "markFailed", "returned"}
 
 TypeOK ==
@@ -87,6 +108,8 @@ TypeOK ==
     /\ delivered \in [Triggers -> BOOLEAN]
     /\ exitOk \in [Triggers -> BOOLEAN]
     /\ failures \in 0..MaxFailures
+    /\ scope \in [Triggers -> SnapshotScopes \cup {"none"}]
+    /\ swept \in [Triggers -> BOOLEAN]
 
 Init ==
     /\ status = [t \in Triggers |-> NoRun]
@@ -99,6 +122,8 @@ Init ==
     /\ delivered = [t \in Triggers |-> FALSE]
     /\ exitOk = [t \in Triggers |-> FALSE]
     /\ failures = 0
+    /\ scope = [t \in Triggers |-> "none"]
+    /\ swept = [t \in Triggers |-> FALSE]
 
 SetStatus(t, to) ==
     /\ <<status[t], to>> \in SyncTransitions
@@ -108,23 +133,25 @@ Go(t, next) == pc' = [pc EXCEPT ![t] = next]
 
 \* A call fails: the engine stops where it is and records the failure.
 Fail(t) ==
-    /\ pc[t] \in {"fetch", "persist", "passwords", "counts", "complete"}
+    /\ pc[t] \in {"fetch", "persist", "passwords", "sweep", "counts", "complete"}
     /\ failures < MaxFailures
     /\ failures' = failures + 1
     /\ Go(t, "markFailed")
-    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, scope, swept>>
 
 \* create_sync_run: the row exists, `running`.
 Start(t) ==
     /\ pc[t] = "idle"
     /\ status' = [status EXCEPT ![t] = "running"]
     /\ Go(t, "fetch")
-    /\ UNCHANGED <<done, links, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<done, links, counts, changes, result, delivered, exitOk, failures, scope, swept>>
 
+\* The payload arrives, holding the collection whole or in part.
 Fetch(t) ==
     /\ pc[t] = "fetch"
+    /\ \E sc \in SnapshotScopes : scope' = [scope EXCEPT ![t] = sc]
     /\ Go(t, "persist")
-    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures, swept>>
 
 \* One entity phase, in PERSIST_ORDER, each change recorded for the webhook.
 \* A self-referencing phase writes its rows with only the links already
@@ -138,31 +165,41 @@ Persist(t) ==
     /\ links' = [links EXCEPT ![t] =
                    IF PersistOrder[done[t] + 1] \in SelfReferencing THEN "held" ELSE @]
     /\ IF done[t] + 1 = Steps THEN Go(t, "passwords") ELSE UNCHANGED pc
-    /\ UNCHANGED <<status, counts, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, counts, result, delivered, exitOk, failures, scope, swept>>
 
 \* Pass two: every row of the type now exists, so the held links can be set.
 PersistLinks(t) ==
     /\ pc[t] = "persist"
     /\ links[t] = "held"
     /\ links' = [links EXCEPT ![t] = "written"]
-    /\ UNCHANGED <<status, pc, done, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, pc, done, counts, changes, result, delivered, exitOk, failures,
+                   scope, swept>>
 
 Passwords(t) ==
     /\ pc[t] = "passwords"
+    /\ Go(t, "sweep")
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures,
+                   scope, swept>>
+
+\* sweep_absences: claim the listed records, then, for a complete snapshot
+\* only, mark the absent ones (RosterAbsenceSweep has the rows).
+Sweep(t) ==
+    /\ pc[t] = "sweep"
+    /\ swept' = [swept EXCEPT ![t] = scope[t] \in MarksAbsences]
     /\ Go(t, "counts")
-    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures, scope>>
 
 WriteCounts(t) ==
     /\ pc[t] = "counts"
     /\ counts' = [counts EXCEPT ![t] = TRUE]
     /\ Go(t, "complete")
-    /\ UNCHANGED <<status, done, links, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, done, links, changes, result, delivered, exitOk, failures, scope, swept>>
 
 Complete(t) ==
     /\ pc[t] = "complete"
     /\ SetStatus(t, "completed")
     /\ Go(t, "read")
-    /\ UNCHANGED <<done, links, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<done, links, counts, changes, result, delivered, exitOk, failures, scope, swept>>
 
 \* Read the settled row back. If THAT fails the run stays completed and the
 \* caller gets the error -- it is never re-marked failed.
@@ -174,7 +211,7 @@ ReadBack(t) ==
           /\ result' = [result EXCEPT ![t] = "err"]
     /\ (result'[t] = "ok") => UNCHANGED failures
     /\ Go(t, "returned")
-    /\ UNCHANGED <<status, done, links, counts, changes, delivered, exitOk>>
+    /\ UNCHANGED <<status, done, links, counts, changes, delivered, exitOk, scope, swept>>
 
 \* Record the failure. If even that write fails, the original error is
 \* returned and the row stays `running` (no sweeper exists for sync_runs).
@@ -190,7 +227,7 @@ MarkFailed(t) ==
           /\ result' = [result EXCEPT ![t] = "err"]
           /\ UNCHANGED status
     /\ Go(t, "returned")
-    /\ UNCHANGED <<done, links, counts, delivered, exitOk>>
+    /\ UNCHANGED <<done, links, counts, delivered, exitOk, scope, swept>>
 
 \* The caller: success, and webhook delivery, only for a completed run.
 Report(t) ==
@@ -199,11 +236,11 @@ Report(t) ==
     /\ delivered' = [delivered EXCEPT ![t] =
                        result[t] = "ok" /\ status[t] = "completed" /\ changes[t] > 0]
     /\ Go(t, "idle")
-    /\ UNCHANGED <<status, done, links, counts, changes, result, failures>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, failures, scope, swept>>
 
 Step(t) ==
-    \/ Fetch(t) \/ Persist(t) \/ PersistLinks(t) \/ Passwords(t) \/ WriteCounts(t)
-    \/ Complete(t) \/ ReadBack(t) \/ MarkFailed(t) \/ Report(t)
+    \/ Fetch(t) \/ Persist(t) \/ PersistLinks(t) \/ Passwords(t) \/ Sweep(t)
+    \/ WriteCounts(t) \/ Complete(t) \/ ReadBack(t) \/ MarkFailed(t) \/ Report(t)
 
 \* Each trigger runs one sync.
 Next ==
@@ -258,6 +295,20 @@ ChangesetMatchesItsRun ==
 \* triggers have run and reported.
 Finished == \A t \in Triggers : status[t] # NoRun /\ pc[t] = "idle"
 OnlyFinishedStops == ~Finished => ENABLED Next
+
+\* Absences are marked only from a snapshot that holds the collection
+\* completely, and only once all of it is persisted: a failed fetch (no
+\* snapshot), a partial one, or a run that failed while persisting marks
+\* nothing.
+OnlyCompleteSnapshotsDelete ==
+    \A t \in Triggers : swept[t] =>
+        /\ scope[t] \in MarksAbsences
+        /\ done[t] = Steps /\ links[t] = "written"
+
+\* A completed run of a complete snapshot did sweep: absences are never
+\* silently skipped.
+CompleteSnapshotsAreSwept ==
+    \A t \in Triggers : (status[t] = "completed" /\ scope[t] \in MarksAbsences) => swept[t]
 
 \* ---- Liveness --------------------------------------------------------------
 

@@ -228,6 +228,7 @@ mod tests {
                 city_of_birth: Some("Springfield".to_string()),
                 public_school_residence_status: None,
             }],
+            snapshot: Default::default(),
         }
     }
 

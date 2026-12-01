@@ -19,6 +19,18 @@ use crate::token::{GoogleTokenSource, StaticTokenProvider, TokenProvider, USER_S
 
 const GOOGLE_ADMIN_API_BASE: &str = "https://admin.googleapis.com";
 
+/// Users per `users.list` page: the most Google returns.
+pub const USERS_PAGE_SIZE: u32 = 500;
+
+/// What a create did. Google answers 409 when the address is already in use
+/// (by a user, one of its aliases, or a group); that is an outcome the sync
+/// resolves for the one user, not an error that stops it.
+#[derive(Debug, Clone)]
+pub enum CreateOutcome {
+    Created(Box<GoogleUser>),
+    AddressTaken,
+}
+
 /// Every Directory API operation [`GoogleAdminClient`] issues, and the retry
 /// budget each runs under. One table, so no call site picks its kind ad hoc
 /// and `formal/tla/GoogleApiBackoff.tla` (`AdminOpKinds`) can check it.
@@ -191,11 +203,18 @@ impl GoogleAdminClient {
     }
 
     /// Create a new Google Workspace user.
-    pub async fn create_user(&self, user: &GoogleUser) -> Result<GoogleUser> {
+    pub async fn create_user(&self, user: &GoogleUser) -> Result<CreateOutcome> {
         let url = self.users_url();
         let op = AdminOp::CreateUser;
-        let resp = self.send(op, || self.http.post(&url).json(user)).await?;
-        Self::parse_json(resp, op.name()).await
+        match self.send(op, || self.http.post(&url).json(user)).await {
+            Ok(resp) => Ok(CreateOutcome::Created(Box::new(
+                Self::parse_json(resp, op.name()).await?,
+            ))),
+            Err(e) if e.status == Some(reqwest::StatusCode::CONFLICT) => {
+                Ok(CreateOutcome::AddressTaken)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Update an existing Google Workspace user by email.
@@ -225,10 +244,10 @@ impl GoogleAdminClient {
         let op = AdminOp::ListUsers;
         let resp = self
             .send(op, || {
-                let mut req = self
-                    .http
-                    .get(&url)
-                    .query(&[("customer", &self.customer_id)]);
+                let mut req = self.http.get(&url).query(&[
+                    ("customer", self.customer_id.as_str()),
+                    ("maxResults", &USERS_PAGE_SIZE.to_string()),
+                ]);
                 if let Some(token) = page_token {
                     req = req.query(&[("pageToken", token)]);
                 }
@@ -236,6 +255,21 @@ impl GoogleAdminClient {
             })
             .await?;
         Self::parse_json(resp, op.name()).await
+    }
+
+    /// Every user account of the customer, following `nextPageToken` to the
+    /// end.
+    pub async fn list_all_users(&self) -> Result<Vec<GoogleUser>> {
+        let mut users = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = self.list_users(page_token.as_deref()).await?;
+            users.extend(page.users.unwrap_or_default());
+            match page.next_page_token {
+                Some(token) if !token.is_empty() => page_token = Some(token),
+                _ => return Ok(users),
+            }
+        }
     }
 
     /// Suspend a Google Workspace user by email.
@@ -316,9 +350,12 @@ mod tests {
             id: None,
             password: Some("temp123".to_string()),
             change_password_at_next_login: Some(true),
+            ..Default::default()
         };
 
-        let result = client.create_user(&user).await.unwrap();
+        let CreateOutcome::Created(result) = client.create_user(&user).await.unwrap() else {
+            panic!("expected a created account");
+        };
         assert_eq!(result.primary_email, "jdoe@school.edu");
         assert_eq!(result.id.as_deref(), Some("new-id-123"));
     }
@@ -482,13 +519,18 @@ mod tests {
         assert_eq!(result.org_unit_id.as_deref(), Some("ou-new"));
     }
 
+    /// Regression: a 409 was an error, and the sync stopped on it.
     #[tokio::test]
-    async fn create_user_conflict_error() {
+    async fn create_user_conflict_is_an_outcome_not_an_error() {
         let (server, client) = setup().await;
 
         Mock::given(method("POST"))
             .and(path("/admin/directory/v1/users"))
-            .respond_with(ResponseTemplate::new(409).set_body_string("Entity already exists"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": {"code": 409, "message": "Entity already exists.",
+                          "errors": [{"domain": "global", "reason": "duplicate",
+                                      "message": "Entity already exists."}]}
+            })))
             .mount(&server)
             .await;
 
@@ -498,16 +540,46 @@ mod tests {
                 given_name: "Existing".to_string(),
                 family_name: "User".to_string(),
             },
-            suspended: None,
-            org_unit_path: None,
-            id: None,
-            password: None,
-            change_password_at_next_login: None,
+            ..Default::default()
         };
 
-        let result = client.create_user(&user).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("409"));
+        let result = client.create_user(&user).await.unwrap();
+        assert!(matches!(result, CreateOutcome::AddressTaken), "{result:?}");
+        // A write is never retried, a 409 included.
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_all_users_follows_every_page() {
+        let (server, client) = setup().await;
+        let page = |emails: &[&str], next: Option<&str>| {
+            let users: Vec<_> = emails
+                .iter()
+                .map(|e| serde_json::json!({"primaryEmail": e, "name": {"givenName": "A", "familyName": "B"}}))
+                .collect();
+            let mut body = serde_json::json!({ "users": users });
+            if let Some(token) = next {
+                body["nextPageToken"] = serde_json::json!(token);
+            }
+            ResponseTemplate::new(200).set_body_json(body)
+        };
+        Mock::given(method("GET"))
+            .and(path("/admin/directory/v1/users"))
+            .and(query_param("maxResults", "500"))
+            .and(query_param("pageToken", "p2"))
+            .respond_with(page(&["c@school.edu"], None))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/admin/directory/v1/users"))
+            .and(query_param("customer", "C12345"))
+            .respond_with(page(&["a@school.edu", "b@school.edu"], Some("p2")))
+            .mount(&server)
+            .await;
+
+        let all = client.list_all_users().await.unwrap();
+        let emails: Vec<_> = all.iter().map(|u| u.primary_email.as_str()).collect();
+        assert_eq!(emails, ["a@school.edu", "b@school.edu", "c@school.edu"]);
     }
 
     #[tokio::test]
@@ -535,9 +607,7 @@ mod tests {
             },
             suspended: None,
             org_unit_path: Some("/Students/HS/10".to_string()),
-            id: None,
-            password: None,
-            change_password_at_next_login: None,
+            ..Default::default()
         };
 
         let result = client.update_user("jdoe@school.edu", &user).await.unwrap();
@@ -653,11 +723,7 @@ mod tests {
                 given_name: "A".to_string(),
                 family_name: "B".to_string(),
             },
-            suspended: None,
-            org_unit_path: None,
-            id: None,
-            password: None,
-            change_password_at_next_login: None,
+            ..Default::default()
         };
 
         assert!(client.create_user(&user).await.is_err());

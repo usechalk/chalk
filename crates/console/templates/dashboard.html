@@ -44,6 +44,9 @@
                 <tr><td><strong>Courses Synced</strong></td><td>{{ sync.courses_synced }}</td></tr>
                 <tr><td><strong>Classes Synced</strong></td><td>{{ sync.classes_synced }}</td></tr>
                 <tr><td><strong>Enrollments Synced</strong></td><td>{{ sync.enrollments_synced }}</td></tr>
+                {% if !sync.warning.is_empty() %}
+                <tr><td><strong>Warning</strong></td><td>{{ sync.warning }}</td></tr>
+                {% endif %}
             </tbody>
         </table>
     </article>

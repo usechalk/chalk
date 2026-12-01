@@ -1331,3 +1331,184 @@ async fn parity_devices_sqlite_vs_postgres() {
 
     assert_eq!(sqlite_result, pg_result);
 }
+
+/// A Google sync conflict, with its reason, and its resolution: both drivers
+/// store and clear `status_reason` the same way.
+async fn exercise_google_sync_state(
+    repo: Arc<dyn ChalkRepository>,
+) -> Vec<chalk_core::models::google_sync::GoogleSyncUserState> {
+    use chalk_core::models::google_sync::{GoogleSyncStatus, GoogleSyncUserState};
+    repo.upsert_org(&sample_org()).await.unwrap();
+    repo.upsert_user(&sample_user()).await.unwrap();
+    let at = fixed_ts();
+    let conflict = GoogleSyncUserState {
+        user_sourced_id: "u-1".into(),
+        google_id: None,
+        google_email: Some("aanderson@example.com".into()),
+        google_ou: None,
+        field_hash: "h1".into(),
+        sync_status: GoogleSyncStatus::Conflict,
+        status_reason: Some("held by an existing account".into()),
+        last_synced_at: None,
+        created_at: at,
+        updated_at: at,
+    };
+    repo.upsert_sync_state(&conflict).await.unwrap();
+    let mut seen = vec![repo.get_sync_state("u-1").await.unwrap().unwrap()];
+    repo.upsert_sync_state(&GoogleSyncUserState {
+        google_id: Some("g-1".into()),
+        sync_status: GoogleSyncStatus::Synced,
+        status_reason: None,
+        last_synced_at: Some(at),
+        ..conflict
+    })
+    .await
+    .unwrap();
+    seen.extend(repo.list_sync_states().await.unwrap());
+    seen
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run with `cargo test -- --ignored`"]
+async fn parity_google_sync_state_sqlite_vs_postgres() {
+    let sqlite_repo: Arc<dyn ChalkRepository> =
+        match DatabasePool::new_sqlite_memory().await.unwrap() {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            _ => unreachable!(),
+        };
+    let container = Postgres::default().start().await.expect("pg container");
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pg_pool = DatabasePool::new_postgres(&url, "parity")
+        .await
+        .expect("pg pool");
+    pg_pool
+        .run_migrations_postgres("parity")
+        .await
+        .expect("pg migrations");
+    let pg_repo: Arc<dyn ChalkRepository> = match pg_pool {
+        DatabasePool::Postgres(p) => Arc::new(PostgresRepository::new(p, "parity".into())),
+        _ => unreachable!(),
+    };
+
+    let sqlite_seen = exercise_google_sync_state(sqlite_repo).await;
+    let pg_seen = exercise_google_sync_state(pg_repo).await;
+    assert_eq!(
+        sqlite_seen[0].status_reason.as_deref(),
+        Some("held by an existing account")
+    );
+    assert_eq!(sqlite_seen[1].status_reason, None);
+    assert_eq!(sqlite_seen, pg_seen);
+}
+
+/// Absence marking (`RosterAbsenceSweep.tla`): claims, the locked sweep's
+/// read (Postgres: `FOR UPDATE OF t` over a LEFT JOIN), the guard, the
+/// marking update (`ANY($4)` vs SQLite's chunked `IN`) and the run warning.
+/// Returns each user's status after every step, plus each sweep.
+async fn exercise_absences(
+    repo: Arc<dyn ChalkRepository>,
+) -> (
+    Vec<Vec<(String, Status)>>,
+    Vec<chalk_core::models::sync::AbsenceSweep>,
+    Option<String>,
+) {
+    use chalk_core::models::sync::AbsenceRequest;
+    use chalk_core::webhooks::models::EntityType;
+    use std::collections::HashSet;
+
+    repo.upsert_org(&sample_org()).await.unwrap();
+    let ids = ["mine", "kept", "unclaimed", "theirs", "gone"];
+    for id in ids {
+        let mut user = sample_user();
+        user.sourced_id = id.into();
+        user.username = id.into();
+        if id == "gone" {
+            user.status = Status::ToBeDeleted;
+        }
+        repo.upsert_user(&user).await.unwrap();
+    }
+    repo.claim_roster_records(&EntityType::User, "sis", &["mine", "kept", "kept"])
+        .await
+        .unwrap();
+    repo.claim_roster_records(&EntityType::User, "csv", &["theirs"])
+        .await
+        .unwrap();
+
+    let statuses = || async {
+        let mut out = Vec::new();
+        for id in ids {
+            let status = repo.get_user(id).await.unwrap().unwrap().status;
+            out.push((id.to_string(), status));
+        }
+        out
+    };
+    let listed: HashSet<String> = ["kept".to_string()].into();
+    let request = |apply: bool, fraction: f64| AbsenceRequest {
+        collection: EntityType::User,
+        source: "sis",
+        listed: &listed,
+        kept_active: 1,
+        max_deletion_fraction: fraction,
+        apply,
+        now: Utc::now(),
+    };
+    let mut seen = Vec::new();
+    let mut sweeps = Vec::new();
+    // Refused (2 of 3 > 20%), planned, then applied.
+    sweeps.push(repo.mark_absent_records(&request(true, 0.2)).await.unwrap());
+    seen.push(statuses().await);
+    sweeps.push(
+        repo.mark_absent_records(&request(false, 1.0))
+            .await
+            .unwrap(),
+    );
+    seen.push(statuses().await);
+    sweeps.push(repo.mark_absent_records(&request(true, 1.0)).await.unwrap());
+    seen.push(statuses().await);
+
+    let run = repo.create_sync_run("sis").await.unwrap();
+    repo.set_sync_warning(run.id, "held back").await.unwrap();
+    let warning = repo.get_sync_run(run.id).await.unwrap().unwrap().warning;
+    (seen, sweeps, warning)
+}
+
+#[tokio::test]
+#[ignore = "requires Docker; run with `cargo test -- --ignored`"]
+async fn parity_absence_sweep_sqlite_vs_postgres() {
+    let sqlite_repo: Arc<dyn ChalkRepository> =
+        match DatabasePool::new_sqlite_memory().await.unwrap() {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            _ => unreachable!(),
+        };
+    let container = Postgres::default().start().await.expect("pg container");
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pg_pool = DatabasePool::new_postgres(&url, "parity_absence")
+        .await
+        .expect("pg pool");
+    pg_pool
+        .run_migrations_postgres("parity_absence")
+        .await
+        .expect("pg migrations");
+    let pg_repo: Arc<dyn ChalkRepository> = match pg_pool {
+        DatabasePool::Postgres(p) => Arc::new(PostgresRepository::new(p, "parity_absence".into())),
+        _ => unreachable!(),
+    };
+
+    let sqlite = exercise_absences(sqlite_repo).await;
+    let pg = exercise_absences(pg_repo).await;
+
+    let (seen, sweeps, warning) = &sqlite;
+    assert!(sweeps[0].refused && sweeps[0].marked == 0);
+    assert_eq!((sweeps[1].absent, sweeps[1].marked), (2, 0));
+    assert_eq!((sweeps[2].absent, sweeps[2].marked), (2, 2));
+    assert_eq!(seen[0], seen[1], "refusing and planning write nothing");
+    let marked: Vec<&str> = seen[2]
+        .iter()
+        .filter(|(id, s)| *s == Status::ToBeDeleted && id != "gone")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    assert_eq!(marked, vec!["mine", "unclaimed"]);
+    assert_eq!(warning.as_deref(), Some("held back"));
+    assert_eq!(sqlite, pg);
+}

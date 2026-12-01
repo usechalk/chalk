@@ -272,6 +272,7 @@ async fn google_sync_state_keeps_its_first_sync_time() {
         google_ou: None,
         field_hash: "a".into(),
         sync_status: GoogleSyncStatus::Synced,
+        status_reason: None,
         last_synced_at: Some(first),
         created_at: first,
         updated_at: first,

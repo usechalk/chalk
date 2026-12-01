@@ -10,7 +10,8 @@ use tracing::info;
 
 use super::common;
 
-/// Run the `ad-sync` command: sync roster data to Active Directory.
+/// Run the `ad-sync` command: sync roster data to the directory
+/// (`[ad_sync] directory`: Active Directory or OpenLDAP).
 pub async fn run(
     config_path: &str,
     dry_run: bool,
@@ -54,8 +55,7 @@ pub async fn run(
         full, export_passwords, "Starting AD sync"
     );
 
-    let client = chalk_ad_sync::client::AdClient::new(&config.ad_sync.connection)
-        .with_schema(config.ad_sync.options.schema);
+    let client = chalk_ad_sync::client::AdClient::for_sync(&config.ad_sync);
     let engine =
         chalk_ad_sync::sync::AdSyncEngine::new(repo.clone(), client, config.ad_sync.clone());
 
@@ -75,8 +75,9 @@ pub async fn run(
     println!("  Users skipped:  {}", summary.users_skipped);
     println!("  Errors:         {}", summary.errors);
 
+    // Errors, and notes that are not errors (a groupOfNames' last member kept).
     if let Some(ref details) = summary.error_details {
-        println!("  Error details:");
+        println!("  Details:");
         for line in details.lines() {
             println!("    {}", line);
         }
@@ -84,7 +85,7 @@ pub async fn run(
 
     if effective_dry_run {
         println!();
-        println!("This was a dry run. No changes were made to Active Directory.");
+        println!("This was a dry run. No changes were made to the directory.");
         println!("Run `chalk ad-sync` without --dry-run to apply changes.");
     }
 
@@ -165,12 +166,12 @@ async fn show_status(repo: &SqliteRepository) -> anyhow::Result<()> {
 
 async fn test_ldap_connection(config: &ChalkConfig) -> anyhow::Result<()> {
     println!(
-        "Testing LDAP connection to {}...",
-        config.ad_sync.connection.server
+        "Testing LDAP connection to {} ({})...",
+        config.ad_sync.connection.server,
+        config.ad_sync.directory().as_str()
     );
 
-    let client = chalk_ad_sync::client::AdClient::new(&config.ad_sync.connection)
-        .with_schema(config.ad_sync.options.schema);
+    let client = chalk_ad_sync::client::AdClient::for_sync(&config.ad_sync);
     match client.test_connection().await {
         Ok(()) => {
             println!("LDAP connection successful!");

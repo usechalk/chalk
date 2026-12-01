@@ -6,7 +6,7 @@
 //! models the allocation; its `BaseExamples` table is checked against
 //! [`username_base`] below.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// The longest local part (before the `@`) Google accepts for a username.
 pub const MAX_LOCAL_PART_LEN: usize = 64;
@@ -96,12 +96,15 @@ fn local_part(base: &str, suffix: Option<u32>) -> String {
 /// Hands out usernames that are unique, case-insensitively, against a set of
 /// addresses already in use and against everything it has handed out.
 ///
-/// A set rather than a scan of a slice per candidate: provisioning a whole
-/// district at once allocates tens of thousands of names.
+/// A map rather than a scan of a slice per candidate: provisioning a whole
+/// district at once allocates tens of thousands of names. It counts the
+/// holders of each address, so one holder letting it go
+/// ([`allocate_for`](Self::allocate_for)) leaves it taken while another
+/// still holds it.
 #[derive(Debug, Clone)]
 pub struct UsernameAllocator {
     domain: String,
-    taken: HashSet<String>,
+    taken: HashMap<String, usize>,
 }
 
 impl UsernameAllocator {
@@ -111,17 +114,18 @@ impl UsernameAllocator {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        let mut taken = HashMap::new();
+        for e in existing {
+            *taken.entry(e.as_ref().to_lowercase()).or_insert(0) += 1;
+        }
         Self {
             domain: domain.to_string(),
-            taken: existing
-                .into_iter()
-                .map(|e| e.as_ref().to_lowercase())
-                .collect(),
+            taken,
         }
     }
 
     fn is_taken(&self, email: &str) -> bool {
-        self.taken.contains(&email.to_lowercase())
+        self.taken.contains_key(&email.to_lowercase())
     }
 
     /// Allocate the first free address for this person, in the order
@@ -132,11 +136,35 @@ impl UsernameAllocator {
         loop {
             let candidate = format!("{}@{}", local_part(&base, suffix), self.domain);
             if !self.is_taken(&candidate) {
-                self.taken.insert(candidate.to_lowercase());
+                self.taken.insert(candidate.to_lowercase(), 1);
                 return candidate;
             }
             suffix = Some(suffix.map_or(FIRST_COLLISION_SUFFIX, |n| n + 1));
         }
+    }
+
+    /// [`allocate`](Self::allocate) for a person who already holds `own`:
+    /// the address an earlier create planned for them and could not use
+    /// (a conflict). They let it go first, so with the same name they get it
+    /// back, and are never moved past an address Google holds (`jdoe@` to
+    /// `jdoe2@`) by their own reservation. It stays taken while anyone else
+    /// Chalk knows still holds it.
+    pub fn allocate_for(
+        &mut self,
+        given_name: &str,
+        family_name: &str,
+        own: Option<&str>,
+    ) -> String {
+        if let Some(own) = own {
+            let key = own.to_lowercase();
+            if let Some(holders) = self.taken.get_mut(&key) {
+                *holders -= 1;
+                if *holders == 0 {
+                    self.taken.remove(&key);
+                }
+            }
+        }
+        self.allocate(given_name, family_name)
     }
 }
 
@@ -299,6 +327,42 @@ mod tests {
                 "jdoe5@school.edu"
             ]
         );
+    }
+
+    /// A retried create keeps its planned address: it used to be counted as
+    /// taken by the person themself, which would have moved them on to
+    /// `jdoe2@` past the account that holds `jdoe@`.
+    #[test]
+    fn a_retry_gets_its_own_address_back_and_no_one_else_does() {
+        let mut alloc =
+            UsernameAllocator::new("school.edu", ["JDoe@school.edu", "jsmith@school.edu"]);
+        assert_eq!(
+            alloc.allocate_for("John", "Doe", Some("JDoe@school.edu")),
+            "jdoe@school.edu"
+        );
+        assert_eq!(alloc.allocate("Jane", "Doe"), "jdoe2@school.edu");
+        // A name change since: the old address is let go, the new base used.
+        let mut alloc = UsernameAllocator::new("school.edu", ["jdoe@school.edu"]);
+        assert_eq!(
+            alloc.allocate_for("Jim", "Smith", Some("jdoe@school.edu")),
+            "jsmith@school.edu"
+        );
+        assert_eq!(alloc.allocate("Jo", "Doe"), "jdoe@school.edu");
+        // A held jdoe2@ comes back as jdoe@ once jdoe@ is no longer Chalk's.
+        let mut alloc = UsernameAllocator::new("school.edu", ["jdoe2@school.edu"]);
+        assert_eq!(
+            alloc.allocate_for("John", "Doe", Some("jdoe2@school.edu")),
+            "jdoe@school.edu"
+        );
+        // An address another user's record also holds (Chalk adopted the
+        // account for them) is not let go: the retry plans the next one.
+        let mut alloc =
+            UsernameAllocator::new("school.edu", ["jdoe@school.edu", "JDoe@school.edu"]);
+        assert_eq!(
+            alloc.allocate_for("John", "Doe", Some("jdoe@school.edu")),
+            "jdoe2@school.edu"
+        );
+        assert_eq!(alloc.allocate("Jo", "Doe"), "jdoe3@school.edu");
     }
 
     #[test]

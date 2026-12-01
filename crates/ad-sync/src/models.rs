@@ -1,9 +1,11 @@
 //! DTO structs for LDAP operations (not the DB models -- those live in chalk-core).
 
-/// Attributes for an AD user account.
+/// Attributes for a directory user account, whichever the server
+/// (`flavor::DirectoryFlavor` maps them onto its schema).
 #[derive(Debug, Clone)]
 pub struct AdUserAttrs {
     pub dn: String,
+    /// The login name: `sAMAccountName` on AD, `uid` on OpenLDAP.
     pub sam_account_name: String,
     pub upn: Option<String>,
     pub display_name: String,
@@ -11,8 +13,9 @@ pub struct AdUserAttrs {
     pub surname: String,
     pub email: Option<String>,
     pub ou: String,
-    /// userAccountControl flags (e.g. 512 = normal, 514 = disabled).
-    pub user_account_control: u32,
+    /// Whether sign-in is allowed: AD's userAccountControl 512 (514 when
+    /// not), OpenLDAP's pwdAccountLockedTime absent.
+    pub enabled: bool,
 }
 
 /// Attributes for an AD Organizational Unit.
@@ -37,11 +40,11 @@ mod tests {
             surname: "Doe".to_string(),
             email: Some("jdoe@example.com".to_string()),
             ou: "OU=Students,DC=example,DC=com".to_string(),
-            user_account_control: 512,
+            enabled: true,
         };
         let debug = format!("{:?}", attrs);
         assert!(debug.contains("jdoe"));
-        assert!(debug.contains("512"));
+        assert!(debug.contains("enabled: true"));
     }
 
     #[test]
@@ -55,12 +58,12 @@ mod tests {
             surname: "User".to_string(),
             email: None,
             ou: "OU=Users,DC=test,DC=com".to_string(),
-            user_account_control: 514,
+            enabled: false,
         };
         let cloned = attrs.clone();
         assert_eq!(cloned.dn, attrs.dn);
         assert_eq!(cloned.sam_account_name, attrs.sam_account_name);
-        assert_eq!(cloned.user_account_control, attrs.user_account_control);
+        assert_eq!(cloned.enabled, attrs.enabled);
     }
 
     #[test]

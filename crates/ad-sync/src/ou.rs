@@ -1,4 +1,5 @@
-//! Organizational Unit path resolution for Active Directory.
+//! Organizational Unit paths and DN handling, the same on Active Directory
+//! and OpenLDAP (a user's RDN is `flavor::DirectoryFlavor::user_dn`).
 
 /// Escape special characters in an LDAP DN component value.
 ///
@@ -166,29 +167,6 @@ pub fn template_to_dn(ou_path: &str, base_dn: &str) -> String {
     format!("{},{}", ou_components.join(","), base_dn)
 }
 
-/// Build a user's full DN from their common name and OU DN.
-///
-/// The CN value is DN-escaped to handle special characters in names.
-pub fn user_dn(cn: &str, ou_dn: &str) -> String {
-    format!("CN={},{ou_dn}", escape_dn_value(cn))
-}
-
-/// Build a user's full DN, choosing the RDN attribute based on directory
-/// schema. AD conventionally uses `CN=<display name>`; OpenLDAP/inetOrgPerson
-/// uses `uid=<login>`.
-pub fn user_dn_for(
-    schema: chalk_core::config::AdSchemaFlavor,
-    uid: &str,
-    cn: &str,
-    ou_dn: &str,
-) -> String {
-    use chalk_core::config::AdSchemaFlavor;
-    match schema {
-        AdSchemaFlavor::ActiveDirectory => format!("CN={},{ou_dn}", escape_dn_value(cn)),
-        AdSchemaFlavor::OpenLdap => format!("uid={},{ou_dn}", escape_dn_value(uid)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,26 +218,6 @@ mod tests {
         let dn = template_to_dn("/", "DC=example,DC=com");
         assert_eq!(dn, "DC=example,DC=com");
     }
-
-    #[test]
-    fn user_dn_basic() {
-        let dn = user_dn("John Doe", "OU=Students,DC=example,DC=com");
-        assert_eq!(dn, "CN=John Doe,OU=Students,DC=example,DC=com");
-    }
-
-    #[test]
-    fn user_dn_deep_ou() {
-        let dn = user_dn(
-            "Jane Smith",
-            "OU=09,OU=Lincoln HS,OU=Students,DC=example,DC=com",
-        );
-        assert_eq!(
-            dn,
-            "CN=Jane Smith,OU=09,OU=Lincoln HS,OU=Students,DC=example,DC=com"
-        );
-    }
-
-    // --- DN escaping tests ---
 
     #[test]
     fn escape_dn_value_no_special_chars() {
@@ -407,11 +365,5 @@ mod tests {
     fn template_to_dn_escapes_special_chars() {
         let dn = template_to_dn("/Students/Lincoln, HS", "DC=example,DC=com");
         assert_eq!(dn, "OU=Lincoln\\, HS,OU=Students,DC=example,DC=com");
-    }
-
-    #[test]
-    fn user_dn_escapes_cn_with_comma() {
-        let dn = user_dn("Doe, John Jr.", "OU=Students,DC=example,DC=com");
-        assert_eq!(dn, "CN=Doe\\, John Jr.,OU=Students,DC=example,DC=com");
     }
 }

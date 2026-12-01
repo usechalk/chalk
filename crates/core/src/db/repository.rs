@@ -1,8 +1,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::error::Result;
-use crate::webhooks::models::{DeliveryOutcome, DeliveryStatus, WebhookDelivery, WebhookEndpoint};
+use crate::error::{ChalkError, Result};
+use crate::webhooks::models::{
+    DeliveryOutcome, DeliveryStatus, EntityType, WebhookDelivery, WebhookEndpoint,
+};
 
 use crate::models::{
     academic_session::AcademicSession,
@@ -18,7 +20,7 @@ use crate::models::{
     idp::{AuthLogEntry, IdpSession, PicturePassword, QrBadge},
     org::Org,
     sso::{OidcAuthorizationCode, PortalSession, SsoPartner},
-    sync::{SyncRun, SyncStatus, UserCounts, UserFilter},
+    sync::{AbsenceRequest, AbsenceSweep, SyncRun, SyncStatus, UserCounts, UserFilter},
     user::User,
 };
 
@@ -102,6 +104,46 @@ pub trait SyncRepository: Send + Sync {
     ) -> Result<()>;
     async fn get_sync_run(&self, id: i64) -> Result<Option<SyncRun>>;
     async fn get_latest_sync_run(&self, provider: &str) -> Result<Option<SyncRun>>;
+
+    // Absence marking (`formal/tla/RosterAbsenceSweep.tla`). The SQL drivers
+    // implement all three; the defaults refuse, for the test doubles that
+    // never sync a roster (the `MockRepo`s that test user provisioning), so
+    // a double that did would fail loudly rather than mark nothing.
+
+    /// Put `warning` on a run: a run that completed but held something
+    /// back ([`AbsenceSweep::warning`]).
+    async fn set_sync_warning(&self, id: i64, warning: &str) -> Result<()> {
+        let _ = (id, warning);
+        Err(absence_unsupported("set_sync_warning"))
+    }
+
+    /// Record `source` (a sync run's provider) as the feed that last wrote
+    /// these records of `collection`, in one transaction. A claimed record
+    /// is swept only by its own feed's complete snapshots.
+    async fn claim_roster_records(
+        &self,
+        collection: &EntityType,
+        source: &str,
+        sourced_ids: &[&str],
+    ) -> Result<()> {
+        let _ = (collection, source, sourced_ids);
+        Err(absence_unsupported("claim_roster_records"))
+    }
+
+    /// One collection's absence sweep, atomically: read the collection's
+    /// active rows that `request.source` claimed (or that no feed has, per
+    /// [`SWEEPS_UNCLAIMED`](crate::models::sync::SWEEPS_UNCLAIMED)) under a
+    /// lock, plan them against the guard ([`AbsenceSweep::plan`]) and, unless
+    /// it refused or `request.apply` is false, mark the ones the snapshot
+    /// does not list `tobedeleted` with `dateLastModified = request.now`.
+    async fn mark_absent_records(&self, request: &AbsenceRequest<'_>) -> Result<AbsenceSweep> {
+        let _ = request;
+        Err(absence_unsupported("mark_absent_records"))
+    }
+}
+
+fn absence_unsupported(op: &str) -> ChalkError {
+    ChalkError::Sync(format!("this repository does not implement {op}"))
 }
 
 #[async_trait]
@@ -2114,7 +2156,7 @@ impl ContentionShape {
 /// drivers implement it. `RepositoryAtomicity.tla` model-checks the shapes
 /// under each strategy, and the conformance test reads each driver's method
 /// body to confirm it really is implemented this way.
-pub const ATOMIC_OPERATIONS: [(&str, AtomicStrategy, ContentionShape); 18] = [
+pub const ATOMIC_OPERATIONS: [(&str, AtomicStrategy, ContentionShape); 19] = [
     (
         "create_ticket",
         AtomicStrategy::WriteFirst,
@@ -2172,6 +2214,11 @@ pub const ATOMIC_OPERATIONS: [(&str, AtomicStrategy, ContentionShape); 18] = [
     ),
     (
         "claim_for_commit",
+        AtomicStrategy::LockedRead,
+        ContentionShape::Guard,
+    ),
+    (
+        "mark_absent_records",
         AtomicStrategy::LockedRead,
         ContentionShape::Guard,
     ),

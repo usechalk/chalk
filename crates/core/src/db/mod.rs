@@ -46,6 +46,38 @@ pub(crate) fn dyn_query<'a, DB: sqlx::Database>(
     sqlx::query(AssertSqlSafe(sql))
 }
 
+/// The table holding a roster collection's rows: what an absence sweep reads
+/// and marks. A fixed mapping, so the name spliced into the SQL is never
+/// caller input.
+pub(crate) fn roster_table(collection: &crate::webhooks::models::EntityType) -> &'static str {
+    use crate::webhooks::models::EntityType as E;
+    match collection {
+        E::Org => "orgs",
+        E::AcademicSession => "academic_sessions",
+        E::User => "users",
+        E::Course => "courses",
+        E::Class => "classes",
+        E::Enrollment => "enrollments",
+        E::Demographics => "demographics",
+    }
+}
+
+/// The owner condition of an absence sweep's read (`s` is the row's
+/// `roster_record_sources` entry, if any): rows the source claimed, and,
+/// per [`SWEEPS_UNCLAIMED`](crate::models::sync::SWEEPS_UNCLAIMED), rows no
+/// feed has. `source` is the driver's placeholder for the source's bind.
+pub(crate) fn sweep_owner_condition(source: &str) -> String {
+    if crate::models::sync::SWEEPS_UNCLAIMED {
+        format!("(s.source IS NULL OR s.source = {source})")
+    } else {
+        format!("s.source = {source}")
+    }
+}
+
+/// How many sourcedIds one SQLite marking statement names, well under its
+/// bind-parameter limit.
+pub(crate) const MARK_CHUNK: usize = 500;
+
 /// Escape the `LIKE`/`ILIKE` metacharacters so a user typing `100%` searches
 /// for the literal string. Paired with `ESCAPE '\'` at every use site, in both
 /// drivers.
@@ -297,6 +329,14 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
         "053_console_totp_last_step",
         include_str!("../../../../migrations/postgres/053_console_totp_last_step.sql"),
     ),
+    (
+        "054_roster_absence",
+        include_str!("../../../../migrations/postgres/054_roster_absence.sql"),
+    ),
+    (
+        "055_google_sync_conflicts",
+        include_str!("../../../../migrations/postgres/055_google_sync_conflicts.sql"),
+    ),
 ];
 
 /// Every SQLite migration, in apply order, paired with its filename for test
@@ -523,6 +563,14 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (
         "053_console_totp_last_step.sql",
         include_str!("../../../../migrations/sqlite/053_console_totp_last_step.sql"),
+    ),
+    (
+        "054_roster_absence.sql",
+        include_str!("../../../../migrations/sqlite/054_roster_absence.sql"),
+    ),
+    (
+        "055_google_sync_conflicts.sql",
+        include_str!("../../../../migrations/sqlite/055_google_sync_conflicts.sql"),
     ),
 ];
 

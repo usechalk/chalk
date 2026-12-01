@@ -7,7 +7,11 @@
 (* `wire` readers in common.rs that accept both a bare sourcedId and a     *)
 (* OneRoster 1.1 GUIDRef for every reference, and both JSON booleans and   *)
 (* "true"/"false" strings), crates/core/src/connectors/*/mapper.rs (the    *)
-(* PowerSchool, Infinite Campus and Skyward RosterNormalizers).            *)
+(* PowerSchool, Infinite Campus and Skyward RosterNormalizers). The        *)
+(* `wire` writer Chalk's own OneRoster API serves with is a sender here:   *)
+(* its shapes (WritesRefForms, WritesBoolForms) are among those an SIS     *)
+(* sends, so another Chalk reading this one decodes in either format. The  *)
+(* writer's per-field tables are modelled in OneRosterApiQuery.           *)
 (*                                                                         *)
 (* Abstractions: a roster is a set of raw user sourcedIds, each with a     *)
 (* status and a kind (a student, a nameless user, or a teacher whose       *)
@@ -52,6 +56,10 @@ Providers == {"powerschool", "infinite_campus", "skyward"}
 Statuses == {"active", "tobedeleted"}
 \* Providers whose normalizer drops users with neither given nor family name.
 DropsNamelessUsers == {"skyward"}
+\* A dropped user, and what references it, is withheld rather than gone: the
+\* absence sweep counts it as listed (SnapshotScope::withhold), so nobody is
+\* marked tobedeleted for failing to map (RosterAbsenceSweep).
+WithheldCountAsListed == TRUE
 \* Providers whose id rule is the identifier sanitizer rather than trim.
 SanitizesIds == {"infinite_campus"}
 \* Providers that give a teacher without an identifier its sourcedId.
@@ -65,6 +73,10 @@ DecodesRoles == {"administrator", "aide", "guardian", "parent", "proctor",
 \* Shapes a real SIS sends: OneRoster 1.1 JSON, and Chalk's own export.
 SentRefForms == {"id", "guidRef"}
 SentBoolForms == {"bool", "string"}
+\* What Chalk's own OneRoster API writes (wire::write), per format: the
+\* OneRoster 1.1 binding, or the 1.47 shape kept for `legacy_format`.
+WritesRefForms == [standard |-> "guidRef", legacy |-> "id"]
+WritesBoolForms == [standard |-> "string", legacy |-> "bool"]
 \* Every user role OneRoster 1.1 defines; a roster may name any of them.
 SentRoles == {"administrator", "aide", "guardian", "parent", "proctor",
               "relative", "student", "teacher"}
@@ -92,6 +104,12 @@ SampleIds == DOMAIN TrimRule
 
 ASSUME RawUsers \subseteq SampleIds /\ DOMAIN SanitizeRule = SampleIds
 
+\* Chalk's output, in either format, is one of the payloads Init sends, so
+\* StandardPayloadDecodes covers a Chalk syncing from another Chalk.
+ASSUME \A f \in DOMAIN WritesRefForms :
+           /\ WritesRefForms[f] \in SentRefForms
+           /\ WritesBoolForms[f] \in SentBoolForms
+
 NormId(p, r) == IF p \in SanitizesIds THEN SanitizeRule[r] ELSE TrimRule[r]
 Trimmed(r) == TrimRule[r]
 
@@ -107,10 +125,12 @@ VARIABLES
     outUsers,   \* normalized ids of the users the mapper kept
     outStatus,  \* [outUsers -> Statuses]
     outIdent,   \* [outUsers -> Idents]
-    outDeps     \* normalized ids the surviving dependents reference
+    outDeps,    \* normalized ids the surviving dependents reference
+    outWithheld,     \* normalized ids of the users the mapper withheld
+    outWithheldDeps  \* ... and of the users the withheld dependents reference
 
 vars == <<provider, users, status, kind, deps, refForm, boolForm,
-          outcome, outUsers, outStatus, outIdent, outDeps>>
+          outcome, outUsers, outStatus, outIdent, outDeps, outWithheld, outWithheldDeps>>
 
 TypeOK ==
     /\ provider \in Providers
@@ -134,6 +154,7 @@ Init ==
     /\ boolForm \in SentBoolForms
     /\ outcome = "pending"
     /\ outUsers = {} /\ outStatus = <<>> /\ outIdent = <<>> /\ outDeps = {}
+    /\ outWithheld = {} /\ outWithheldDeps = {}
 
 Dropped(p) == {r \in users : p \in DropsNamelessUsers /\ kind[r] = "nameless"}
 Kept(p) == users \ Dropped(p)
@@ -159,10 +180,12 @@ Decodes ==
 Map ==
     /\ outcome = "pending"
     /\ IF ~Decodes THEN /\ outcome' = "decodeError"
-                        /\ UNCHANGED <<outUsers, outStatus, outIdent, outDeps>>
+                        /\ UNCHANGED <<outUsers, outStatus, outIdent, outDeps, outWithheld,
+                                       outWithheldDeps>>
        ELSE IF Collides(provider) THEN
             /\ outcome' = "refused"
-            /\ UNCHANGED <<outUsers, outStatus, outIdent, outDeps>>
+            /\ UNCHANGED <<outUsers, outStatus, outIdent, outDeps, outWithheld,
+                           outWithheldDeps>>
        ELSE
             /\ outcome' = "ok"
             /\ outUsers' = {NormId(provider, r) : r \in Kept(provider)}
@@ -171,8 +194,11 @@ Map ==
             /\ outIdent' = [n \in outUsers' |->
                    MappedIdent(provider,
                                CHOOSE r \in Kept(provider) : NormId(provider, r) = n)]
-            \* without_users: dependents of dropped users go with them.
+            \* without_users: dependents of dropped users go with them,
+            \* withheld along with the users.
             /\ outDeps' = {NormId(provider, d) : d \in deps \ Dropped(provider)}
+            /\ outWithheld' = {NormId(provider, r) : r \in Dropped(provider)}
+            /\ outWithheldDeps' = {NormId(provider, d) : d \in deps \cap Dropped(provider)}
     /\ UNCHANGED <<provider, users, status, kind, deps, refForm, boolForm>>
 
 Done == outcome # "pending" /\ UNCHANGED vars
@@ -210,6 +236,15 @@ TeacherHasIdentifier ==
     outcome = "ok" /\ provider \in TeacherIdentifierFallback =>
         \A r \in Kept(provider) :
             IsTeacher(kind[r]) => outIdent[NormId(provider, r)] = "set"
+
+\* Every user and dependent the source sent is listed for the absence sweep,
+\* kept or withheld: dropping a record never makes it look departed.
+ListedUsers == outUsers \cup (IF WithheldCountAsListed THEN outWithheld ELSE {})
+ListedDeps == outDeps \cup (IF WithheldCountAsListed THEN outWithheldDeps ELSE {})
+NothingSentLooksAbsent ==
+    outcome = "ok" =>
+        /\ {NormId(provider, r) : r \in users} \subseteq ListedUsers
+        /\ {NormId(provider, d) : d \in deps} \subseteq ListedDeps
 
 \* Normalizing twice changes nothing (a re-sync of normalized data is stable).
 IdRulesIdempotent ==
