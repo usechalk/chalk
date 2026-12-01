@@ -160,6 +160,7 @@ enum WalkState {
 }
 
 impl WalkState {
+    #[cfg(test)]
     const ALL: [WalkState; 3] = [Self::Resuming, Self::Restarted, Self::Walking];
 
     fn as_str(self) -> &'static str {
@@ -328,6 +329,7 @@ impl DeviceSyncEngine {
                     continue;
                 }
                 Err(e) => {
+                    warn!(run_id, walk = walk.as_str(), error = %e, "device page fetch failed");
                     // Keep the token we failed on so the next run retries this
                     // page rather than the whole fleet.
                     let keep = walk.token_to_keep(page_token.as_ref(), resume_token.as_ref());

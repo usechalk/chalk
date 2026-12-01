@@ -242,7 +242,7 @@ mod tests {
         let local = first.split('@').next().unwrap();
         assert_eq!(local.len(), MAX_LOCAL_PART_LEN);
 
-        let second = generate_username("Bo", &family, "school.edu", &[first.clone()]);
+        let second = generate_username("Bo", &family, "school.edu", std::slice::from_ref(&first));
         let local = second.split('@').next().unwrap();
         assert_eq!(local.len(), MAX_LOCAL_PART_LEN);
         assert!(local.ends_with('2'), "{local}");

@@ -463,6 +463,28 @@ fn alpha_only(pool: bool) -> crate::authz::Principal {
     p
 }
 
+/// Alpha and Beta, so a device can sit at either (the school column is a
+/// foreign key into `orgs`).
+async fn two_schools(f: &Fx) {
+    use chalk_core::db::repository::OrgRepository;
+    for (sid, name) in [("org-a", "Alpha High"), ("org-b", "Beta Middle")] {
+        f.repo
+            .upsert_org(&chalk_core::models::org::Org {
+                sourced_id: sid.into(),
+                status: chalk_core::models::common::Status::Active,
+                date_last_modified: chrono::Utc::now(),
+                metadata: None,
+                name: name.into(),
+                org_type: chalk_core::models::common::OrgType::School,
+                identifier: None,
+                parent: None,
+                children: vec![],
+            })
+            .await
+            .unwrap();
+    }
+}
+
 async fn device_at(f: &Fx, id: &str, school: Option<&str>) {
     let mut a = Asset::new(id);
     a.serial_number = Some(format!("SN-{id}"));
@@ -498,6 +520,7 @@ fn the_target_rule_is_the_school_rule() {
 #[tokio::test]
 async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_check() {
     let f = fixture().await;
+    two_schools(&f).await;
     device_at(&f, "a", Some("org-a")).await;
     let assets = f.state.assets.clone().unwrap();
     let sets = f.state.change_sets.clone().unwrap();
