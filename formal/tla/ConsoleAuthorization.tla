@@ -146,7 +146,8 @@ LivePerms(ro, as) == IF as = NoSet THEN Presets[ro] ELSE CustomSets[as]
 Snap(st, ro, as, si, un) ==
     [status |-> st, perms |-> LivePerms(ro, as), vis |-> Visible(si, un)]
 
-Pcs == {"idle", "read_access", "read_set", "decide", "handler", "denied", "signed_out"}
+Pcs == {"idle", "read_access", "read_set", "decide", "handler", "denied", "signed_out",
+        "unavailable"}
 
 ReqRec == [pc: Pcs, route: RouteTable, setId: SetNames \cup {NoSet}, ro: Roles,
            perms: SUBSET Permissions, vis: SUBSET Everywhere, err: BOOLEAN,
@@ -228,9 +229,8 @@ Start(r, t) ==
 \* statement, so they come from one committed state.
 ReadAccess(r) ==
     /\ req[r].pc = "read_access"
-    /\ \/ \* store error: fail closed
-          req' = [req EXCEPT ![r].pc = "decide", ![r].perms = FailClosedPermissions,
-                             ![r].vis = {}, ![r].err = TRUE]
+    /\ \/ \* store error: the account cannot be verified, so nothing is served
+          req' = [req EXCEPT ![r].pc = "unavailable", ![r].err = TRUE]
        \/ /\ status = "disabled"       \* the session no longer names an active account
           /\ req' = [req EXCEPT ![r].pc = "signed_out"]
        \/ /\ status = "active"
@@ -269,7 +269,7 @@ Decide(r) ==
     /\ UNCHANGED <<status, role, assigned, sites, unscoped, setExists>>
 
 Finish(r) ==
-    /\ req[r].pc \in {"handler", "denied", "signed_out"}
+    /\ req[r].pc \in {"handler", "denied", "signed_out", "unavailable"}
     /\ req' = [req EXCEPT ![r] = Idle]
     /\ UNCHANGED <<status, role, assigned, sites, unscoped, setExists>>
 

@@ -31,6 +31,19 @@ str_enum! {
     with_default
 }
 
+impl DeviceSyncCursorStatus {
+    /// The status persisted after a page is ingested: `running` while Google
+    /// has handed back another page token, `idle` once the walk is complete.
+    /// (`error` is written only by a failure, never by a successful page.)
+    pub fn after_page(has_next_page: bool) -> Self {
+        if has_next_page {
+            Self::Running
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 str_enum! {
     /// What a run was doing.
     pub enum DeviceSyncMode {
@@ -141,10 +154,23 @@ pub struct DeviceSyncRun {
     pub error_message: Option<String>,
 }
 
+impl DeviceSyncRunStatus {
+    /// True for the states a run ends in. A run row moves `running → one of
+    /// these` exactly once and never moves again.
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
+    /// The run-row state machine: only a running run may end.
+    pub fn can_transition_to(&self, to: Self) -> bool {
+        !self.is_terminal() && to.is_terminal()
+    }
+}
+
 impl DeviceSyncRun {
     /// True while the run has not reached a terminal state.
     pub fn is_running(&self) -> bool {
-        self.status == DeviceSyncRunStatus::Running
+        !self.status.is_terminal()
     }
 }
 

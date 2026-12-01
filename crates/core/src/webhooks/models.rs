@@ -137,6 +137,23 @@ pub enum ChangeAction {
     Deleted,
 }
 
+impl ChangeAction {
+    pub const ALL: [ChangeAction; 3] = [
+        ChangeAction::Created,
+        ChangeAction::Updated,
+        ChangeAction::Deleted,
+    ];
+
+    /// The serde spelling, also the second half of a per-entity event type.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Updated => "updated",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
 /// Filters that limit which changes a webhook receives.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WebhookScoping {

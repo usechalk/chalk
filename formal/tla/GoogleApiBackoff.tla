@@ -62,7 +62,7 @@ MaxAttempts(k) == IF k = "read" THEN MaxReadAttempts ELSE MaxWriteAttempts
 Retryable(k)   == IF k = "read" THEN RetryableRead ELSE RetryableWrite
 
 Init ==
-    /\ kind \in {k : <<op, k>> \in AdminOpKinds}
+    /\ kind \in {p[2] : p \in AdminOpKinds}
     /\ phase = "pace"
     /\ attempts = 0
     /\ authRetries = 0
@@ -117,7 +117,11 @@ RetryFlag == unsafeRetry \/ (kind = "write" /\ last \notin PreExecutionRefusals)
 Decide ==
     /\ phase = "decide"
     /\ IF last = "auth_expired"
-          THEN IF authRetries < MaxAuthRetries
+          \* The refresh-and-retry spends an attempt like any other. TLC found
+          \* the trace (write: rate_limited, rate_limited, 401) where the
+          \* code granted it with the budget already spent and sent a 4th
+          \* write; the budget check below is the fix.
+          THEN IF authRetries < MaxAuthRetries /\ attempts < MaxAttempts(kind)
                   THEN /\ authRetries' = authRetries + 1
                        /\ unsafeRetry' = RetryFlag
                        /\ phase' = "pace"
@@ -129,8 +133,9 @@ Decide ==
           THEN GiveUp /\ UNCHANGED unsafeRetry
        ELSE /\ retryIndex' = retryIndex + 1
             /\ unsafeRetry' = RetryFlag
+            /\ overslept' = (overslept \/ retryAfter = "beyond")
             /\ phase' = "pace"
-            /\ UNCHANGED <<result, authRetries, overslept>>
+            /\ UNCHANGED <<result, authRetries>>
     /\ UNCHANGED <<kind, attempts, last, retryAfter, throttles>>
 
 Next == Pace \/ TokenFails \/ Respond \/ Decide

@@ -2798,14 +2798,34 @@ impl WebhookEndpointRepository for PostgresRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn update_webhook_endpoint(&self, endpoint: &WebhookEndpoint) -> Result<bool> {
+        let scoping_json = serde_json::to_value(&endpoint.scoping).unwrap_or(serde_json::json!({}));
+        let result = sqlx::query(
+            "UPDATE webhook_endpoints SET name = $1, url = $2, secret = $3, enabled = $4, mode = $5,
+                security_mode = $6, scoping_json = $7, updated_at = now()
+             WHERE id = $8 AND source = 'database'",
+        )
+        .bind(&endpoint.name)
+        .bind(&endpoint.url)
+        .bind(&endpoint.secret)
+        .bind(endpoint.enabled)
+        .bind(webhook_mode_to_str(&endpoint.mode))
+        .bind(webhook_security_mode_to_str(&endpoint.security_mode))
+        .bind(&scoping_json)
+        .bind(&endpoint.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[async_trait]
 impl WebhookDeliveryRepository for PostgresRepository {
     async fn create_webhook_delivery(&self, delivery: &WebhookDelivery) -> Result<i64> {
         let row = sqlx::query(
-            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
         )
         .bind(&delivery.webhook_endpoint_id)
         .bind(&delivery.event_id)
@@ -2815,11 +2835,56 @@ impl WebhookDeliveryRepository for PostgresRepository {
         .bind(&delivery.response_body)
         .bind(delivery.attempt_count)
         .bind(delivery.next_retry_at)
+        .bind(&delivery.payload)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<i64, _>("id"))
     }
 
+    async fn claim_delivery_attempt(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET next_retry_at = $1, updated_at = now()
+             WHERE id = $2 AND attempt_count = $3 AND status IN ('pending', 'retrying')
+               AND (next_retry_at IS NULL OR next_retry_at <= now())",
+        )
+        .bind(lease_until)
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn record_delivery_outcome(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        outcome: &crate::webhooks::models::DeliveryOutcome,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3,
+                next_retry_at = $4, attempt_count = attempt_count + $5, updated_at = now()
+             WHERE id = $6 AND attempt_count = $7 AND status IN ('pending', 'retrying')",
+        )
+        .bind(delivery_status_to_str(&outcome.status))
+        .bind(outcome.http_status)
+        .bind(&outcome.response_body)
+        .bind(outcome.next_retry_at)
+        .bind(i32::from(outcome.attempted))
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Guarded like `record_delivery_outcome`: a terminal delivery
+    /// (`delivered` / `failed`) is never rewritten.
     async fn update_delivery_status(
         &self,
         id: i64,
@@ -2828,7 +2893,7 @@ impl WebhookDeliveryRepository for PostgresRepository {
         response_body: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3, attempt_count = attempt_count + 1, updated_at = now() WHERE id = $4",
+            "UPDATE webhook_deliveries SET status = $1, http_status = $2, response_body = $3, attempt_count = attempt_count + 1, updated_at = now() WHERE id = $4 AND status IN ('pending', 'retrying')",
         )
         .bind(delivery_status_to_str(&status))
         .bind(http_status)
@@ -3975,7 +4040,7 @@ use crate::models::device_sync::{
     DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
     DeviceSyncResource, DeviceSyncRun, DeviceSyncRunStatus,
 };
-use crate::models::item::{Item, ItemHolding, ItemType, RepairPart};
+use crate::models::item::{Item, ItemHolding, ItemType, RepairPart, StockLevel};
 use crate::models::job::{Job, JobFilter, JobKind, JobStatus, NewJob};
 use crate::models::kb::KbArticle;
 use crate::models::page::{Page, PageRequest};
@@ -6935,11 +7000,42 @@ impl ItemRepository for PostgresRepository {
     }
 
     async fn delete_item(&self, id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = pg_lock_item_stock(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        if stock.issued > 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let result = sqlx::query("DELETE FROM items WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn adjust_item_total(&self, id: &str, quantity_total: i64) -> Result<Option<StockLevel>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = pg_lock_item_stock(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        if quantity_total < stock.issued + stock.consumed {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query("UPDATE items SET quantity_total = $1, updated_at = $2 WHERE id = $3")
+            .bind(quantity_total)
+            .bind(Utc::now())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: quantity_total - stock.issued - stock.consumed,
+        }))
     }
 
     async fn issued_quantity(&self, item_id: &str) -> Result<i64> {

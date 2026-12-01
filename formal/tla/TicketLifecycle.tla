@@ -46,61 +46,66 @@ ResolutionHours == [low |-> 168, normal |-> 72, high |-> 24, urgent |-> 8]
 ResolvedAtOnEnter == [open |-> "clear", in_progress |-> "clear", waiting |-> "clear",
                       resolved |-> "set", closed |-> "keep"]
 ClosedAtOnEnter   == [open |-> "clear", in_progress |-> "clear", waiting |-> "clear",
-                      resolved |-> "keep", closed |-> "set"]
-\* Where a requester's reply leaves the ticket.
-AfterRequesterReply == [open |-> "open", in_progress |-> "in_progress", waiting |-> "waiting",
-                        resolved |-> "resolved", closed |-> "closed"]
+                      resolved |-> "clear", closed |-> "set"]
+\* Where a requester's reply leaves the ticket: anything parked on them or
+\* finished comes back to IT; a ticket IT is already on stays where it is.
+AfterRequesterReply == [open |-> "open", in_progress |-> "in_progress", waiting |-> "open",
+                        resolved |-> "open", closed |-> "open"]
+\* Comment sources that can carry a technician's first response. Inbound
+\* mail is always from outside IT, so it never can.
+FirstResponseSources == {"portal", "api", "agent"}
 
 CONSTANTS Techs, ModelPriorities
 ASSUME ModelPriorities \subseteq Priorities /\ ModelPriorities # {}
 
-\* Who wrote a comment, as the first-response rule sees it.
-CommentKinds == {"staff", "requester_portal", "requester_email", "third_party_email"}
+\* Who wrote a comment, and the source column each kind is stored with.
+CommentKinds  == {"staff", "requester_portal", "requester_email", "third_party_email"}
+CommentSource == [staff |-> "portal", requester_portal |-> "portal",
+                  requester_email |-> "email", third_party_email |-> "email"]
+\* How the requester is identified on the row: a roster id, an address, or both.
+ReqKinds == {"roster_only", "roster_and_email", "email_only"}
 
 VARIABLES
     status, priority, slaFor,       \* the row
     resolvedSet, closedSet,          \* resolved_at / closed_at non-NULL
-    reqKind,                         \* "roster": requester_user_sourced_id set; "email": address only
+    reqKind,                         \* which requester columns are set (ReqKinds)
     staffReplied, firstResp,         \* a visible staff comment exists / first_response_at set
     tpc, tsnap,                      \* per technician: in-flight request and what it read
-    rpc, rsnap,                      \* the requester's in-flight reply and what its re-read saw
-    lastEvt,                         \* last completed status-relevant event: "none" | "tech" | "reply"
-    driver                           \* "sqlite" | "postgres"
+    lastEvt                          \* last completed status-relevant event: "none" | "tech" | "reply"
 
 vars == <<status, priority, slaFor, resolvedSet, closedSet, reqKind, staffReplied,
-          firstResp, tpc, tsnap, rpc, rsnap, lastEvt, driver>>
+          firstResp, tpc, tsnap, lastEvt>>
 
 TypeOK ==
     /\ status \in Statuses
     /\ priority \in Priorities /\ slaFor \in Priorities
     /\ resolvedSet \in BOOLEAN /\ closedSet \in BOOLEAN
-    /\ reqKind \in {"roster", "email"}
+    /\ reqKind \in ReqKinds
     /\ staffReplied \in BOOLEAN /\ firstResp \in BOOLEAN
     /\ tpc \in [Techs -> {"idle", "status", "reclass"}]
     /\ tsnap \in [Techs -> Statuses \cup Priorities \cup {"none"}]
-    /\ rpc \in {"idle", "appended", "read"}
-    /\ rsnap \in Statuses \cup {"none"}
     /\ lastEvt \in {"none", "tech", "reply"}
-    /\ driver \in {"sqlite", "postgres"}
 
 Init ==
     /\ status = "open"
     /\ priority \in ModelPriorities /\ slaFor = priority
     /\ resolvedSet = FALSE /\ closedSet = FALSE
-    /\ reqKind \in {"roster", "email"}
+    /\ reqKind \in ReqKinds
     /\ staffReplied = FALSE /\ firstResp = FALSE
     /\ tpc = [x \in Techs |-> "idle"] /\ tsnap = [x \in Techs |-> "none"]
-    /\ rpc = "idle" /\ rsnap = "none"
     /\ lastEvt = "none"
-    /\ driver \in {"sqlite", "postgres"}
 
-\* ---- update_ticket with a status patch: one atomic UPDATE ----------------
+\* ---- TicketPatch::status_change(from, to): one atomic UPDATE -------------
+\* `from` is what the handler read. Asking for the status it already has is
+\* no write at all, so re-submitting "Resolved" cannot move resolved_at.
 Stamp(cur, effect) == IF effect = "set" THEN TRUE ELSE IF effect = "clear" THEN FALSE ELSE cur
 
 ApplyStatus(from, to) ==
-    /\ status' = to
-    /\ resolvedSet' = Stamp(resolvedSet, ResolvedAtOnEnter[to])
-    /\ closedSet' = Stamp(closedSet, ClosedAtOnEnter[to])
+    IF from = to
+    THEN UNCHANGED <<status, resolvedSet, closedSet>>
+    ELSE /\ status' = to
+         /\ resolvedSet' = Stamp(resolvedSet, ResolvedAtOnEnter[to])
+         /\ closedSet' = Stamp(closedSet, ClosedAtOnEnter[to])
 
 \* ---- set_status: in_scope reads the row, then a separate update ---------
 TechBeginStatus(x) ==
@@ -108,7 +113,7 @@ TechBeginStatus(x) ==
     /\ tpc' = [tpc EXCEPT ![x] = "status"]
     /\ tsnap' = [tsnap EXCEPT ![x] = status]
     /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, staffReplied,
-                   firstResp, rpc, rsnap, lastEvt, driver>>
+                   firstResp, lastEvt>>
 
 TechFinishStatus(x, to) ==
     /\ tpc[x] = "status"
@@ -116,7 +121,7 @@ TechFinishStatus(x, to) ==
     /\ tpc' = [tpc EXCEPT ![x] = "idle"]
     /\ tsnap' = [tsnap EXCEPT ![x] = "none"]
     /\ lastEvt' = "tech"
-    /\ UNCHANGED <<priority, slaFor, reqKind, staffReplied, firstResp, rpc, rsnap, driver>>
+    /\ UNCHANGED <<priority, slaFor, reqKind, staffReplied, firstResp>>
 
 \* ---- reclassify: get_ticket, then update_ticket ---------------------------
 TechBeginReclassify(x) ==
@@ -124,36 +129,51 @@ TechBeginReclassify(x) ==
     /\ tpc' = [tpc EXCEPT ![x] = "reclass"]
     /\ tsnap' = [tsnap EXCEPT ![x] = priority]
     /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, staffReplied,
-                   firstResp, rpc, rsnap, lastEvt, driver>>
+                   firstResp, lastEvt>>
 
-\* The handler always writes the submitted priority, and recomputes the
-\* deadline only when that differs from what it read.
+\* The priority is written only when it moved from what the handler read,
+\* and then always together with the deadline it implies, so the two are
+\* one UPDATE. (Writing the unchanged priority alone let a concurrent
+\* reclassify's deadline survive under the old priority.)
 TechFinishReclassify(x, p) ==
     /\ tpc[x] = "reclass"
-    /\ priority' = p
-    /\ slaFor' = IF p # tsnap[x] THEN p ELSE slaFor
+    /\ IF p # tsnap[x]
+       THEN priority' = p /\ slaFor' = p
+       ELSE UNCHANGED <<priority, slaFor>>
     /\ tpc' = [tpc EXCEPT ![x] = "idle"]
     /\ tsnap' = [tsnap EXCEPT ![x] = "none"]
-    /\ UNCHANGED <<status, resolvedSet, closedSet, reqKind, staffReplied, firstResp,
-                   rpc, rsnap, lastEvt, driver>>
+    /\ UNCHANGED <<status, resolvedSet, closedSet, reqKind, staffReplied, firstResp, lastEvt>>
 
 \* ---- append_comment: the comment and the first-response stamp in one tx --
-\* The roster ids the first-response UPDATE compares. The requester always
-\* has a roster row "u" for the portal; an email reply is attributed to it
-\* only when the sending domain authenticated.
-ReqSid == IF reqKind = "roster" THEN "u" ELSE "null"
+\* is_first_response(comment, requester): both drivers read the requester
+\* columns inside the transaction and ask this one rule. (They used to each
+\* carry their own SQL, and disagreed: Postgres' `IS DISTINCT FROM` never
+\* stamped a console reply on an email-only ticket, and both stamped the
+\* requester's own emailed follow-up.)
+\* The requester has roster row "u" and address "u@x"; a console reply has
+\* neither; the portal reply carries the signed-in user's id and address;
+\* an email reply carries its address and, only when the domain
+\* authenticated, the roster id.
+ReqSid   == IF reqKind = "email_only" THEN "null" ELSE "u"
+ReqEmail == IF reqKind = "roster_only" THEN "null" ELSE "u@x"
 AuthorSid(kind, auth) ==
     CASE kind = "staff"             -> "null"
       [] kind = "requester_portal"  -> "u"
       [] kind = "requester_email"   -> IF auth THEN "u" ELSE "null"
       [] kind = "third_party_email" -> IF auth THEN "v" ELSE "null"
+AuthorEmail(kind) ==
+    CASE kind = "staff"             -> "null"
+      [] kind = "requester_portal"  -> "u@x"
+      [] kind = "requester_email"   -> "u@x"
+      [] kind = "third_party_email" -> "v@x"
 
-\* SQLite: requester IS NULL OR requester IS NOT author.
-\* Postgres: requester IS DISTINCT FROM author.
+AuthoredByRequester(kind, auth) ==
+    \/ AuthorSid(kind, auth) # "null" /\ AuthorSid(kind, auth) = ReqSid
+    \/ AuthorEmail(kind) # "null" /\ AuthorEmail(kind) = ReqEmail
+
 Stamps(kind, auth) ==
-    IF driver = "sqlite"
-    THEN ReqSid = "null" \/ ReqSid # AuthorSid(kind, auth)
-    ELSE ReqSid # AuthorSid(kind, auth)
+    /\ CommentSource[kind] \in FirstResponseSources
+    /\ ~AuthoredByRequester(kind, auth)
 
 AppendVisible(kind, auth) ==
     /\ firstResp' = (firstResp \/ Stamps(kind, auth))
@@ -162,37 +182,25 @@ AppendVisible(kind, auth) ==
 TechReply(x) ==
     /\ tpc[x] = "idle"
     /\ AppendVisible("staff", FALSE)
-    /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, tpc, tsnap,
-                   rpc, rsnap, lastEvt, driver>>
+    /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, tpc, tsnap, lastEvt>>
 
 ThirdPartyEmail(auth) ==
     /\ AppendVisible("third_party_email", auth)
-    /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, tpc, tsnap,
-                   rpc, rsnap, lastEvt, driver>>
+    /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, tpc, tsnap, lastEvt>>
 
-\* ---- a requester reply: append, re-read, maybe move the status -----------
-RequesterAppend(kind, auth) ==
-    /\ rpc = "idle"
+\* ---- a requester reply ----------------------------------------------------
+\* Same append_comment transaction: a visible comment by the requester moves
+\* the ticket by AfterRequesterReply, so "reply and it will come back to IT"
+\* cannot be undone by a status change landing between two writes. (A
+\* re-read followed by a second update raced exactly that way.)
+RequesterReply(kind, auth) ==
     /\ kind \in {"requester_portal", "requester_email"}
     /\ AppendVisible(kind, auth)
-    /\ rpc' = "appended"
-    /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, tpc, tsnap,
-                   rsnap, lastEvt, driver>>
-
-RequesterReread ==
-    /\ rpc = "appended"
-    /\ rpc' = "read" /\ rsnap' = status
-    /\ UNCHANGED <<status, priority, slaFor, resolvedSet, closedSet, reqKind, staffReplied,
-                   firstResp, tpc, tsnap, lastEvt, driver>>
-
-RequesterFinish ==
-    /\ rpc = "read"
-    /\ IF AfterRequesterReply[rsnap] # rsnap
-       THEN ApplyStatus(rsnap, AfterRequesterReply[rsnap])
+    /\ IF AuthoredByRequester(kind, auth)
+       THEN ApplyStatus(status, AfterRequesterReply[status])
        ELSE UNCHANGED <<status, resolvedSet, closedSet>>
-    /\ rpc' = "idle" /\ rsnap' = "none"
     /\ lastEvt' = "reply"
-    /\ UNCHANGED <<priority, slaFor, reqKind, staffReplied, firstResp, tpc, tsnap, driver>>
+    /\ UNCHANGED <<priority, slaFor, reqKind, tpc, tsnap>>
 
 Next ==
     \/ \E x \in Techs :
@@ -203,14 +211,11 @@ Next ==
         \/ TechReply(x)
     \/ \E auth \in BOOLEAN :
         \/ ThirdPartyEmail(auth)
-        \/ \E k \in {"requester_portal", "requester_email"} : RequesterAppend(k, auth)
-    \/ RequesterReread
-    \/ RequesterFinish
+        \/ \E k \in {"requester_portal", "requester_email"} : RequesterReply(k, auth)
 
 Spec == Init /\ [][Next]_vars
         /\ (\A x \in Techs : WF_vars(\E to \in Statuses : TechFinishStatus(x, to)))
         /\ (\A x \in Techs : WF_vars(\E p \in ModelPriorities : TechFinishReclassify(x, p)))
-        /\ WF_vars(RequesterReread) /\ WF_vars(RequesterFinish)
 
 \* ---- Properties -----------------------------------------------------------
 \* resolved_at / closed_at never describe a status the ticket is not in.
@@ -234,8 +239,6 @@ ReplyNotStranded == lastEvt = "reply" => status \in ClockRuns
 Breachable == ClockRuns
 SettledNeverBreachable == status \in Breachable => status \notin SettledStatuses \cup {"waiting"}
 
-\* Every in-flight request finishes.
-RequestsFinish ==
-    /\ (\A x \in Techs : tpc[x] # "idle" ~> tpc[x] = "idle")
-    /\ rpc # "idle" ~> rpc = "idle"
+\* Every in-flight console request finishes.
+RequestsFinish == \A x \in Techs : tpc[x] # "idle" ~> tpc[x] = "idle"
 =============================================================================

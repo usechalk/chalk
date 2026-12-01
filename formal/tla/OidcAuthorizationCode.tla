@@ -96,24 +96,27 @@ Init ==
 Fresh == {k \in CodeIds : meta[k] = NONE}
 
 (* authorize, with a live portal session for user u. An unregistered       *)
-(* redirect_uri is a 400 with no redirect. A user the partner does not     *)
-(* admit, or an inactive one, is bounced back with error=access_denied;    *)
-(* everyone else gets a code.                                              *)
-\* CURRENT CODE: no admission check, so every session user gets a code.
+(* redirect_uri is a 400 with no redirect at all. A user the partner does  *)
+(* not admit, or an inactive one, is bounced back with error=access_denied *)
+(* and no code; everyone else gets a code (compat_common::partner_access). *)
 Authorize(u, c, uri) ==
     /\ enabled[c]
     /\ uri \in Registered
-    /\ \E k \in Fresh :
-        LET row == [client |-> c, user |-> u, uri |-> uri, expired |-> FALSE,
-                    entitled |-> active[u] /\ c \in Admits[u]]
-        IN /\ codes' = [codes EXCEPT ![k] = row]
-           /\ meta' = [meta EXCEPT ![k] = row]
+    /\ IF active[u] /\ c \in Admits[u]
+       THEN \E k \in Fresh :
+            LET row == [client |-> c, user |-> u, uri |-> uri, expired |-> FALSE,
+                        entitled |-> active[u] /\ c \in Admits[u]]
+            IN /\ codes' = [codes EXCEPT ![k] = row]
+               /\ meta' = [meta EXCEPT ![k] = row]
+       ELSE UNCHANGED <<codes, meta>>
     /\ redirects' = redirects \cup {<<c, uri>>}
     /\ UNCHANGED <<enabled, active, tokens, pc, req, issued, grants>>
 
-(* The consent page's deny button.                                         *)
-\* CURRENT CODE: redirects to whatever redirect_uri the form carried.
+(* The consent page's deny button: the client and redirect_uri are         *)
+(* validated exactly as on approve before anything is redirected.          *)
 Deny(c, uri) ==
+    /\ enabled[c]
+    /\ uri \in Registered
     /\ redirects' = redirects \cup {<<c, uri>>}
     /\ UNCHANGED <<enabled, active, codes, meta, tokens, pc, req, issued, grants>>
 
@@ -127,13 +130,12 @@ Lookup(r, k, c, uri) ==
     /\ pc' = [pc EXCEPT ![r] = IF codes[k] = NONE THEN "done" ELSE "looked_up"]
     /\ UNCHANGED <<enabled, active, codes, meta, tokens, issued, redirects, grants>>
 
-(* Step 2: DELETE the row.                                                 *)
-\* CURRENT CODE: the rows-affected result is ignored, so a request whose
-\* DELETE removed nothing (another request got there first) carries on.
+(* Step 2: DELETE the row. Only the request whose DELETE removed it may go *)
+(* on; one that lost the race is "not_found" (delete_oidc_code's bool).    *)
 Consume(r) ==
     /\ pc[r] = "looked_up"
     /\ codes' = [codes EXCEPT ![req[r].code] = NONE]
-    /\ pc' = [pc EXCEPT ![r] = "consumed"]
+    /\ pc' = [pc EXCEPT ![r] = IF codes[req[r].code] # NONE THEN "consumed" ELSE "done"]
     /\ UNCHANGED <<enabled, active, meta, tokens, req, issued, redirects, grants>>
 
 (* Step 3: validate against the row read and the clock now, then issue.    *)
@@ -151,12 +153,14 @@ Issue(r) ==
     /\ pc' = [pc EXCEPT ![r] = "done"]
     /\ UNCHANGED <<enabled, active, codes, meta, req, redirects, grants>>
 
-(* A protocol's API (userinfo, /v3.0/me, /v2/my/info) accepts bearer t.    *)
-\* CURRENT CODE: any unexpired row with the access-token marker, whatever
-\* partner or protocol it was issued to.
+(* A protocol's API (userinfo, /v3.0/me, /v2/my/info) accepts bearer t     *)
+(* only if it is an unexpired access_tokens row issued to an enabled       *)
+(* partner of that same protocol.                                          *)
 UseToken(p, t) ==
     /\ t \in tokens
     /\ ~t.expired
+    /\ Proto[t.client] = p
+    /\ enabled[t.client]
     /\ grants' = grants \cup {<<p, t.client, enabled[t.client]>>}
     /\ UNCHANGED <<enabled, active, codes, meta, tokens, pc, req, issued, redirects>>
 

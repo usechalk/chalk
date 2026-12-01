@@ -23,6 +23,8 @@
 use std::collections::HashMap;
 
 use chalk_core::email::{email_domain, looks_like_email, normalize_email};
+use chalk_core::models::asset::{AssetPatch, MatchState, Patch};
+use chalk_core::models::common::Status;
 use chalk_core::models::user::User;
 use chalk_google_sync::chromeos::ChromeOsDevice;
 
@@ -72,46 +74,134 @@ pub struct UserMatch {
 /// 20k devices it replaces 20k round trips with one.
 #[derive(Debug, Clone, Default)]
 pub struct RosterIndex {
-    by_email: HashMap<String, String>,
+    /// `None` marks an address two or more live roster users share.
+    by_email: HashMap<String, Option<String>>,
 }
 
 impl RosterIndex {
-    /// Index every user carrying an email.
+    /// Index every live user carrying an email.
     ///
-    /// On duplicate emails the first user wins and later ones are ignored:
-    /// picking arbitrarily between two roster rows for the same address would
-    /// make matching non-deterministic across runs, which is worse than
-    /// leaving the device for a human.
+    /// Two rules keep an automatic match honest:
+    ///
+    /// - A user marked `tobedeleted` is not indexed. The SIS has said the
+    ///   record is going; a device attached to it is attached to nobody.
+    /// - An address two live users share resolves to **no one**. The ladder's
+    ///   contract is "exact roster match or nothing", and a shared address
+    ///   (a guardian's email on a student record, a duplicated SIS row) is not
+    ///   exact. Picking either — even deterministically, by whichever sorts
+    ///   first — hands a student's Chromebook to their parent; leaving the
+    ///   device in the queue for a human is the safe answer.
     pub fn build(users: &[User]) -> Self {
-        let mut by_email = HashMap::with_capacity(users.len());
+        let mut by_email: HashMap<String, Option<String>> = HashMap::with_capacity(users.len());
         for user in users {
-            if let Some(email) = user.email.as_deref() {
-                let key = normalize_email(email);
-                if key.is_empty() {
-                    continue;
-                }
-                by_email
-                    .entry(key)
-                    .or_insert_with(|| user.sourced_id.clone());
+            if user.status == Status::ToBeDeleted {
+                continue;
             }
+            let Some(email) = user.email.as_deref() else {
+                continue;
+            };
+            let key = normalize_email(email);
+            if key.is_empty() {
+                continue;
+            }
+            by_email
+                .entry(key)
+                .and_modify(|owner| {
+                    if owner.as_deref() != Some(user.sourced_id.as_str()) {
+                        *owner = None;
+                    }
+                })
+                .or_insert_with(|| Some(user.sourced_id.clone()));
         }
         Self { by_email }
     }
 
-    /// Resolve an email to a `sourced_id`, case-insensitively.
+    /// Resolve an email to a `sourced_id`, case-insensitively. `None` for an
+    /// unknown address and for one that more than one user claims.
     pub fn lookup(&self, email: &str) -> Option<&str> {
         self.by_email
             .get(&normalize_email(email))
-            .map(String::as_str)
+            .and_then(|owner| owner.as_deref())
     }
 
+    /// Addresses that resolve to exactly one user.
     pub fn len(&self) -> usize {
-        self.by_email.len()
+        self.by_email.values().filter(|o| o.is_some()).count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_email.is_empty()
+        self.len() == 0
     }
+}
+
+/// The match states a rule may write over: the sync's own verdicts.
+///
+/// Every automatic assignment write is guarded on the row *still* being in
+/// one of these (see `AssetRepository::apply_patch_if_match_state`), because a
+/// run's snapshot is minutes old by the time it reaches a device and an
+/// operator may have decided about it in between.
+pub const AUTOMATIC_MATCH_STATES: &[MatchState] = &[MatchState::Matched, MatchState::Unmatched];
+
+/// True for the states a human chose (`manual`, `ignored`). No rule ever
+/// writes over them.
+pub fn is_human_owned(state: MatchState) -> bool {
+    !AUTOMATIC_MATCH_STATES.contains(&state)
+}
+
+/// What the ladder's verdict does to one existing row's assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignmentChange {
+    /// A human owns the row. Nothing is written, and the device is neither a
+    /// match nor a queue item.
+    HumanOwned,
+    /// A rule found `user`. `reassigned` is true when the assignee changes,
+    /// which is exactly when an `assigned` event is due.
+    Matched { user: String, reassigned: bool },
+    /// No rule fired. `cleared` is true when an automatic assignee is removed,
+    /// which is exactly when an `unassigned` event is due.
+    Unmatched { cleared: bool },
+}
+
+/// The assignment half of a merge: the change, and the patch that makes it
+/// (only `assigned_user_sourced_id` and `match_state`, nothing else).
+///
+/// One function for the ChromeOS and the MDM engines, so "a human always
+/// wins" and "an unmatched row has no automatic owner" are stated once.
+pub fn plan_assignment(
+    state: MatchState,
+    current: Option<&str>,
+    verdict: Option<&str>,
+) -> (AssignmentChange, AssetPatch) {
+    let mut patch = AssetPatch::default();
+    if is_human_owned(state) {
+        return (AssignmentChange::HumanOwned, patch);
+    }
+    let change = match verdict {
+        Some(user) => {
+            let reassigned = current != Some(user);
+            if reassigned {
+                patch.assigned_user_sourced_id = Patch::Set(user.to_string());
+            }
+            if state != MatchState::Matched {
+                patch.match_state = Some(MatchState::Matched);
+            }
+            AssignmentChange::Matched {
+                user: user.to_string(),
+                reassigned,
+            }
+        }
+        None => {
+            let cleared = current.is_some();
+            if cleared {
+                patch.assigned_user_sourced_id = Patch::Clear;
+            }
+            if state != MatchState::Unmatched {
+                patch.match_state = Some(MatchState::Unmatched);
+            }
+            AssignmentChange::Unmatched { cleared }
+        }
+    };
+    (change, patch)
 }
 
 /// Apply rules 1 and 2 to one device.
@@ -248,13 +338,84 @@ mod tests {
         assert_eq!(index.lookup("nobody@school.edu"), None);
     }
 
+    /// Regression: the index used to keep whichever duplicate sorted first,
+    /// so a guardian sharing a student's address could be handed the
+    /// student's device. A shared address is not an exact match.
     #[test]
-    fn index_keeps_the_first_user_on_a_duplicate_email() {
+    fn a_shared_email_resolves_to_no_one() {
         let index = RosterIndex::build(&[
             user("u-first", Some("shared@school.edu")),
             user("u-second", Some("SHARED@school.edu")),
+            user("u-solo", Some("solo@school.edu")),
         ]);
-        assert_eq!(index.lookup("shared@school.edu"), Some("u-first"));
+        assert_eq!(index.lookup("shared@school.edu"), None);
+        assert_eq!(index.lookup("solo@school.edu"), Some("u-solo"));
+        assert_eq!(index.len(), 1, "only unambiguous addresses count");
+    }
+
+    /// The same user listed twice (two org memberships) is still one person.
+    #[test]
+    fn the_same_user_twice_is_not_ambiguous() {
+        let index = RosterIndex::build(&[
+            user("u-1", Some("one@school.edu")),
+            user("u-1", Some("one@school.edu")),
+        ]);
+        assert_eq!(index.lookup("one@school.edu"), Some("u-1"));
+    }
+
+    /// Regression: a `tobedeleted` roster row is not a person to hand a
+    /// device to, and it must not make a live user's address ambiguous.
+    #[test]
+    fn a_user_marked_for_deletion_is_never_matched() {
+        let mut gone = user("u-gone", Some("left@school.edu"));
+        gone.status = Status::ToBeDeleted;
+        let mut old_row = user("u-old", Some("live@school.edu"));
+        old_row.status = Status::ToBeDeleted;
+        let index = RosterIndex::build(&[gone, old_row, user("u-live", Some("live@school.edu"))]);
+        assert_eq!(index.lookup("left@school.edu"), None);
+        assert_eq!(index.lookup("live@school.edu"), Some("u-live"));
+    }
+
+    #[test]
+    fn a_human_owned_row_is_never_planned_over() {
+        for state in [MatchState::Manual, MatchState::Ignored] {
+            let (change, patch) = plan_assignment(state, Some("u-x"), Some("u-y"));
+            assert_eq!(change, AssignmentChange::HumanOwned);
+            assert!(patch.is_empty(), "{state:?} must not be patched");
+            let (_, patch) = plan_assignment(state, Some("u-x"), None);
+            assert!(patch.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_verdict_plans_exactly_the_assignment_fields() {
+        let (change, patch) = plan_assignment(MatchState::Unmatched, None, Some("u-1"));
+        assert_eq!(
+            change,
+            AssignmentChange::Matched {
+                user: "u-1".into(),
+                reassigned: true
+            }
+        );
+        assert_eq!(patch.assigned_user_sourced_id, Patch::Set("u-1".into()));
+        assert_eq!(patch.match_state, Some(MatchState::Matched));
+
+        // Same verdict again: nothing to write.
+        let (change, patch) = plan_assignment(MatchState::Matched, Some("u-1"), Some("u-1"));
+        assert!(matches!(
+            change,
+            AssignmentChange::Matched {
+                reassigned: false,
+                ..
+            }
+        ));
+        assert!(patch.is_empty());
+
+        // The rule stops firing: the automatic owner is removed.
+        let (change, patch) = plan_assignment(MatchState::Matched, Some("u-1"), None);
+        assert_eq!(change, AssignmentChange::Unmatched { cleared: true });
+        assert_eq!(patch.assigned_user_sourced_id, Patch::Clear);
+        assert_eq!(patch.match_state, Some(MatchState::Unmatched));
     }
 
     #[test]
