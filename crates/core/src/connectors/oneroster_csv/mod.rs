@@ -16,7 +16,7 @@ use crate::connectors::{SisConnector, SyncPayload};
 use crate::error::{ChalkError, Result};
 use crate::oneroster_csv::read_oneroster_csv;
 
-const PROVIDER_NAME: &str = "oneroster_csv";
+pub const PROVIDER_NAME: &str = "oneroster_csv";
 
 /// Filesystem-backed SIS connector that reads OneRoster 1.1 CSV files.
 #[derive(Debug, Clone)]

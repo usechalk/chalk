@@ -10,7 +10,7 @@ use crate::error::{ChalkError, Result};
 
 use self::mapper::InfiniteCampusMapper;
 
-const PROVIDER_NAME: &str = "infinite_campus";
+pub const PROVIDER_NAME: &str = "infinite_campus";
 
 /// Infinite Campus SIS connector implementing the OneRoster 1.1 API.
 pub struct InfiniteCampusConnector {

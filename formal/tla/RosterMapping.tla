@@ -10,10 +10,11 @@
 (* PowerSchool, Infinite Campus and Skyward RosterNormalizers).            *)
 (*                                                                         *)
 (* Abstractions: a roster is a set of raw user sourcedIds, each with a     *)
-(* status, a role, whether it has a name, and its `identifier` (absent,    *)
-(* empty string, or set); "dependents" stand for every record that         *)
-(* references a user (enrollment.user, demographics.sourcedId, agents),    *)
-(* one per user at most, each sent on the wire in some reference form.     *)
+(* status and a kind (a student, a nameless user, or a teacher whose       *)
+(* `identifier` is absent, an empty string, or set); "dependents" stand    *)
+(* for every record that references a user (enrollment.user,               *)
+(* demographics.sourcedId, agents), one per user at most. References and   *)
+(* booleans arrive in one wire shape per payload.                          *)
 (* Id rules are given as sample tables (IdSamples) that the Rust test      *)
 (* checks against the real trim / sanitize functions.                      *)
 (*                                                                         *)
@@ -68,7 +69,11 @@ SanitizeSamples == {<<"u1", "u1">>, <<" u1 ", "u1">>, <<"u:2", "u_2">>,
 CONSTANTS RawUsers   \* the raw sourcedIds a roster may contain
 
 Idents == {"absent", "empty", "set"}
-Roles == {"student", "teacher"}
+\* A user's kind: role, whether it has a name, and its identifier.
+Kinds == {"student", "nameless", "teacherAbsent", "teacherEmpty", "teacherSet"}
+KindIdent == [student |-> "set", nameless |-> "absent", teacherAbsent |-> "absent",
+              teacherEmpty |-> "empty", teacherSet |-> "set"]
+IsTeacher(k) == k \in {"teacherAbsent", "teacherEmpty", "teacherSet"}
 Outcomes == {"pending", "ok", "refused", "decodeError"}
 
 AsFn(samples) == [r \in {p[1] : p \in samples} |->
@@ -86,11 +91,9 @@ VARIABLES
     provider,
     users,      \* raw sourcedIds in the source roster
     status,     \* [users -> Statuses]
-    role,       \* [users -> Roles]
-    named,      \* [users -> BOOLEAN]
-    ident,      \* [users -> Idents]
+    kind,       \* [users -> Kinds]
     deps,       \* users that some dependent record references
-    refForm,    \* [deps -> SentRefForms]: the shape each reference arrived in
+    refForm,    \* the shape references arrived in
     boolForm,   \* the shape enabledUser arrived in
     outcome,
     outUsers,   \* normalized ids of the users the mapper kept
@@ -98,15 +101,14 @@ VARIABLES
     outIdent,   \* [outUsers -> Idents]
     outDeps     \* normalized ids the surviving dependents reference
 
-vars == <<provider, users, status, role, named, ident, deps, refForm, boolForm,
+vars == <<provider, users, status, kind, deps, refForm, boolForm,
           outcome, outUsers, outStatus, outIdent, outDeps>>
 
 TypeOK ==
     /\ provider \in Providers
     /\ users \subseteq RawUsers
-    /\ status \in [users -> Statuses] /\ role \in [users -> Roles]
-    /\ named \in [users -> BOOLEAN] /\ ident \in [users -> Idents]
-    /\ deps \subseteq users /\ refForm \in [deps -> SentRefForms]
+    /\ status \in [users -> Statuses] /\ kind \in [users -> Kinds]
+    /\ deps \subseteq users /\ refForm \in SentRefForms
     /\ boolForm \in SentBoolForms
     /\ outcome \in Outcomes
     /\ outUsers \subseteq {NormId(provider, r) : r \in RawUsers}
@@ -118,16 +120,14 @@ Init ==
     /\ provider \in Providers
     /\ users \in SUBSET RawUsers
     /\ status \in [users -> Statuses]
-    /\ role \in [users -> Roles]
-    /\ named \in [users -> BOOLEAN]
-    /\ ident \in [users -> Idents]
+    /\ kind \in [users -> Kinds]
     /\ deps \in SUBSET users
-    /\ refForm \in [deps -> SentRefForms]
+    /\ refForm \in SentRefForms
     /\ boolForm \in SentBoolForms
     /\ outcome = "pending"
     /\ outUsers = {} /\ outStatus = <<>> /\ outIdent = <<>> /\ outDeps = {}
 
-Dropped(p) == {r \in users : p \in DropsNamelessUsers /\ ~named[r]}
+Dropped(p) == {r \in users : p \in DropsNamelessUsers /\ kind[r] = "nameless"}
 Kept(p) == users \ Dropped(p)
 
 \* Infinite Campus refuses a roster where two distinct (trimmed) sourcedIds
@@ -138,13 +138,13 @@ Collides(p) ==
 
 MappedIdent(p, r) ==
     IF /\ p \in TeacherIdentifierFallback
-       /\ role[r] = "teacher"
-       /\ ident[r] \in {"absent", "empty"}
+       /\ IsTeacher(kind[r])
+       /\ KindIdent[kind[r]] \in {"absent", "empty"}
     THEN "set"
-    ELSE ident[r]
+    ELSE KindIdent[kind[r]]
 
 Decodes ==
-    /\ \A d \in deps : refForm[d] \in DecodesRefForms
+    /\ (deps # {} => refForm \in DecodesRefForms)
     /\ boolForm \in DecodesBoolForms
 
 Map ==
@@ -164,7 +164,7 @@ Map ==
                                CHOOSE r \in Kept(provider) : NormId(provider, r) = n)]
             \* without_users: dependents of dropped users go with them.
             /\ outDeps' = {NormId(provider, d) : d \in deps \ Dropped(provider)}
-    /\ UNCHANGED <<provider, users, status, role, named, ident, deps, refForm, boolForm>>
+    /\ UNCHANGED <<provider, users, status, kind, deps, refForm, boolForm>>
 
 Done == outcome # "pending" /\ UNCHANGED vars
 
@@ -195,12 +195,12 @@ StatusPreserved ==
 NoSilentLoss ==
     outcome = "ok" =>
         \A r \in users : NormId(provider, r) \notin outUsers =>
-            provider \in DropsNamelessUsers /\ ~named[r]
+            provider \in DropsNamelessUsers /\ kind[r] = "nameless"
 
 TeacherHasIdentifier ==
     outcome = "ok" /\ provider \in TeacherIdentifierFallback =>
         \A r \in Kept(provider) :
-            role[r] = "teacher" => outIdent[NormId(provider, r)] = "set"
+            IsTeacher(kind[r]) => outIdent[NormId(provider, r)] = "set"
 
 \* Normalizing twice changes nothing (a re-sync of normalized data is stable).
 IdRulesIdempotent ==

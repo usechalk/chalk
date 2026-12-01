@@ -2280,6 +2280,18 @@ impl PasswordRepository for PostgresRepository {
             .await?;
         Ok(())
     }
+
+    async fn set_password_hash_if_absent(&self, user_sourced_id: &str, hash: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE users SET password_hash = $1 \
+             WHERE sourced_id = $2 AND (password_hash IS NULL OR password_hash = '')",
+        )
+        .bind(hash)
+        .bind(user_sourced_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 // -- AdminSessionRepository --
@@ -3114,6 +3126,71 @@ impl AdSyncRunRepository for PostgresRepository {
             .await?;
         Ok(rows.iter().map(row_to_ad_sync_run).collect())
     }
+
+    async fn claim_ad_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AdSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "ad_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| AdSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: AdSyncRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            groups_created: 0,
+            groups_updated: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
+    }
+}
+
+/// The claim behind `claim_ad_sync_run` / `claim_entra_sync_run`: under a
+/// table lock that serialises claimers (and waits out a finishing run's
+/// write), mark stale `running` rows failed, then insert a `running` row
+/// only if none is running. READ COMMITTED alone would let two concurrent
+/// `INSERT ... WHERE NOT EXISTS` both succeed; the lock is what makes the
+/// claim one atomic step. `table` is one of the two literal table names.
+async fn claim_directory_sync_run(
+    pool: &PgPool,
+    table: &'static str,
+    dry_run: bool,
+    stale_before: DateTime<Utc>,
+) -> Result<Option<(String, DateTime<Utc>)>> {
+    let now = Utc::now();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query(&format!("LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(&format!(
+        "UPDATE {table} SET status = 'failed', completed_at = $1, error_details = $2 \
+         WHERE status = 'running' AND started_at < $3"
+    ))
+    .bind(now)
+    .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+    .bind(stale_before)
+    .execute(&mut *tx)
+    .await?;
+    let inserted = sqlx::query(&format!(
+        "INSERT INTO {table} (id, started_at, status, dry_run) \
+         SELECT $1, $2, 'running', $3 \
+         WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE status = 'running')"
+    ))
+    .bind(&id)
+    .bind(now)
+    .bind(dry_run)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((inserted.rows_affected() == 1).then_some((id, now)))
 }
 
 // -- ExternalIdRepository --
@@ -3132,16 +3209,19 @@ fn pg_row_to_entra_state(r: &sqlx::postgres::PgRow) -> EntraUserState {
 }
 
 fn pg_row_to_entra_run(r: &sqlx::postgres::PgRow) -> EntraSyncRun {
+    // The counters are INTEGER (INT4) columns: decoding them straight into
+    // i64 panics in sqlx ("INT8 is not compatible with INT4"), so read i32
+    // and widen, exactly as row_to_ad_sync_run does for the AD table.
     EntraSyncRun {
         id: r.get("id"),
         started_at: r.get("started_at"),
         completed_at: r.get("completed_at"),
         status: EntraRunStatus::parse(r.get("status")),
-        users_created: r.get("users_created"),
-        users_updated: r.get("users_updated"),
-        users_disabled: r.get("users_disabled"),
-        users_skipped: r.get("users_skipped"),
-        errors: r.get("errors"),
+        users_created: r.get::<i32, _>("users_created") as i64,
+        users_updated: r.get::<i32, _>("users_updated") as i64,
+        users_disabled: r.get::<i32, _>("users_disabled") as i64,
+        users_skipped: r.get::<i32, _>("users_skipped") as i64,
+        errors: r.get::<i32, _>("errors") as i64,
         error_details: r.get("error_details"),
         dry_run: r.get("dry_run"),
     }
@@ -3243,11 +3323,11 @@ impl EntraSyncRunRepository for PostgresRepository {
         .bind(id)
         .bind(Utc::now())
         .bind(status.as_str())
-        .bind(users_created)
-        .bind(users_updated)
-        .bind(users_disabled)
-        .bind(users_skipped)
-        .bind(errors)
+        .bind(users_created as i32)
+        .bind(users_updated as i32)
+        .bind(users_disabled as i32)
+        .bind(users_skipped as i32)
+        .bind(errors as i32)
         .bind(error_details)
         .execute(&self.pool)
         .await?;
@@ -3267,6 +3347,28 @@ impl EntraSyncRunRepository for PostgresRepository {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.iter().map(pg_row_to_entra_run).collect())
+    }
+
+    async fn claim_entra_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<EntraSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "entra_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| EntraSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: EntraRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
     }
 }
 
@@ -7808,6 +7910,18 @@ impl RoutingRuleRepository for PostgresRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn routable_technicians(&self) -> Result<Option<Vec<String>>> {
+        // `ConsoleUser::is_active`, not a second copy of it in SQL.
+        let users = ConsoleUserRepository::list_console_users(self).await?;
+        Ok(Some(
+            users
+                .into_iter()
+                .filter(|u| u.is_active())
+                .map(|u| u.id)
+                .collect(),
+        ))
     }
 }
 

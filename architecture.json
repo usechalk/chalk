@@ -74,11 +74,32 @@
           "sourceTag": "tier:service",
           "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:connector", "tier:service"]
         },
-        {"sourceTag": "tier:foundation", "bannedExternalImports": ["sqlx"]},
-        {"sourceTag": "tier:types", "bannedExternalImports": ["sqlx"]},
-        {"sourceTag": "tier:ports", "bannedExternalImports": ["sqlx"]},
-        {"sourceTag": "tier:connector", "bannedExternalImports": ["sqlx"]},
-        {"sourceTag": "tier:service", "bannedExternalImports": ["sqlx"]}
+        {
+          "sourceTag": "tier:foundation",
+          "bannedExternalImports": ["sqlx"],
+          "description": "Only the persistence tier (db) links sqlx; everything above it goes through db::repository."
+        },
+        {
+          "sourceTag": "tier:types",
+          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
+          "description": "Types are plain data: no database, network or runtime."
+        },
+        {
+          "sourceTag": "tier:ports",
+          "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
+          "description": "Repository traits stay implementation-free."
+        },
+        {
+          "sourceTag": "tier:persistence",
+          "bannedExternalImports": ["reqwest", "lettre"],
+          "description": "Persistence makes no network calls."
+        },
+        {"sourceTag": "tier:connector", "bannedExternalImports": ["sqlx", "lettre"]},
+        {
+          "sourceTag": "tier:service",
+          "bannedExternalImports": ["sqlx", "lettre"],
+          "description": "Services reach storage through db::repository and mail through mail::Notifier."
+        }
       ]
     },
     "chalk-console": {
@@ -140,7 +161,8 @@
         {
           "sourceTag": "tier:shell",
           "onlyDependOnModulesWithTags": ["tier:shell"],
-          "description": "The shell never depends on a feature."
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"],
+          "description": "The shell never depends on a feature, nor on a provider crate."
         },
         {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:shell", "tier:feature"]},
         {"sourceTag": "scope:api", "onlyDependOnModulesWithTags": ["tier:shell", "scope:api"]},
@@ -148,7 +170,12 @@
         {"sourceTag": "scope:fleet", "onlyDependOnModulesWithTags": ["tier:shell", "scope:fleet"]},
         {"sourceTag": "scope:circulation", "onlyDependOnModulesWithTags": ["tier:shell", "scope:circulation"]},
         {"sourceTag": "scope:sync", "onlyDependOnModulesWithTags": ["tier:shell", "scope:sync"]},
-        {"sourceTag": "scope:admin", "onlyDependOnModulesWithTags": ["tier:shell", "scope:admin"]}
+        {"sourceTag": "scope:admin", "onlyDependOnModulesWithTags": ["tier:shell", "scope:admin"]},
+        {"sourceTag": "scope:api", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
+        {"sourceTag": "scope:helpdesk", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
+        {"sourceTag": "scope:fleet", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
+        {"sourceTag": "scope:circulation", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
+        {"sourceTag": "scope:admin", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]}
       ]
     },
     "chalk-idp": {
@@ -258,7 +285,12 @@
       "moduleConstraints": [
         {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
         {"sourceTag": "tier:engine", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]},
-        {"sourceTag": "tier:adapter", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]}
+        {"sourceTag": "tier:adapter", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]},
+        {
+          "sourceTag": "tier:engine",
+          "bannedExternalImports": ["reqwest"],
+          "description": "Engines make no HTTP calls; adapters do."
+        }
       ]
     },
     "chalk-telemetry": {
@@ -273,7 +305,8 @@
       },
       "moduleConstraints": [
         {"sourceTag": "tier:types", "onlyDependOnModulesWithTags": ["tier:types"]},
-        {"sourceTag": "tier:service", "onlyDependOnModulesWithTags": ["tier:types"]}
+        {"sourceTag": "tier:service", "onlyDependOnModulesWithTags": ["tier:types"]},
+        {"sourceTag": "tier:types", "bannedExternalImports": ["reqwest", "tokio"]}
       ]
     },
     "chalk-cli": {
@@ -380,7 +413,7 @@
         "chalk-console::webhooks"
       ],
       "to": "chalk-console::crate",
-      "reason": "AppState (with ConsoleSso and SsoInvalidator) is defined in lib.rs, the composition root, so every handler module imports the root and the root imports every module to route it: one cycle through all of chalk-console. Fix: move AppState, ConsoleSso and SsoInvalidator into a new shell module (src/state.rs, tier:shell) and `pub use` them from lib.rs; every edge here then goes stale at once."
+      "reason": "AppState (with ConsoleSso and SsoInvalidator) is defined in lib.rs, the composition root, and templates/base.html reads crate::CONSOLE_VERSION, so every handler module depends on the root while the root names every module to route it: one cycle through all of chalk-console. Fix: move AppState, ConsoleSso, SsoInvalidator and CONSOLE_VERSION into a new shell module (src/state.rs, tier:shell) and `pub use` them from lib.rs; every edge listed here then goes stale at once."
     },
     {
       "from": "chalk-console::sync_settings",
@@ -401,6 +434,11 @@
       "from": "chalk-console::fees",
       "to": "chalk-console::custody",
       "reason": "fees calls custody::console_actor_kind to stamp the audit actor, while custody calls fees::notify_family: a cycle inside scope:circulation. Fix: console_actor_kind maps the session principal to an audit actor, which is a shell concern; move it into auth (or authz)."
+    },
+    {
+      "from": "chalk-console::fees",
+      "to": "chalk-console::items",
+      "reason": "fees calls items::alert_on_low_stock_crossing when a repair consumes stock, while items reaches into fees and custody for helpers: a second cycle inside scope:circulation. Fix: the low-stock rule is domain logic, not a page; move it into chalk-core beside the item repository so both pages call the domain."
     },
     {
       "from": "chalk-console::tickets",

@@ -151,7 +151,52 @@ fn default_smtp_port() -> u16 {
 }
 
 fn default_smtp_security() -> String {
-    "starttls".to_string()
+    SmtpSecurity::StartTls.as_str().to_string()
+}
+
+/// How the SMTP connection is secured, read from [`SmtpConfig::security`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmtpSecurity {
+    /// Upgrade a plain connection with STARTTLS (the usual, port 587).
+    StartTls,
+    /// TLS from the first byte (port 465).
+    Implicit,
+    /// No encryption: only for a relay on localhost a district already
+    /// trusts, and only when asked for by name.
+    Plaintext,
+}
+
+impl SmtpSecurity {
+    pub const ALL: &'static [SmtpSecurity] = &[Self::StartTls, Self::Implicit, Self::Plaintext];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::StartTls => "starttls",
+            Self::Implicit => "implicit",
+            Self::Plaintext => "plaintext",
+        }
+    }
+
+    /// The spellings an operator may write for each mode. Anything not listed
+    /// here selects [`Self::StartTls`]: a typo in `security` must not
+    /// silently downgrade a district to clear text.
+    pub fn spellings(&self) -> &'static [&'static str] {
+        match self {
+            Self::StartTls => &["starttls"],
+            Self::Implicit => &["implicit", "tls", "ssl"],
+            Self::Plaintext => &["none", "plaintext"],
+        }
+    }
+
+    /// Parse the configured value, case- and whitespace-insensitively.
+    pub fn from_setting(raw: &str) -> Self {
+        let raw = raw.trim().to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|mode| mode.spellings().contains(&raw.as_str()))
+            .unwrap_or(Self::StartTls)
+    }
 }
 
 /// Sends through a district's own SMTP server.
@@ -165,17 +210,18 @@ impl SmtpMailer {
     }
 
     fn transport(&self) -> anyhow::Result<AsyncSmtpTransport<Tokio1Executor>> {
-        let builder = match self.config.security.trim().to_ascii_lowercase().as_str() {
-            "implicit" | "tls" | "ssl" => {
+        let builder = match SmtpSecurity::from_setting(&self.config.security) {
+            SmtpSecurity::Implicit => {
                 AsyncSmtpTransport::<Tokio1Executor>::relay(&self.config.host)?
             }
-            "none" | "plaintext" => {
+            SmtpSecurity::Plaintext => {
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.config.host)
             }
-            // Anything unrecognised gets the safe one rather than the
-            // dangerous one. A typo in `security` must not silently downgrade
-            // a district to clear text.
-            _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.config.host)?,
+            // Anything unrecognised parses as STARTTLS rather than the
+            // dangerous one; see `SmtpSecurity::from_setting`.
+            SmtpSecurity::StartTls => {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.config.host)?
+            }
         };
 
         let builder = builder.port(self.config.port);
@@ -298,9 +344,17 @@ mod smtp_tests {
     /// A typo in `security` must not silently downgrade a district to sending
     /// credentials and a sign-in link in clear text. Anything unrecognised
     /// gets TLS.
+    /// Asked of the parser the transport actually uses. (This test used to
+    /// re-derive "is it dangerous?" from the input string itself, so it
+    /// passed whatever the transport did.)
     #[test]
     fn an_unrecognised_security_setting_is_not_treated_as_none() {
-        for setting in ["", "startls", "yes", "true", "TLS1.2", "garbage"] {
+        for setting in ["", "startls", "yes", "true", "TLS1.2", "garbage", "no ne"] {
+            assert_eq!(
+                SmtpSecurity::from_setting(setting),
+                SmtpSecurity::StartTls,
+                "{setting:?} must fall back to STARTTLS, never plaintext"
+            );
             let mailer = SmtpMailer::new(SmtpConfig {
                 from: "it@example.edu".into(),
                 host: "localhost".into(),
@@ -309,17 +363,26 @@ mod smtp_tests {
                 password: None,
                 security: setting.into(),
             });
-            // `builder_dangerous` never fails, so a transport that builds for
-            // an unreachable host proves nothing; what matters is that the
-            // dangerous branch was not selected. Only the two explicit
-            // spellings may reach it.
-            let dangerous = matches!(
-                setting.trim().to_ascii_lowercase().as_str(),
-                "none" | "plaintext"
-            );
-            assert!(!dangerous, "{setting:?} must not select plaintext");
-            let _ = mailer.transport();
+            assert!(mailer.transport().is_ok());
         }
+    }
+
+    #[test]
+    fn every_documented_spelling_selects_its_mode() {
+        for mode in SmtpSecurity::ALL {
+            for spelling in mode.spellings() {
+                assert_eq!(SmtpSecurity::from_setting(spelling), *mode);
+                assert_eq!(
+                    SmtpSecurity::from_setting(&format!("  {}  ", spelling.to_uppercase())),
+                    *mode,
+                    "case and padding do not matter"
+                );
+            }
+        }
+        assert_eq!(
+            SmtpSecurity::from_setting(&default_smtp_security()),
+            SmtpSecurity::StartTls
+        );
     }
 
     #[test]

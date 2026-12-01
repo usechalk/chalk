@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 /// district takes minutes, so a run this old is not coming back.
 pub const DIRECTORY_SYNC_STALE_AFTER_HOURS: i64 = 6;
 
+/// The `error_details` a claim writes on a run it marks failed as abandoned.
+pub const ABANDONED_RUN_DETAILS: &str =
+    "abandoned: the run stopped reporting (its process exited or its final write failed)";
+
 /// Status of a user's AD sync state.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

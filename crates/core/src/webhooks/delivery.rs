@@ -10,7 +10,8 @@
 //!
 //! Concurrency: `chalk serve` runs a retry worker and an operator can run
 //! `chalk webhook retry-pending` beside it. A worker must *claim* a due row
-//! (one guarded UPDATE, see [`WebhookDeliveryRepository::claim_delivery_attempt`])
+//! (one guarded UPDATE, see
+//! [`crate::db::repository::WebhookDeliveryRepository::claim_delivery_attempt`])
 //! before sending, and records the outcome with a compare-and-set on the
 //! attempt count, so two workers never make the same attempt and a terminal
 //! outcome is never overwritten. Modelled in `formal/tla/WebhookDelivery.tla`.
@@ -21,7 +22,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::config::WebhookConfig;
-use crate::db::repository::{ChalkRepository, WebhookDeliveryRepository};
+use crate::db::repository::ChalkRepository;
 use crate::error::{ChalkError, Result};
 
 use super::crypto::{encrypt_payload, sign_payload};
@@ -606,7 +607,8 @@ mod tests {
     use crate::db::sqlite::SqliteRepository;
     use crate::db::DatabasePool;
     use crate::webhooks::models::{
-        ChangeAction, EntityChange, EntityType, WebhookMode, WebhookSecurityMode, WebhookSource,
+        ChangeAction, EntityChange, EntityType, WebhookMode, WebhookScoping, WebhookSecurityMode,
+        WebhookSource,
     };
     use wiremock::matchers::{header, header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};

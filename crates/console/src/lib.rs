@@ -2471,7 +2471,7 @@ async fn api_tokens_create(
 ) -> axum::response::Result<ApiTokensTemplate, Html<String>> {
     let csrf_token = csrf
         .map(|axum::Extension(t)| t.0)
-        .or_else(|| api_tokens_csrf_cookie(&cookies))
+        .or_else(|| csrf::csrf_from_headers(&cookies))
         .unwrap_or_default();
 
     let name = form.name.trim();
@@ -2484,15 +2484,9 @@ async fn api_tokens_create(
     // 32 random bytes → 64 hex chars, prefixed with `chk_` so admins can spot
     // it as one of ours when grepping logs or env vars.
     let plaintext = format!("chk_{}", random_hex(32));
-    let token_hash = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(plaintext.as_bytes());
-        h.finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
+    // The same digest the bearer middleware looks tokens up by: one
+    // function, so minting and verifying cannot disagree.
+    let token_hash = auth::hash_token(&plaintext);
     // The 8-char prefix excludes the `chk_` marker so the UI displays
     // something compact while still being recognizable.
     let token_prefix: String = plaintext.chars().skip(4).take(8).collect();
@@ -2537,20 +2531,6 @@ async fn api_tokens_create(
         }),
         csrf_token,
     })
-}
-
-/// Read the `chalk_csrf` cookie value from raw request headers. Used by the
-/// API-token create handler when no extension is set (POST requests don't get
-/// one from the CSRF middleware).
-fn api_tokens_csrf_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
-    let cookie_str = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for c in cookie_str.split(';') {
-        let c = c.trim();
-        if let Some(v) = c.strip_prefix("chalk_csrf=") {
-            return Some(v.to_string());
-        }
-    }
-    None
 }
 
 async fn api_tokens_revoke(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Redirect {
@@ -2683,8 +2663,9 @@ async fn console_users_create(
     if form.name.trim().is_empty() {
         return redirect_err("Enter a display name.");
     }
-    if form.password.len() < 8 {
-        return redirect_err("The password must be at least 8 characters.");
+    if let Err(message) = chalk_core::models::console_user::validate_console_password(&form.password)
+    {
+        return redirect_err(&message);
     }
     let role = match form
         .role
@@ -2741,11 +2722,7 @@ async fn console_users_toggle(
         return Redirect::to(base);
     };
     if let Ok(Some(mut user)) = repo.get_console_user(&id).await {
-        use chalk_core::models::console_user::ConsoleUserStatus;
-        user.status = match user.status {
-            ConsoleUserStatus::Active => ConsoleUserStatus::Disabled,
-            ConsoleUserStatus::Disabled => ConsoleUserStatus::Active,
-        };
+        user.status = user.status.toggled();
         if let Err(e) = repo.update_console_user(&user).await {
             tracing::error!("update_console_user failed: {e}");
         } else {

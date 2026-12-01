@@ -1434,6 +1434,19 @@ pub trait RoutingRuleRepository: Send + Sync {
     async fn list_routing_rules(&self) -> Result<Vec<crate::models::routing::RoutingRule>>;
 
     async fn delete_routing_rule(&self, id: &str) -> Result<()>;
+
+    /// Ids of the technicians auto-assignment may still hand a ticket to:
+    /// console users who can sign in
+    /// ([`ConsoleUser::is_active`](crate::models::console_user::ConsoleUser::is_active)).
+    /// A rule naming anyone else is skipped for the next-best rule, the same
+    /// refusal manual assignment makes.
+    ///
+    /// `None` means this repository cannot say, and every rule stays eligible
+    /// (the behaviour before suspension was considered). The SQL drivers,
+    /// which hold `console_users` too, always answer.
+    async fn routable_technicians(&self) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
 }
 
 /// Dashboard share links (GP-5, migration 050).

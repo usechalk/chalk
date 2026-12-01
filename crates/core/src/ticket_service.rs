@@ -225,22 +225,50 @@ impl TicketService {
         // refusing the ticket — a misconfigured rule table must never block
         // someone asking for help.
         if let Some(routing) = &self.routing {
-            match routing.list_routing_rules().await {
-                Ok(rules) => {
-                    ticket.assignee_console_user_id = crate::models::routing::best_match(
-                        &rules,
-                        ticket.category.as_deref(),
-                        ticket.school_org_sourced_id.as_deref(),
-                    )
-                    .map(|r| r.assignee_console_user_id.clone());
-                }
-                Err(e) => {
-                    tracing::warn!("routing rules unavailable, ticket arrives unassigned: {e}");
-                }
-            }
+            ticket.assignee_console_user_id = Self::route(
+                routing.as_ref(),
+                ticket.category.as_deref(),
+                ticket.school_org_sourced_id.as_deref(),
+            )
+            .await;
         }
 
         Ok(ticket)
+    }
+
+    /// The technician a new ticket is routed to, if any rule applies.
+    ///
+    /// Only technicians who can still sign in are eligible: a rule naming a
+    /// suspended account falls through to the next-best rule, or to nobody.
+    /// Any failure reading the rules or the technicians downgrades to
+    /// "unassigned" — a misconfigured table must never block a ticket, and
+    /// guessing an owner we could not check is worse than leaving it in the
+    /// unassigned queue where somebody will see it.
+    async fn route(
+        routing: &dyn crate::db::repository::RoutingRuleRepository,
+        category: Option<&str>,
+        school: Option<&str>,
+    ) -> Option<String> {
+        let rules = match routing.list_routing_rules().await {
+            Ok(rules) => rules,
+            Err(e) => {
+                tracing::warn!("routing rules unavailable, ticket arrives unassigned: {e}");
+                return None;
+            }
+        };
+        let routable = match routing.routable_technicians().await {
+            Ok(routable) => routable,
+            Err(e) => {
+                tracing::warn!("technicians unavailable, ticket arrives unassigned: {e}");
+                return None;
+            }
+        };
+        crate::models::routing::best_match(&rules, category, school, |tech| {
+            routable
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|id| id == tech))
+        })
+        .map(|r| r.assignee_console_user_id.clone())
     }
 
     /// The device this requester is holding, if exactly one is known.

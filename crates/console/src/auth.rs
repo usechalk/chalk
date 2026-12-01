@@ -418,11 +418,7 @@ fn verify_password(password: &str, hash: &str) -> bool {
 
 /// Extract client IP from request headers.
 fn client_ip(req: &Request<Body>) -> Option<String> {
-    extract_client_ip(
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok()),
-    )
+    ip_from_headers(req.headers())
 }
 
 // -- Login rate limiter (per-IP token bucket) --
@@ -697,8 +693,13 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
     // The shared path has no per-person identity, so its actor is None, which
     // resolves to the anonymous "Administrator" — self-host unchanged.
     let email = form.email.trim().to_ascii_lowercase();
-    let (password_hash, actor): (String, Option<chalk_core::models::console_user::Actor>) =
-        if !email.is_empty() {
+    // `second_factor`: the account id when that account has confirmed 2FA,
+    // read from the same row the password hash came from.
+    let (password_hash, actor, second_factor): (
+        String,
+        Option<chalk_core::models::console_user::Actor>,
+        Option<String>,
+    ) = if !email.is_empty() {
             let user = match &state.console_users {
                 Some(repo) => repo.get_console_user_by_email(&email).await.ok().flatten(),
                 None => None,
@@ -706,7 +707,8 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
             match user {
                 Some(u) if u.is_active() && u.password_hash.is_some() => {
                     let actor = chalk_core::models::console_user::Actor::from_console_user(&u);
-                    (u.password_hash.clone().unwrap(), Some(actor))
+                    let second_factor = u.totp_confirmed.then(|| u.id.clone());
+                    (u.password_hash.clone().unwrap(), Some(actor), second_factor)
                 }
                 _ => {
                     // Unknown email, disabled account, or no password set. Same
@@ -757,7 +759,7 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
                     }
                 }
             };
-            (hash, None)
+            (hash, None, None)
         };
 
     // Argon2 verify is CPU-bound (~100ms); offload to a blocking thread so
@@ -797,82 +799,50 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
     // session yet — it gets a short-lived challenge and the code form. The
     // challenge token is the only thing tying step two to the verified
     // password, and it redeems exactly once.
-    if let (Some(actor_ref), Some(users)) = (actor.as_ref(), state.console_users.as_ref()) {
-        if let Ok(Some(u)) = users
-            .get_console_user(actor_ref.console_user_id().unwrap_or_default())
+    if let Some(user_id) = second_factor {
+        return totp_challenge_page(&state, &user_id)
             .await
-        {
-            if u.totp_confirmed {
-                let challenge = generate_session_token();
-                if let Err(e) = users
-                    .create_totp_challenge(&challenge, &u.id, Utc::now() + Duration::minutes(5))
-                    .await
-                {
-                    warn!("could not create a totp challenge: {e}");
-                    return LoginTemplate {
-                        sso: false,
-                        error: Some("Internal error".to_string()),
-                    }
-                    .into_response();
+            .unwrap_or_else(|| {
+                LoginTemplate {
+                    sso: false,
+                    error: Some("Internal error".to_string()),
                 }
-                return LoginTotpTemplate {
-                    challenge,
-                    error: None,
-                }
-                .into_response();
-            }
-        }
+                .into_response()
+            });
     }
 
-    // Create session, stamping the identity captured above so attribution
-    // needs no join. A shared-password login leaves these None.
-    let token = generate_session_token();
-    let session = AdminSession {
-        token: token.clone(),
-        created_at: Utc::now(),
-        expires_at: Utc::now() + Duration::hours(SESSION_DURATION_HOURS),
-        ip_address: ip.clone(),
-        actor_id: actor.as_ref().map(|a| a.id.clone()),
-        actor_label: actor.as_ref().map(|a| a.label.clone()),
-        actor_role: actor.as_ref().map(|a| a.role.as_str().to_string()),
-    };
-
-    if let Err(e) = state.repo.create_admin_session(&session).await {
-        warn!("Failed to create session: {}", e);
-        return LoginTemplate {
-            sso: false,
-            error: Some("Internal error".to_string()),
-        }
-        .into_response();
-    }
-
-    let _ = state
-        .repo
-        .log_admin_action("login", Some("Admin logged in"), ip.as_deref())
-        .await;
-
-    // Set session cookie and redirect to dashboard
-    let cookie = set_cookie(
-        SESSION_COOKIE_NAME,
-        &token,
-        &CookieAttrs {
-            same_site: SameSite::Strict,
-            http_only: true,
-            secure: state.config.chalk.cookies_secure(),
-            path: "/",
-            max_age_secs: Some(SESSION_DURATION_HOURS * 3600),
-        },
-    );
-
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::SET_COOKIE, cookie),
-            (header::LOCATION, "/".to_string()),
-        ],
-    )
-        .into_response()
+    finish_login(&state, actor, ip).await
 }
+
+/// Step one passed for an account with confirmed 2FA: mint the single-use
+/// challenge and render the code form. `None` if the challenge could not be
+/// stored. Shared by the password and SSO paths so 2FA interposes the same
+/// way after both.
+async fn totp_challenge_page(state: &Arc<AppState>, user_id: &str) -> Option<Response> {
+    let users = state.console_users.as_ref()?;
+    let challenge = generate_session_token();
+    if let Err(e) = users
+        .create_totp_challenge(
+            &challenge,
+            user_id,
+            Utc::now() + Duration::minutes(TOTP_CHALLENGE_TTL_MINUTES),
+        )
+        .await
+    {
+        warn!("could not create a totp challenge: {e}");
+        return None;
+    }
+    Some(
+        LoginTotpTemplate {
+            challenge,
+            error: None,
+        }
+        .into_response(),
+    )
+}
+
+/// How long the step-two challenge lives after a verified password.
+pub(crate) const TOTP_CHALLENGE_TTL_MINUTES: i64 = 5;
 
 // -- Magic-link (passwordless) login --
 
@@ -1274,73 +1244,80 @@ pub struct TotpLoginForm {
 /// stationary target.
 pub async fn login_totp_submit(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     axum::Form(form): axum::Form<TotpLoginForm>,
 ) -> Response {
-    let Some(users) = state.console_users.clone() else {
-        return LoginTemplate {
+    let refuse = |message: &str| {
+        LoginTemplate {
             sso: false,
-            error: Some("Invalid email or password".to_string()),
+            error: Some(message.to_string()),
         }
-        .into_response();
+        .into_response()
+    };
+    let Some(users) = state.console_users.clone() else {
+        return refuse("Invalid email or password");
     };
     let user_id = match users.take_totp_challenge(form.challenge.trim()).await {
         Ok(Some(id)) => id,
-        _ => {
-            return LoginTemplate {
-                sso: false,
-                error: Some("That sign-in attempt expired — start again.".to_string()),
-            }
-            .into_response();
-        }
+        _ => return refuse("That sign-in attempt expired — start again."),
     };
-    let Ok(Some(user)) = users.get_console_user(&user_id).await else {
-        return LoginTemplate {
-            sso: false,
-            error: Some("Invalid email or password".to_string()),
-        }
-        .into_response();
+    // Re-read the account: it may have been disabled, or had 2FA torn down,
+    // in the minutes since the password step.
+    let user = match users.get_console_user(&user_id).await {
+        Ok(Some(u)) if u.is_active() && u.totp_confirmed => u,
+        _ => return refuse("Invalid email or password"),
     };
     let Some(secret) = user.totp_secret.clone() else {
-        return LoginTemplate {
-            sso: false,
-            error: Some("Invalid email or password".to_string()),
-        }
-        .into_response();
+        return refuse("Invalid email or password");
     };
 
     let code = form.code.trim();
     let now = Utc::now().timestamp() as u64;
-    let mut ok = chalk_core::totp::verify_code(&secret, code, now);
-    if !ok {
-        // Not a valid TOTP — maybe a recovery code. Burn it on use.
-        if let Some(recovery_json) = user.totp_recovery.clone() {
-            let normalized = code.replace('-', "").to_ascii_uppercase();
-            let digest = hash_token(&normalized);
-            if let Ok(mut hashes) = serde_json::from_str::<Vec<String>>(&recovery_json) {
-                if let Some(pos) = hashes.iter().position(|h| h == &digest) {
-                    hashes.remove(pos);
-                    let remaining = serde_json::to_string(&hashes).unwrap_or_default();
-                    let _ = users.set_totp_recovery(&user.id, &remaining).await;
-                    ok = true;
-                }
-            }
-        }
-    }
+    let ok = chalk_core::totp::verify_code(&secret, code, now)
+        || spend_recovery_code(users.as_ref(), &user, code).await;
     if !ok {
         warn!("totp verification failed for a console account");
         let _ = state
             .repo
             .log_admin_action("login_failed", Some("totp"), None)
             .await;
-        return LoginTemplate {
-            sso: false,
-            error: Some("That code did not verify — sign in again.".to_string()),
-        }
-        .into_response();
+        return refuse("That code did not verify — sign in again.");
     }
 
     let actor = chalk_core::models::console_user::Actor::from_console_user(&user);
-    finish_login(&state, Some(actor), None).await
+    finish_login(&state, Some(actor), ip_from_headers(&headers)).await
+}
+
+/// Spend one recovery code, if `code` is one of the account's unused ones.
+///
+/// True only when this call removed the code from the stored list. The
+/// write is a compare-and-swap against the list we read: two sign-ins
+/// racing with the same code both match it, and only the first swap lands
+/// (ConsoleSession `RecoveryCodeSpentOnce`). A failed write is a failed
+/// sign-in, never a login with a code that stays usable.
+async fn spend_recovery_code(
+    users: &dyn chalk_core::db::repository::ConsoleUserRepository,
+    user: &chalk_core::models::console_user::ConsoleUser,
+    code: &str,
+) -> bool {
+    let Some(stored) = user.totp_recovery.as_deref() else {
+        return false;
+    };
+    let Some(remaining) = crate::account::without_recovery_code(stored, code) else {
+        return false;
+    };
+    match users.swap_totp_recovery(&user.id, stored, &remaining).await {
+        Ok(spent) => spent,
+        Err(e) => {
+            warn!("could not burn a recovery code: {e}");
+            false
+        }
+    }
+}
+
+/// Client IP from forwarded headers, for handlers that take a `HeaderMap`.
+fn ip_from_headers(headers: &HeaderMap) -> Option<String> {
+    extract_client_ip(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
 }
 
 /// Session creation + cookie + redirect, shared by the one-step and two-step
@@ -1559,23 +1536,13 @@ pub async fn login_sso_callback(
 
     // 2FA interposes exactly as it would after a password.
     if user.totp_confirmed {
-        let challenge = generate_session_token();
-        if users
-            .create_totp_challenge(&challenge, &user.id, Utc::now() + Duration::minutes(5))
+        return totp_challenge_page(&state, &user.id)
             .await
-            .is_err()
-        {
-            return sso_fail("Sign-in failed — try again.");
-        }
-        return LoginTotpTemplate {
-            challenge,
-            error: None,
-        }
-        .into_response();
+            .unwrap_or_else(|| sso_fail("Sign-in failed — try again."));
     }
 
     let actor = chalk_core::models::console_user::Actor::from_console_user(&user);
-    finish_login(&state, Some(actor), None).await
+    finish_login(&state, Some(actor), ip_from_headers(&headers)).await
 }
 
 #[cfg(test)]

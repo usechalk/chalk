@@ -85,6 +85,11 @@ pub fn best_match<'a>(
 mod tests {
     use super::*;
 
+    /// Every technician may receive tickets.
+    fn any(_: &str) -> bool {
+        true
+    }
+
     fn rule(
         id: &str,
         category: Option<&str>,
@@ -108,26 +113,26 @@ mod tests {
             rule("by-cat", Some("hardware"), None, "t-cat", 20),
             rule("both", Some("hardware"), Some("org-a"), "t-both", 10),
         ];
-        let hit = best_match(&rules, Some("hardware"), Some("org-a")).unwrap();
+        let hit = best_match(&rules, Some("hardware"), Some("org-a"), any).unwrap();
         assert_eq!(hit.assignee_console_user_id, "t-both");
 
-        let hit = best_match(&rules, Some("hardware"), Some("org-b")).unwrap();
+        let hit = best_match(&rules, Some("hardware"), Some("org-b"), any).unwrap();
         assert_eq!(
             hit.assignee_console_user_id, "t-cat",
             "school miss falls back"
         );
 
-        let hit = best_match(&rules, Some("network"), None).unwrap();
+        let hit = best_match(&rules, Some("network"), None, any).unwrap();
         assert_eq!(hit.assignee_console_user_id, "t-any", "catch-all catches");
     }
 
     #[test]
     fn category_matching_ignores_case_and_padding() {
         let rules = vec![rule("r", Some("Hardware"), None, "t", 0)];
-        assert!(best_match(&rules, Some("  hardware "), None).is_some());
-        assert!(best_match(&rules, Some("software"), None).is_none());
+        assert!(best_match(&rules, Some("  hardware "), None, any).is_some());
+        assert!(best_match(&rules, Some("software"), None, any).is_none());
         assert!(
-            best_match(&rules, None, None).is_none(),
+            best_match(&rules, None, None, any).is_none(),
             "a category rule needs a category to match"
         );
     }
@@ -138,7 +143,7 @@ mod tests {
             rule("old", Some("hardware"), None, "t-old", 60),
             rule("new", Some("hardware"), None, "t-new", 1),
         ];
-        let hit = best_match(&rules, Some("hardware"), None).unwrap();
+        let hit = best_match(&rules, Some("hardware"), None, any).unwrap();
         assert_eq!(
             hit.assignee_console_user_id, "t-old",
             "a new rule cannot silently steal traffic from an existing one"
@@ -148,7 +153,7 @@ mod tests {
     #[test]
     fn no_match_routes_nowhere() {
         let rules = vec![rule("r", Some("hardware"), Some("org-a"), "t", 0)];
-        assert!(best_match(&rules, Some("hardware"), Some("org-b")).is_none());
-        assert!(best_match(&[], Some("anything"), None).is_none());
+        assert!(best_match(&rules, Some("hardware"), Some("org-b"), any).is_none());
+        assert!(best_match(&[], Some("anything"), None, any).is_none());
     }
 }

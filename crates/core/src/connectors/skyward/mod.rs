@@ -10,7 +10,7 @@ use crate::error::{ChalkError, Result};
 
 use self::mapper::SkywardMapper;
 
-const PROVIDER_NAME: &str = "skyward";
+pub const PROVIDER_NAME: &str = "skyward";
 
 /// Skyward SIS connector implementing the OneRoster 1.1 API.
 pub struct SkywardConnector {

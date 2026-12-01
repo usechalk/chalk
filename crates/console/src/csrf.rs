@@ -83,41 +83,25 @@ fn hash_token(token: &str) -> String {
         .collect()
 }
 
-/// Extract CSRF token from cookie.
-/// The CSRF token from a request's Cookie header, for POST handlers that
-/// re-render a form and must echo the token the cookie already holds (the
-/// middleware only surfaces it as an extension on GET).
-/// Any named cookie from a request's headers.
+/// Any named cookie from a request's headers. The one cookie parser: the
+/// session, CSRF and SSO-state cookies are all read through it.
 pub fn csrf_named_cookie(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
     let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for cookie in cookies.split(';') {
-        if let Some(value) = cookie.trim().strip_prefix(&format!("{name}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    let prefix = format!("{name}=");
+    cookies
+        .split(';')
+        .find_map(|cookie| cookie.trim().strip_prefix(&prefix).map(str::to_string))
 }
 
+/// The CSRF token from a request's Cookie header, for POST handlers that
+/// re-render a form and must echo the token the cookie already holds (the
+/// middleware only surfaces it as an extension on safe methods).
 pub fn csrf_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
-    let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
-    for cookie in cookies.split(';') {
-        if let Some(value) = cookie.trim().strip_prefix(&format!("{CSRF_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    csrf_named_cookie(headers, CSRF_COOKIE_NAME)
 }
 
 fn extract_csrf_cookie(req: &Request<Body>) -> Option<String> {
-    let cookie_header = req.headers().get(header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
-    for cookie in cookie_str.split(';') {
-        let cookie = cookie.trim();
-        if let Some(value) = cookie.strip_prefix(&format!("{CSRF_COOKIE_NAME}=")) {
-            return Some(value.to_string());
-        }
-    }
-    None
+    csrf_from_headers(req.headers())
 }
 
 /// Pull the `boundary=…` token out of a `multipart/form-data` Content-Type.
@@ -196,6 +180,20 @@ fn is_csrf_exempt(path: &str) -> bool {
     CSRF_EXEMPT_PREFIXES.iter().any(|p| path.starts_with(p))
 }
 
+/// Exact paths whose mutations need no token: the sign-in forms (no session
+/// yet, so no ambient authority to forge with) and sign-out.
+const CSRF_EXEMPT_PATHS: &[&str] = &["/login", "/login/totp", "/logout", "/set-password"];
+
+/// Does this request need a valid token before its handler runs? Every
+/// mutating method (anything but GET/HEAD/OPTIONS, the same list the route
+/// gate uses) on a path that is not exempt. The check used to name
+/// POST/PUT/DELETE, so a PATCH sailed through unchecked.
+fn needs_token(method: &Method, path: &str) -> bool {
+    crate::authz::is_mutating(method)
+        && !is_csrf_exempt(path)
+        && !CSRF_EXEMPT_PATHS.contains(&path)
+}
+
 /// CSRF protection middleware.
 ///
 /// For GET requests: sets a CSRF cookie if not present.
@@ -217,7 +215,9 @@ pub async fn csrf_middleware(
     // request extensions so handlers can embed the *same* value in their
     // forms. `set_cookie_if_new` tracks whether we need to mint a cookie.
     let mut set_cookie_if_new: Option<String> = None;
-    if method == Method::GET {
+    if !crate::authz::is_mutating(&method) {
+        // Every safe method, not just GET: axum answers HEAD with the GET
+        // handler, and a form handler that extracts the token 500'd on HEAD.
         let token = match extract_csrf_cookie(&req) {
             Some(t) => t,
             None => {
@@ -230,10 +230,9 @@ pub async fn csrf_middleware(
     }
 
     // For state-changing methods, validate the token
-    if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+    if crate::authz::is_mutating(&method) {
         // Skip CSRF for login, logout, and set-password forms (no session yet).
-        if path == "/login" || path == "/login/totp" || path == "/logout" || path == "/set-password"
-        {
+        if !needs_token(&method, &path) {
             return next.run(req).await;
         }
 

@@ -2106,6 +2106,18 @@ impl PasswordRepository for SqliteRepository {
             .await?;
         Ok(())
     }
+
+    async fn set_password_hash_if_absent(&self, user_sourced_id: &str, hash: &str) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE users SET password_hash = ?1 \
+             WHERE sourced_id = ?2 AND (password_hash IS NULL OR password_hash = '')",
+        )
+        .bind(hash)
+        .bind(user_sourced_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[async_trait]
@@ -3134,6 +3146,74 @@ impl AdSyncRunRepository for SqliteRepository {
             .await?;
         Ok(rows.iter().map(row_to_ad_sync_run).collect())
     }
+
+    async fn claim_ad_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<AdSyncRun>> {
+        let claimed = claim_directory_sync_run(&self.pool, "ad_sync_runs", dry_run, stale_before)
+            .await?;
+        Ok(claimed.map(|(id, started_at)| AdSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: AdSyncRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            groups_created: 0,
+            groups_updated: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
+    }
+}
+
+/// The claim behind `claim_ad_sync_run` / `claim_entra_sync_run` (the two
+/// run tables share their shape): mark stale `running` rows failed, then
+/// insert a `running` row in ONE statement that refuses while any row is
+/// running. SQLite serialises writers, so two claimers cannot both insert.
+/// Returns the new row's id and start time, or `None` when a run is in
+/// flight. `table` is one of the two literal table names, never input.
+async fn claim_directory_sync_run(
+    pool: &sqlx::SqlitePool,
+    table: &'static str,
+    dry_run: bool,
+    stale_before: DateTime<Utc>,
+) -> Result<Option<(String, DateTime<Utc>)>> {
+    let running: Vec<(String, String)> =
+        sqlx::query_as(&format!("SELECT id, started_at FROM {table} WHERE status = 'running'"))
+            .fetch_all(pool)
+            .await?;
+    let now = Utc::now();
+    for (id, started_at) in running {
+        if parse_datetime(&started_at) < stale_before {
+            sqlx::query(&format!(
+                "UPDATE {table} SET status = 'failed', completed_at = ?2, error_details = ?3 \
+                 WHERE id = ?1 AND status = 'running'"
+            ))
+            .bind(&id)
+            .bind(datetime_to_str(&now))
+            .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+            .execute(pool)
+            .await?;
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let inserted = sqlx::query(&format!(
+        "INSERT INTO {table} (id, started_at, status, dry_run) \
+         SELECT ?1, ?2, 'running', ?3 \
+         WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE status = 'running')"
+    ))
+    .bind(&id)
+    .bind(datetime_to_str(&now))
+    .bind(dry_run as i32)
+    .execute(pool)
+    .await?;
+    Ok((inserted.rows_affected() == 1).then_some((id, now)))
 }
 
 fn row_to_entra_state(r: &sqlx::sqlite::SqliteRow) -> EntraUserState {
@@ -3289,6 +3369,28 @@ impl EntraSyncRunRepository for SqliteRepository {
             .fetch_all(&self.pool)
             .await?;
         Ok(rows.iter().map(row_to_entra_run).collect())
+    }
+
+    async fn claim_entra_sync_run(
+        &self,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<EntraSyncRun>> {
+        let claimed =
+            claim_directory_sync_run(&self.pool, "entra_sync_runs", dry_run, stale_before).await?;
+        Ok(claimed.map(|(id, started_at)| EntraSyncRun {
+            id,
+            started_at,
+            completed_at: None,
+            status: EntraRunStatus::Running,
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }))
     }
 }
 
@@ -6497,6 +6599,18 @@ impl RoutingRuleRepository for SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn routable_technicians(&self) -> Result<Option<Vec<String>>> {
+        // `ConsoleUser::is_active`, not a second copy of it in SQL.
+        let users = ConsoleUserRepository::list_console_users(self).await?;
+        Ok(Some(
+            users
+                .into_iter()
+                .filter(|u| u.is_active())
+                .map(|u| u.id)
+                .collect(),
+        ))
     }
 }
 

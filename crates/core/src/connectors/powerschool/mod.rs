@@ -11,7 +11,7 @@ use crate::error::Result;
 
 use self::mapper::PowerSchoolMapper;
 
-const PROVIDER_NAME: &str = "powerschool";
+pub const PROVIDER_NAME: &str = "powerschool";
 
 /// PowerSchool SIS connector implementing the OneRoster 1.1 API.
 pub struct PowerSchoolConnector {
