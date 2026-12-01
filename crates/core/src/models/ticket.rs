@@ -590,6 +590,22 @@ pub struct RequesterMatch {
 }
 
 impl RequesterMatch {
+    /// A roster user, by both of the identities a ticket can name them by.
+    pub fn of(user: &super::user::User) -> Self {
+        Self {
+            user_sourced_id: user.sourced_id.clone(),
+            email: user.email.clone(),
+        }
+    }
+
+    /// The same person as the comment rules see an author.
+    pub fn identity(&self) -> RequesterIdentity<'_> {
+        RequesterIdentity {
+            user_sourced_id: Some(&self.user_sourced_id),
+            email: self.email.as_deref(),
+        }
+    }
+
     /// The address as the listing SQL compares it (`LOWER(requester_email)`),
     /// or `None` when there is no usable one.
     pub fn email_lowercase(&self) -> Option<String> {

@@ -218,14 +218,13 @@ async fn may_see(state: &Arc<AppState>, headers: &HeaderMap, ticket_id: &str) ->
     owns(&ticket, &user)
 }
 
-/// The single definition of "this ticket is yours".
+/// The single definition of "this ticket is yours": the requester's roster
+/// id or address, the same [`RequesterMatch`] the portal's list pushes into
+/// SQL.
+///
+/// [`RequesterMatch`]: chalk_core::models::ticket::RequesterMatch
 pub fn owns(ticket: &chalk_core::models::ticket::Ticket, user: &User) -> bool {
-    let by_roster = ticket.requester_user_sourced_id.as_deref() == Some(&user.sourced_id);
-    let by_email = match (&ticket.requester_email, &user.email) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
-    };
-    by_roster || by_email
+    chalk_core::models::ticket::RequesterMatch::of(user).matches(ticket)
 }
 
 pub fn upload_refused(id: &str, base: &str, e: UploadError) -> Response {

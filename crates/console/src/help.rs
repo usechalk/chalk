@@ -36,7 +36,8 @@ use chalk_core::cookies::{clear_cookie, set_cookie, CookieAttrs, SameSite};
 use chalk_core::models::page::PageRequest;
 use chalk_core::models::sso::PortalSession;
 use chalk_core::models::ticket::{
-    NewTicketComment, Ticket, TicketFilter, TicketPriority, TicketScope, TicketSort,
+    NewTicketComment, RequesterMatch, Ticket, TicketFilter, TicketPriority, TicketScope,
+    TicketSort,
 };
 use chalk_core::models::user::User;
 use chalk_core::ticket_service::NewTicket;
@@ -583,6 +584,7 @@ pub async fn my_ticket(
     // `false` — the requester's view. The repository drops internal notes in
     // SQL, so one cannot arrive here and be filtered out by a template.
     let comments = tickets.list_comments(&id, false).await.unwrap_or_default();
+    let me = RequesterMatch::of(&user);
     let files = tickets.list_attachments(&id).await.unwrap_or_default();
 
     let device = match (&ticket.asset_id, state.assets.as_ref()) {
@@ -608,15 +610,22 @@ pub async fn my_ticket(
             device,
             comments: comments
                 .iter()
-                .map(|c| MyCommentView {
-                    is_mine: c.author_user_sourced_id.as_deref() == Some(&user.sourced_id),
-                    author: if c.author_user_sourced_id.as_deref() == Some(&user.sourced_id) {
-                        "You".to_string()
-                    } else {
-                        "IT".to_string()
-                    },
-                    when: c.created_at.format("%-d %B, %H:%M").to_string(),
-                    body: c.body.clone(),
+                .map(|c| {
+                    // Their emailed replies are theirs too: matched by address
+                    // as well as roster id, the rule the first-response stamp
+                    // uses. (By id alone, a reply they sent by email was shown
+                    // back to them signed "IT".)
+                    let is_mine = c.is_by_requester(&me.identity());
+                    MyCommentView {
+                        is_mine,
+                        author: if is_mine {
+                            "You".to_string()
+                        } else {
+                            "IT".to_string()
+                        },
+                        when: c.created_at.format("%-d %B, %H:%M").to_string(),
+                        body: c.body.clone(),
+                    }
                 })
                 .collect(),
             files: files.iter().map(attachment_view).collect(),
@@ -670,8 +679,12 @@ pub async fn reply(
     };
 
     // A requester's reply is never internal — there is no path from this
-    // handler that could make it one.
-    let comment = NewTicketComment::reply(&id, &user.sourced_id, &text);
+    // handler that could make it one. It carries their address as well as
+    // their roster id, so on a ticket they own by address (mailed in before
+    // their account synced) it is still recognised as theirs: it brings a
+    // finished ticket back to IT and is never counted as IT's first response.
+    let comment = NewTicketComment::reply(&id, &user.sourced_id, &text)
+        .with_author_email(user.email.clone());
     match tickets.append_comment(&comment).await {
         Ok(saved) => {
             crate::ticket_files::store_all(&state, &id, Some(saved.id), files).await;
@@ -692,10 +705,11 @@ pub async fn reply(
 ///
 /// Both identifiers, because a ticket raised by email before their account
 /// synced carries the address rather than the roster id, and it is still
-/// theirs.
+/// theirs. [`RequesterMatch`] is also the rule [`owned_by`] applies to one
+/// ticket, so the list shows exactly the tickets the detail page opens.
 fn mine(user: &User) -> TicketFilter {
     TicketFilter {
-        requester_user_sourced_id: Some(user.sourced_id.clone()),
+        requested_by: Some(RequesterMatch::of(user)),
         sort: TicketSort::UpdatedAt,
         direction: chalk_core::models::page::SortDirection::Desc,
         ..Default::default()

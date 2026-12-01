@@ -16,6 +16,13 @@ pub enum EntraSyncStatus {
 }
 
 impl EntraSyncStatus {
+    pub const ALL: [EntraSyncStatus; 4] = [
+        EntraSyncStatus::Pending,
+        EntraSyncStatus::Synced,
+        EntraSyncStatus::Error,
+        EntraSyncStatus::Disabled,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             EntraSyncStatus::Pending => "pending",
@@ -60,6 +67,12 @@ pub enum EntraRunStatus {
 }
 
 impl EntraRunStatus {
+    pub const ALL: [EntraRunStatus; 3] = [
+        EntraRunStatus::Running,
+        EntraRunStatus::Completed,
+        EntraRunStatus::Failed,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             EntraRunStatus::Running => "running",
@@ -74,6 +87,22 @@ impl EntraRunStatus {
             "failed" => EntraRunStatus::Failed,
             _ => EntraRunStatus::Running,
         }
+    }
+
+    /// The same run machine as the AD sync: `running` finishes once, as
+    /// `completed` or `failed`, and never changes again.
+    pub fn can_transition_to(&self, to: EntraRunStatus) -> bool {
+        matches!(
+            (self, to),
+            (
+                EntraRunStatus::Running,
+                EntraRunStatus::Completed | EntraRunStatus::Failed
+            )
+        )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, EntraRunStatus::Running)
     }
 }
 
@@ -120,5 +149,27 @@ mod tests {
             assert_eq!(EntraRunStatus::parse(s.as_str()), s);
         }
         assert_eq!(EntraRunStatus::parse("garbage"), EntraRunStatus::Running);
+    }
+
+    /// Entra shares the AD run machine (DirectorySyncRun) and the per-user
+    /// status vocabulary (EntraProvisioning).
+    #[test]
+    fn conforms_to_tla_directory_sync_run_and_entra_provisioning() {
+        let run = chalk_formal::Spec::load("DirectorySyncRun");
+        run.assert_strings("RunStatuses", EntraRunStatus::ALL.map(|s| s.as_str()));
+        run.assert_predicate(
+            "TerminalRunStatuses",
+            EntraRunStatus::ALL,
+            |s| s.as_str(),
+            |s| s.is_terminal(),
+        );
+        run.assert_relation(
+            "RunTransitions",
+            EntraRunStatus::ALL,
+            |s| s.as_str(),
+            |a, b| a.can_transition_to(*b),
+        );
+        let entra = chalk_formal::Spec::load("EntraProvisioning");
+        entra.assert_strings("UserStatuses", EntraSyncStatus::ALL.map(|s| s.as_str()));
     }
 }

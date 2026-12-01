@@ -29,6 +29,10 @@ pub struct AdminSession {
 impl AdminSession {
     /// Resolve the identity to act as. A session with no captured actor is the
     /// shared-password administrator.
+    ///
+    /// A named actor whose role is missing or unreadable is the *least*
+    /// privileged role, never the most: this used to fall back to `Admin`,
+    /// so a corrupt or truncated session row was promoted.
     pub fn actor(&self) -> crate::models::console_user::Actor {
         use crate::models::console_user::{Actor, ConsoleRole};
         match (&self.actor_id, &self.actor_label) {
@@ -38,8 +42,7 @@ impl AdminSession {
                 role: self
                     .actor_role
                     .as_deref()
-                    .and_then(|s| s.parse::<ConsoleRole>().ok())
-                    .unwrap_or(ConsoleRole::Admin),
+                    .map_or(ConsoleRole::ReadOnly, ConsoleRole::from_stored),
             },
             _ => Actor::shared_admin(),
         }
