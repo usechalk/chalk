@@ -3,8 +3,8 @@
 (* Webhook delivery: the outbox row, the attempt/retry state machine, and  *)
 (* two retry workers racing over one delivery.                             *)
 (*                                                                         *)
-(* Models: crates/core/src/webhooks/delivery.rs (deliver, retry_one,       *)
-(* status_after_attempt, retry_refusal), crates/model/src/webhooks/models.rs*)
+(* Models: crates/services/src/webhooks/delivery.rs (deliver, retry_one,   *)
+(* status_after_attempt, retry_refusal), crates/model/src/webhooks/models.rs *)
 (* (DeliveryStatus and its transitions), the guarded repository writes     *)
 (* claim_delivery_attempt / record_delivery_outcome, and                   *)
 (* crates/cli/src/commands/webhook.rs (`chalk webhook retry-pending`, the  *)
@@ -23,7 +23,7 @@
 (* retrying delivery always has an attempt left; every retry wait comes    *)
 (* from the schedule; and every delivery eventually settles.               *)
 (***************************************************************************)
-\* @covers crates/core/src/webhooks/delivery.rs
+\* @covers crates/services/src/webhooks/delivery.rs
 \* @covers crates/model/src/webhooks/models.rs
 \* @covers crates/cli/src/commands/webhook.rs
 EXTENDS Naturals, Sequences, FiniteSets

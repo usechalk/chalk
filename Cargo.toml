@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/model",
     "crates/db",
+    "crates/services",
     "crates/core",
     "crates/cli",
     "crates/console",
@@ -18,6 +19,7 @@ members = [
 default-members = [
     "crates/model",
     "crates/db",
+    "crates/services",
     "crates/core",
     "crates/cli",
     "crates/console",

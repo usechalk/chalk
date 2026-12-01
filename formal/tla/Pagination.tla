@@ -7,7 +7,7 @@
 (* label sheet, an audit scope, an export) reads windows until it has its *)
 (* cap or the listing ends (repository::fetch_window).                    *)
 (*                                                                         *)
-(* Models: crates/model/src/models/page.rs (PageRequest::new and its       *)
+(* Models: crates/model/src/models/page.rs (PageRequest::new and its      *)
 (* clamp, from_page_number, Page::has_more, Page::next_offset), and the   *)
 (* window loop that consumes the clamp (fetch_window, used through        *)
 (* AssetRepository::list_assets_window).                                   *)

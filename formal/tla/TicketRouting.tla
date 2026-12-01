@@ -2,8 +2,8 @@
 (***************************************************************************)
 (* Auto-assignment of a new ticket by routing rules.                       *)
 (*                                                                         *)
-(* Models: crates/model/src/models/routing.rs (best_match: specificity,     *)
-(* oldest-wins ties, the eligibility filter), crates/core/src/             *)
+(* Models: crates/model/src/models/routing.rs (best_match: specificity,   *)
+(* oldest-wins ties, the eligibility filter), crates/services/src/        *)
 (* ticket_service.rs (TicketService::route: rules, then the routable      *)
 (* technicians, then best_match; any failure means unassigned) and        *)
 (* crates/console/src/routing.rs (the settings page: a rule needs an      *)
@@ -23,7 +23,7 @@
 (* matching eligible rule means unassigned.                                *)
 (***************************************************************************)
 \* @covers crates/model/src/models/routing.rs
-\* @covers crates/core/src/ticket_service.rs
+\* @covers crates/services/src/ticket_service.rs
 \* @covers crates/console/src/routing.rs
 EXTENDS Naturals, FiniteSets, Sequences
 

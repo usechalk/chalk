@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Schema migrations, both drivers.                                        *)
 (*                                                                         *)
-(* Models: crates/db/src/db/mod.rs.                                      *)
+(* Models: crates/db/src/db/mod.rs.                                        *)
 (*  - DatabasePool::run_migrations_postgres: per tenant schema, a session  *)
 (*    advisory lock keyed by the schema name; CREATE SCHEMA and the meta   *)
 (*    table tolerate the catalog race (SQLSTATE CatalogRaceSqlstate); then *)

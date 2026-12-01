@@ -3,7 +3,7 @@
 (* SQLite and Postgres implement the same repository: the same operation   *)
 (* sequence must leave the same observable state on both.                  *)
 (*                                                                         *)
-(* Models: crates/db/src/db/sqlite.rs and crates/db/src/db/postgres.rs *)
+(* Models: crates/db/src/db/sqlite.rs and crates/db/src/db/postgres.rs     *)
 (* where their SQL dialects differ in meaning, not just spelling:          *)
 (*  1. Upserts. Postgres `INSERT ... ON CONFLICT (pk) DO UPDATE` updates   *)
 (*     the row in place. SQLite `INSERT OR REPLACE` DELETES the old row    *)

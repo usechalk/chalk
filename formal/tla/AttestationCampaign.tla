@@ -3,7 +3,7 @@
 (* Custody self-attestation (SS-2): campaigns ask every open loan's holder *)
 (* "do you still have it?", through a tokened public link answered once.   *)
 (*                                                                         *)
-(* Models: crates/model/src/models/attestation.rs (Attestation,             *)
+(* Models: crates/model/src/models/attestation.rs (Attestation,            *)
 (* AttestCondition, answered), crates/console/src/attest.rs                *)
 (* (attestations_page, start_campaign, resend_outstanding, attest_form,    *)
 (* attest_submit, loan_in_scope) and the repository's create_attestation   *)

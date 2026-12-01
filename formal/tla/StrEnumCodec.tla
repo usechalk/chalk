@@ -3,7 +3,7 @@
 (* The `str_enum!` codec: every closed enum's one canonical string form,   *)
 (* used by both database drivers, serde, Display and FromStr.              *)
 (*                                                                         *)
-(* Models: crates/model/src/models/str_enum.rs. The macro is the unit of     *)
+(* Models: crates/model/src/models/str_enum.rs. The macro is the unit of   *)
 (* behaviour: every enum it declares gets identical generated impls, so the *)
 (* spec models one representative enum, the macro's own test fixture.     *)
 (*                                                                         *)

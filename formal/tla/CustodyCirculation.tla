@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* The circulation desk: device check-out and check-in, loans, overdue.    *)
 (*                                                                         *)
-(* Models: crates/model/src/models/custody.rs (CustodyRecord, is_overdue,   *)
+(* Models: crates/model/src/models/custody.rs (CustodyRecord, is_overdue,  *)
 (* CHECKOUT_STATUSES), crates/console/src/custody.rs (check_out, check_in, *)
 (* circulation), and the repository's check_out_custody /                  *)
 (* check_in_custody transactions.                                          *)

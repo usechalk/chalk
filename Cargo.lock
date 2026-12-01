@@ -651,35 +651,9 @@ dependencies = [
 name = "chalk-core"
 version = "1.48.0"
 dependencies = [
- "aes-gcm",
- "anyhow",
- "argon2",
- "async-trait",
- "base64 0.23.1",
  "chalk-db",
- "chalk-formal",
  "chalk-model",
- "chrono",
- "csv",
- "futures-util",
- "hex",
- "hkdf",
- "hmac",
- "lettre",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "tracing",
- "urlencoding",
- "uuid",
- "wiremock",
+ "chalk-services",
 ]
 
 [[package]]
@@ -807,6 +781,34 @@ dependencies = [
  "tracing",
  "urlencoding",
  "uuid",
+]
+
+[[package]]
+name = "chalk-services"
+version = "1.48.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "base64 0.23.1",
+ "chalk-db",
+ "chalk-formal",
+ "chalk-model",
+ "chrono",
+ "csv",
+ "hex",
+ "hkdf",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "urlencoding",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

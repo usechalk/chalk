@@ -4,11 +4,11 @@
 (* target, first-response stamping, and a requester reply bringing a      *)
 (* finished ticket back to IT.                                             *)
 (*                                                                         *)
-(* Models: crates/model/src/models/ticket.rs (TicketStatus, the status      *)
+(* Models: crates/model/src/models/ticket.rs (TicketStatus, the status     *)
 (* patch builder, the first-response rule, the requester-reply reopen      *)
 (* rule), crates/console/src/tickets.rs (set_status, reclassify,           *)
 (* add_comment: each a read of the row followed by a separate              *)
-(* update_ticket), crates/core/src/ticket_service.rs (the response and     *)
+(* update_ticket), crates/services/src/ticket_service.rs (the response and *)
 (* resolution targets derived from the priority at creation) and           *)
 (* crates/console/src/api/tickets.rs (which only reads the same rows, a    *)
 (* page of up to its documented limit served in full through fetch_window, *)
@@ -29,7 +29,7 @@
 (* request finishes.                                                       *)
 (***************************************************************************)
 \* @covers crates/model/src/models/ticket.rs
-\* @covers crates/core/src/ticket_service.rs
+\* @covers crates/services/src/ticket_service.rs
 \* @covers crates/console/src/tickets.rs
 \* @covers crates/console/src/api/tickets.rs
 EXTENDS Naturals, FiniteSets

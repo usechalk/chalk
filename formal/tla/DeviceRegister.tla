@@ -4,7 +4,7 @@
 (* boundary, the plan's device-type gate, and what a date field means.     *)
 (*                                                                         *)
 (* Models: crates/console/src/asset_edit.rs (AssetForm::validate, create,  *)
-(* update, may_place_at, changed_fields) over crates/model/src/models/      *)
+(* update, may_place_at, changed_fields) over crates/model/src/models/     *)
 (* asset.rs (AssetType, Patch's Unchanged/Set/Clear, AssetPatch) and the   *)
 (* serial's UNIQUE index.                                                  *)
 (*                                                                         *)

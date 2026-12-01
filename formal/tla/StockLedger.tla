@@ -4,7 +4,7 @@
 (* consumed by repairs, adjusted, returned, deleted, and the low-stock     *)
 (* alert.                                                                  *)
 (*                                                                         *)
-(* Models: crates/model/src/models/item.rs (ItemType, Item::available,      *)
+(* Models: crates/model/src/models/item.rs (ItemType, Item::available,     *)
 (* is_low, StockLevel::crossed_low, RepairPart), crates/console/src/       *)
 (* items.rs (issue, adjust, return, delete, alert_on_low_stock_crossing),  *)
 (* crates/console/src/fees.rs add_repair_part, and the repository's        *)

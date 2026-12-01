@@ -4,11 +4,11 @@
 (* commit (claim, apply local items one atom at a time, then Google items  *)
 (* grouped, record every outcome) -> re-arm what failed.                   *)
 (*                                                                         *)
-(* Models: crates/model/src/models/change_set.rs (set and item statuses,    *)
-(* RETRYABLE, the derived display status), crates/core/src/change_plan.rs  *)
-(* (a plan is items, all `pending`, under one set), crates/core/src/       *)
+(* Models: crates/model/src/models/change_set.rs (set and item statuses,   *)
+(* RETRYABLE, the derived display status), crates/services/src/change_plan.rs *)
+(* (a plan is items, all `pending`, under one set), crates/services/src/   *)
 (* change_commit.rs (claim, the local pass over a page snapshot, the       *)
-(* remote pass, finish, and the re-arm guard), crates/core/src/            *)
+(* remote pass, finish, and the re-arm guard), crates/services/src/        *)
 (* remote_write.rs (three outcomes per device, never two),                 *)
 (* crates/console/src/preview.rs (exclude, discard, commit = enqueue),     *)
 (* crates/cli/src/commands/changeset.rs (`retry-failed`).                  *)
@@ -48,9 +48,9 @@
 (* (NoCrossScopeChangeSet).                                               *)
 (***************************************************************************)
 \* @covers crates/model/src/models/change_set.rs
-\* @covers crates/core/src/change_plan.rs
-\* @covers crates/core/src/change_commit.rs
-\* @covers crates/core/src/remote_write.rs
+\* @covers crates/services/src/change_plan.rs
+\* @covers crates/services/src/change_commit.rs
+\* @covers crates/services/src/remote_write.rs
 \* @covers crates/console/src/preview.rs
 \* @covers crates/cli/src/commands/changeset.rs
 EXTENDS Naturals, FiniteSets

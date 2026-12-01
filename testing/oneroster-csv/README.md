@@ -5,7 +5,7 @@ Synthetic OneRoster 1.1 CSV bundle + parser-correctness test for the
 
 ## What this proves
 
-✅ The `OneRosterCsvConnector` (in `crates/core/src/connectors/oneroster_csv/`)
+✅ The `OneRosterCsvConnector` (in `crates/services/src/connectors/oneroster_csv/`)
    reads a real-world OneRoster 1.1 bundle and exposes it through the
    standard `SisConnector` trait, so `chalk sync` can use a CSV directory
    as a first-class SIS source.

@@ -4,7 +4,7 @@
 (*                                                                         *)
 (* Models: crates/console/src/csrf.rs (csrf_middleware, needs_token, the   *)
 (* exempt lists, the token cookie), the cookie attributes it sets through  *)
-(* crates/model/src/cookies.rs, and the layering in                         *)
+(* crates/model/src/cookies.rs, and the layering in                        *)
 (* crates/console/src/lib.rs (`router`: the CSRF layer wraps the auth      *)
 (* layer, so a mutation is token-checked before anything else runs).       *)
 (*                                                                         *)

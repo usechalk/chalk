@@ -341,7 +341,7 @@ Findings:
   clean.** No bearer tokens, access tokens, SAML assertion bodies, OIDC ID
   tokens, reset/verification tokens, password fields, or DSN strings are
   emitted. The single sensitive-looking match —
-  `crates/core/src/connectors/oneroster_client.rs:63` — logs only the
+  `crates/services/src/connectors/oneroster_client.rs:63` — logs only the
   `token_url` (the OAuth endpoint), not the credential. Acceptable.
 - **CLI tooling intentionally prints secrets to the operator's terminal:**
   - `crates/cli/src/commands/init.rs:124` — prints the generated default

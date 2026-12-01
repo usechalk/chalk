@@ -4,7 +4,7 @@
 (* scope a token carries.                                                  *)
 (*                                                                         *)
 (* Models: crates/model/src/models/api_token.rs (ApiToken::mint, the digest *)
-(* the gate looks tokens up by, is_active), crates/model/src/models/        *)
+(* the gate looks tokens up by, is_active), crates/model/src/models/       *)
 (* token_scope.rs (TokenScope: an empty dimension is unrestricted, an      *)
 (* absent resource is allowed, an explicit false denies), the bearer gate  *)
 (* `oneroster_bearer_middleware` in crates/console/src/auth.rs, and        *)

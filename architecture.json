@@ -66,12 +66,12 @@
         }
       }
     },
-    "chalk-core": {
-      "root": "crates/core",
-      "description": "Domain core: SIS connectors and the domain services every other crate builds on; re-exports chalk-model and chalk-db under their historical paths.",
-      "tags": ["layer:domain"],
+    "chalk-services": {
+      "root": "crates/services",
+      "description": "Domain services: SIS connectors, the OneRoster CSV codec, migration importers, and the services (sync, change plan/commit, jobs, tickets, inbound mail, attachments, webhooks) built on chalk-model's repository ports.",
+      "tags": ["layer:domain", "domain:service"],
       "modules": {
-        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations and chalk-model / chalk-db re-exports only."},
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
         "connectors": {
           "tags": ["tier:connector"],
           "description": "SIS connectors (PowerSchool, Infinite Campus, Skyward, OneRoster API/CSV)."
@@ -91,22 +91,31 @@
         "passwords": {"tags": ["tier:service"], "description": "Default password generation from roster data."},
         "webhooks": {
           "tags": ["tier:service"],
-          "description": "Webhook delivery, scoping, signing and change-set payloads."
+          "description": "Webhook delivery, scoping, signing and change-set payloads; re-exports chalk-model's webhooks::models."
         }
       },
       "moduleConstraints": [
         {
           "sourceTag": "tier:connector",
           "onlyDependOnModulesWithTags": ["tier:connector"],
-          "bannedExternalImports": ["sqlx", "lettre", "chalk-db"]
+          "bannedExternalImports": ["sqlx", "lettre", "chalk-model::repository"],
+          "description": "Connectors and codecs turn external data into the model's types; they never touch storage, not even through the ports."
         },
         {
           "sourceTag": "tier:service",
           "onlyDependOnModulesWithTags": ["tier:connector", "tier:service"],
-          "bannedExternalImports": ["sqlx", "lettre", "chalk-db"],
+          "bannedExternalImports": ["sqlx", "lettre"],
           "description": "Services reach storage through chalk-model's repository ports and mail through mail::Notifier."
         }
       ]
+    },
+    "chalk-core": {
+      "root": "crates/core",
+      "description": "Facade: re-exports chalk-model, chalk-db and chalk-services under the historical chalk_core:: paths, which crates outside this workspace build against.",
+      "tags": ["layer:domain", "domain:facade"],
+      "modules": {
+        "crate": {"tags": ["tier:root"], "description": "lib.rs: pub use re-exports only."}
+      }
     },
     "chalk-console": {
       "root": "crates/console",
@@ -399,6 +408,24 @@
       "onlyDependOnLibsWithTags": ["domain:model", "layer:foundation"],
       "bannedExternalImports": ["reqwest", "lettre"],
       "description": "Persistence implements the model's ports and makes no network calls."
+    },
+    {
+      "sourceTag": "domain:service",
+      "kinds": ["normal", "build"],
+      "onlyDependOnLibsWithTags": ["domain:model", "layer:foundation"],
+      "bannedExternalImports": ["sqlx", "lettre"],
+      "description": "Services reach storage only through chalk-model's repository ports and mail only through mail::Notifier, so an edit in persistence never rebuilds them."
+    },
+    {
+      "sourceTag": "domain:service",
+      "kinds": ["dev"],
+      "onlyDependOnLibsWithTags": ["domain:model", "domain:persistence", "layer:foundation"],
+      "description": "Service tests run against the real SQLite repository; a dev-dependency never reaches the services' own build or anything that depends on them."
+    },
+    {
+      "sourceTag": "domain:facade",
+      "onlyDependOnLibsWithTags": ["domain:model", "domain:persistence", "domain:service"],
+      "description": "chalk-core only re-exports the domain crates."
     },
     {
       "sourceTag": "layer:foundation",

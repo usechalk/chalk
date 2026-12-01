@@ -3,7 +3,7 @@
 (* Procurement (GP-3): the managed funding-source list and purchase        *)
 (* orders, matched to devices by name and by PO number.                    *)
 (*                                                                         *)
-(* Models: crates/model/src/models/procurement.rs (FundingSource,           *)
+(* Models: crates/model/src/models/procurement.rs (FundingSource,          *)
 (* PurchaseOrder, PurchaseOrderRow) and crates/console/src/procurement.rs  *)
 (* (create/delete of each, and the notices they land on), with the         *)
 (* repository's single-statement guarded deletes and UNIQUE names.         *)

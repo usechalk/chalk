@@ -1,7 +1,7 @@
 ------------------------------ MODULE LdapServerUri ------------------------------
 (***************************************************************************)
 (* LDAP server URIs: parse_ldap_uri / build_ldap_uri                       *)
-(* (crates/model/src/ldap.rs), shared by the hosted runtime (which stores  *)
+(* (crates/model/src/ldap.rs), shared by the hosted runtime (which stores *)
 (* host, port and use_tls in separate columns) and the console form       *)
 (* (which forgives a full URI pasted into the Host field).                 *)
 (*                                                                         *)
