@@ -51,6 +51,13 @@ impl ConsoleRole {
     pub fn can_manage_console_users(&self) -> bool {
         matches!(self, ConsoleRole::Admin)
     }
+
+    /// Decode a stored role, failing closed: a value this build cannot read
+    /// is the least privileged role, never the most. Shared by both database
+    /// drivers and by session decoding so the rule exists once.
+    pub fn from_stored(s: &str) -> Self {
+        ConsoleRole::parse(s).unwrap_or(ConsoleRole::ReadOnly)
+    }
 }
 
 str_enum! {
@@ -61,6 +68,44 @@ str_enum! {
         Disabled => "disabled",
     }
     with_default
+}
+
+impl ConsoleUserStatus {
+    /// Decode a stored status, failing closed: an unreadable value cannot
+    /// sign in. (Both drivers used to read it as `Active`.)
+    pub fn from_stored(s: &str) -> Self {
+        ConsoleUserStatus::parse(s).unwrap_or(ConsoleUserStatus::Disabled)
+    }
+
+    /// The status a toggle moves to. The only two transitions there are.
+    pub fn toggled(self) -> Self {
+        match self {
+            ConsoleUserStatus::Active => ConsoleUserStatus::Disabled,
+            ConsoleUserStatus::Disabled => ConsoleUserStatus::Active,
+        }
+    }
+
+    /// May an account in this status sign in and keep using a session?
+    pub fn may_sign_in(self) -> bool {
+        matches!(self, ConsoleUserStatus::Active)
+    }
+}
+
+/// Shortest password a console account may be given, in characters. One
+/// rule for the console form and the `chalk console-users add` bootstrap,
+/// which used to accept any non-empty password.
+pub const MIN_CONSOLE_PASSWORD_CHARS: usize = 8;
+
+/// Validate a new console-account password against [`MIN_CONSOLE_PASSWORD_CHARS`].
+/// Counted in characters, not bytes, so a multi-byte password is not
+/// credited with length it does not have.
+pub fn validate_console_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_CONSOLE_PASSWORD_CHARS {
+        return Err(format!(
+            "The password must be at least {MIN_CONSOLE_PASSWORD_CHARS} characters."
+        ));
+    }
+    Ok(())
 }
 
 /// A person who signs in to the console.
@@ -87,7 +132,7 @@ pub struct ConsoleUser {
 
 impl ConsoleUser {
     pub fn is_active(&self) -> bool {
-        matches!(self.status, ConsoleUserStatus::Active)
+        self.status.may_sign_in()
     }
 }
 

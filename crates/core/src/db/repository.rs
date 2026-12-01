@@ -920,8 +920,14 @@ pub trait ConsoleUserRepository: Send + Sync {
     /// Tear 2FA down entirely.
     async fn clear_totp(&self, id: &str) -> Result<bool>;
 
-    /// Replace the stored recovery-code digests (after one is burned).
-    async fn set_totp_recovery(&self, id: &str, recovery_json: &str) -> Result<bool>;
+    /// Burn a recovery code: replace the stored digests with `replacement`
+    /// only if they are still exactly `expected` (compare-and-swap).
+    /// `Ok(false)` means another sign-in changed them first, so the code
+    /// the caller matched may already be spent. A plain overwrite let two
+    /// concurrent sign-ins both spend one code (ConsoleSession
+    /// RecoveryCodeSpentOnce).
+    async fn swap_totp_recovery(&self, id: &str, expected: &str, replacement: &str)
+        -> Result<bool>;
 
     /// Store a short-lived post-password challenge; login step two redeems it.
     async fn create_totp_challenge(
@@ -1407,12 +1413,23 @@ pub trait PermissionSetRepository: Send + Sync {
     /// their role preset.
     async fn delete_permission_set(&self, id: &str) -> Result<bool>;
 
-    /// The authz row the middleware resolves per request. `None` when the
-    /// user does not exist.
+    /// The authz row: set assignment and site grants, read in one statement
+    /// (it delegates to [`Self::get_console_access`]). `None` when the user
+    /// does not exist.
     async fn get_console_authz(
         &self,
         console_user_id: &str,
     ) -> Result<Option<crate::models::permission::ConsoleAuthz>>;
+
+    /// What the middleware resolves per request: role, status, set
+    /// assignment and site grants, in ONE statement so they all come from
+    /// the same committed state (two reads let a concurrent change produce
+    /// a principal wider than any configured). `None` when the user does
+    /// not exist.
+    async fn get_console_access(
+        &self,
+        console_user_id: &str,
+    ) -> Result<Option<crate::models::permission::ConsoleAccess>>;
 
     /// Replace a user's set assignment and site grants atomically.
     async fn set_console_authz(

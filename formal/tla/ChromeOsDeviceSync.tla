@@ -258,6 +258,16 @@ RunRowEndsOnce ==
             \/ <<rs[r].status, rs'[r].status>> \in RunTransitions
             \/ (rs[r].phase = "off" /\ rs'[r].status = "running")]_vars
 
+\* A run that fails fetching before it ingested anything leaves the resume
+\* point exactly as it found it: a failure never costs the next run progress
+\* this run did not make (TLC's counterexample against dropping the resume
+\* point when the fallback walk also failed).
+FailureKeepsTheResumePoint ==
+    [][\A r \in Runs:
+         (/\ rs[r].phase = "fetching" /\ rs'[r].status = "failed"
+          /\ rs[r].lastPage = 0 /\ ~rs[r].dry)
+            => cursor'.token = rs[r].resume]_vars
+
 \* No stored token can wedge the sync: a full walk always completes again.
 SyncNeverWedged == []<>(cursor.status = "idle")
 =============================================================================

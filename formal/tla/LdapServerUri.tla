@@ -47,7 +47,7 @@ LastColon(s, i) == IF i = 0 THEN 0 ELSE IF Char(s, i) = ":" THEN i ELSE LastColo
 HasColon(s) == LastColon(s, Len(s)) > 0
 Bracketed(s) == Len(s) > 0 /\ Char(s, 1) = "[" /\ Char(s, Len(s)) = "]"
 \* The u16 port strings the model's inputs contain; anything else is not one.
-PortValue == ("636" :> 636) @@ ("389" :> 389)
+PortValue == ("636" :> 636) @@ ("389" :> 389) @@ ("1" :> 1)
 
 \* ---- parse_ldap_uri -------------------------------------------------------
 SplitPort(rest) ==
@@ -82,29 +82,31 @@ Schemes   == {"ldaps://", "ldap://", ""}
 Hosts     == {"dc.example.com", "[::1]", "fe80::1", ""}
 PortParts == {"", ":636", ":", ":99999", ":x"}
 Inputs    == {sc \o h \o p : sc \in Schemes, h \in Hosts, p \in PortParts}
-Ports     == {<<>>, <<636>>, <<389>>}
+Ports     == {<<>>, <<636>>, <<389>>, <<1>>}
 
-VARIABLES input, result
-vars == <<input, result>>
+VARIABLES input, result, done
+vars == <<input, result, done>>
 
 TypeOK ==
     /\ input \in Inputs
-    /\ result \in {"unparsed"} \cup (BOOLEAN \X BOOLEAN \X STRING \X {<<>>, <<636>>, <<389>>})
+    /\ result[1] \in BOOLEAN /\ result[2] \in BOOLEAN
+    /\ result[3] \in STRING /\ result[4] \in Ports
+    /\ done \in BOOLEAN
 
-Init == input \in Inputs /\ result = "unparsed"
-ParseIt == result = "unparsed" /\ result' = Parse(input) /\ UNCHANGED input
-Parsed == result # "unparsed" /\ UNCHANGED vars
+Init == input \in Inputs /\ result = <<FALSE, FALSE, "", <<>>>> /\ done = FALSE
+ParseIt == ~done /\ result' = Parse(input) /\ done' = TRUE /\ UNCHANGED input
+Parsed == done /\ UNCHANGED vars
 Next == ParseIt \/ Parsed
 Spec == Init /\ [][Next]_vars /\ WF_vars(ParseIt)
 
 \* ---- Properties -----------------------------------------------------------
 NoSchemeMeansTls ==
-    result # "unparsed" /\ result[1] /\ ~StartsWith(input, "ldap://") => result[2]
+    done /\ result[1] /\ ~StartsWith(input, "ldap://") => result[2]
 
 EmptyHostNeverParses ==
-    result # "unparsed" /\ input \in {"", "ldaps://", "ldap://"} => ~result[1]
+    done /\ input \in {"", "ldaps://", "ldap://"} => ~result[1]
 
-ParsedHostIsNotEmpty == result # "unparsed" /\ result[1] => result[3] # ""
+ParsedHostIsNotEmpty == done /\ result[1] => result[3] # ""
 
 RoundTrip ==
     \A tls \in BOOLEAN, h \in Hosts \ {""}, p \in Ports :
@@ -112,5 +114,5 @@ RoundTrip ==
             wantHost == IF p # <<>> /\ HasColon(h) /\ ~Bracketed(h) THEN "[" \o h \o "]" ELSE h
         IN back = <<TRUE, tls, wantHost, p>>
 
-Terminates == <>(result # "unparsed")
+Terminates == <>done
 =============================================================================

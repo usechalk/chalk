@@ -228,7 +228,7 @@ pub struct ReportViewTemplate {
     pub inventory_href: String,
 }
 
-async fn bucket_label(
+pub(crate) async fn bucket_label(
     state: &Arc<AppState>,
     dimension: ReportDimension,
     value: &Option<String>,

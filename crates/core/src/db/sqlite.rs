@@ -4963,14 +4963,10 @@ fn console_user_from_row(r: &sqlx::sqlite::SqliteRow) -> ConsoleUser {
         email: r.get("email"),
         display_name: r.get("display_name"),
         password_hash: r.get("password_hash"),
-        role: r
-            .get::<String, _>("role")
-            .parse()
-            .unwrap_or(ConsoleRole::Technician),
-        status: r
-            .get::<String, _>("status")
-            .parse()
-            .unwrap_or(ConsoleUserStatus::Active),
+        // Fail closed on an unreadable value (it used to read as an active
+        // technician): see `ConsoleRole::from_stored`.
+        role: ConsoleRole::from_stored(&r.get::<String, _>("role")),
+        status: ConsoleUserStatus::from_stored(&r.get::<String, _>("status")),
         totp_secret: r.get("totp_secret"),
         totp_confirmed: r.get::<i64, _>("totp_confirmed") != 0,
         totp_recovery: r.get("totp_recovery"),
@@ -5087,13 +5083,19 @@ impl ConsoleUserRepository for SqliteRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn set_totp_recovery(&self, id: &str, recovery_json: &str) -> Result<bool> {
+    async fn swap_totp_recovery(
+        &self,
+        id: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE console_users SET totp_recovery = ?2, updated_at = datetime('now') \
-             WHERE id = ?1",
+            "UPDATE console_users SET totp_recovery = ?3, updated_at = datetime('now') \
+             WHERE id = ?1 AND totp_recovery = ?2",
         )
         .bind(id)
-        .bind(recovery_json)
+        .bind(expected)
+        .bind(replacement)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -5119,17 +5121,18 @@ impl ConsoleUserRepository for SqliteRepository {
     }
 
     async fn take_totp_challenge(&self, token: &str) -> Result<Option<String>> {
-        let row =
-            sqlx::query("SELECT console_user_id, expires_at FROM totp_challenges WHERE token = ?1")
-                .bind(token)
-                .fetch_optional(&self.pool)
-                .await?;
         // Single use, success or not: a guessed-at token must not be
-        // retryable against the same challenge.
-        sqlx::query("DELETE FROM totp_challenges WHERE token = ?1")
-            .bind(token)
-            .execute(&self.pool)
-            .await?;
+        // retryable against the same challenge. One statement, as Postgres
+        // does: a SELECT followed by a DELETE let concurrent redemptions all
+        // read the row before any deleted it, so N parallel guesses rode one
+        // challenge (ConsoleSession ChallengeRedeemedOnce).
+        let row = sqlx::query(
+            "DELETE FROM totp_challenges WHERE token = ?1 \
+             RETURNING console_user_id, expires_at",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.and_then(|r| {
             let expires = parse_datetime(&r.get::<String, _>("expires_at"));
             (expires > Utc::now()).then(|| r.get("console_user_id"))
@@ -5649,29 +5652,45 @@ impl PermissionSetRepository for SqliteRepository {
     }
 
     async fn get_console_authz(&self, console_user_id: &str) -> Result<Option<ConsoleAuthz>> {
-        let user = sqlx::query(
-            "SELECT permission_set_id, include_unscoped FROM console_users WHERE id = ?1",
-        )
-        .bind(console_user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(user) = user else {
-            return Ok(None);
-        };
-        let sites: Vec<String> = sqlx::query(
-            "SELECT school_org_sourced_id FROM console_user_sites \
-             WHERE console_user_id = ?1 ORDER BY school_org_sourced_id",
+        Ok(self
+            .get_console_access(console_user_id)
+            .await?
+            .map(|a| a.authz))
+    }
+
+    async fn get_console_access(
+        &self,
+        console_user_id: &str,
+    ) -> Result<Option<crate::models::permission::ConsoleAccess>> {
+        // ONE statement: the account row and its site grants from the same
+        // committed state. Two reads let an administrator's change land in
+        // between and yield the old set with the new grants (ConsoleAuthorization
+        // NoWidening). A LEFT JOIN keeps an account with no grants as one row.
+        let rows = sqlx::query(
+            "SELECT u.role, u.status, u.permission_set_id, u.include_unscoped, \
+                    s.school_org_sourced_id AS site \
+             FROM console_users u \
+             LEFT JOIN console_user_sites s ON s.console_user_id = u.id \
+             WHERE u.id = ?1 \
+             ORDER BY s.school_org_sourced_id",
         )
         .bind(console_user_id)
         .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|r| r.get("school_org_sourced_id"))
-        .collect();
-        Ok(Some(ConsoleAuthz {
-            permission_set_id: user.get("permission_set_id"),
-            include_unscoped: user.get::<i64, _>("include_unscoped") != 0,
-            sites,
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::models::permission::ConsoleAccess {
+            role: ConsoleRole::from_stored(&first.get::<String, _>("role")),
+            status: ConsoleUserStatus::from_stored(&first.get::<String, _>("status")),
+            authz: ConsoleAuthz {
+                permission_set_id: first.get("permission_set_id"),
+                include_unscoped: first.get::<i64, _>("include_unscoped") != 0,
+                sites: rows
+                    .iter()
+                    .filter_map(|r| r.get::<Option<String>, _>("site"))
+                    .collect(),
+            },
         }))
     }
 

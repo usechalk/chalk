@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Chalk architecture manifest",
+  "description": "Schema for architecture.json, the Nx-style map of the Chalk workspace that scripts/architecture-lint.sh enforces against the code. Crates and modules are derived from cargo metadata and the src tree on every run; this file only states intent (tags, constraints, exceptions).",
+  "type": "object",
+  "required": ["$schema", "version", "projects", "depConstraints", "moduleConstraints", "exceptions"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "Relative path to this schema, so editors validate the manifest.",
+      "type": "string"
+    },
+    "$comment": {
+      "type": "string"
+    },
+    "version": {
+      "description": "Manifest format version.",
+      "const": 1
+    },
+    "projects": {
+      "description": "One entry per workspace member, keyed by package name. The lint fails when a crate exists that is not declared here, or a declared project no longer exists.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/projectName" },
+      "additionalProperties": { "$ref": "#/$defs/project" }
+    },
+    "depConstraints": {
+      "description": "Crate-level rules (Nx @nx/enforce-module-boundaries depConstraints). Every rule whose sourceTag matches one of a project's tags applies to every workspace dependency of that project (normal, build and dev).",
+      "type": "array",
+      "items": { "$ref": "#/$defs/depConstraint" }
+    },
+    "moduleConstraints": {
+      "description": "Module-level rules that apply inside every project, in addition to each project's own moduleConstraints.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/moduleConstraint" }
+    },
+    "exceptions": {
+      "description": "Edges tolerated today. A ratchet: each listed edge must still be observed violating a constraint or closing a cycle, or the lint fails as stale.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/exception" }
+    }
+  },
+  "$defs": {
+    "projectName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "moduleKey": {
+      "description": "\"crate\" for the code in lib.rs/main.rs, or a module path such as \"db\" or \"webhooks::models\".",
+      "type": "string",
+      "pattern": "^(crate|[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*)$"
+    },
+    "tag": {
+      "description": "A namespaced tag such as layer:domain, tier:service or scope:helpdesk.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*:[a-z0-9][a-z0-9-]*$"
+    },
+    "tagPattern": {
+      "description": "A tag, or a glob over tags (\"*\", \"scope:*\").",
+      "type": "string",
+      "pattern": "^(\\*|[a-z][a-z0-9-]*:(\\*|[a-z0-9][a-z0-9-]*\\*?))$"
+    },
+    "tags": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/tag" }
+    },
+    "tagPatterns": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/tagPattern" }
+    },
+    "externalPatterns": {
+      "description": "Glob patterns over external package names as written in Cargo.toml (\"axum\", \"askama*\").",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9_*-]+$" }
+    },
+    "project": {
+      "type": "object",
+      "required": ["root", "description", "tags", "modules"],
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "description": "The crate directory relative to the workspace root; must match cargo metadata.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_./-]+$"
+        },
+        "description": { "type": "string", "minLength": 1 },
+        "tags": { "$ref": "#/$defs/tags" },
+        "devDependencyOnly": {
+          "description": "When true, other crates may depend on this one only as a dev-dependency.",
+          "type": "boolean"
+        },
+        "modules": {
+          "description": "Every top-level module of the crate (src/<m>.rs or src/<m>/), plus \"crate\". Nested keys such as \"webhooks::models\" may refine a module; a reference resolves to the most specific declared key.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/moduleKey" },
+          "additionalProperties": { "$ref": "#/$defs/module" }
+        },
+        "moduleConstraints": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/moduleConstraint" }
+        }
+      }
+    },
+    "module": {
+      "type": "object",
+      "required": ["tags"],
+      "additionalProperties": false,
+      "properties": {
+        "tags": { "$ref": "#/$defs/tags" },
+        "description": { "type": "string", "minLength": 1 }
+      }
+    },
+    "depConstraint": {
+      "type": "object",
+      "required": ["sourceTag"],
+      "minProperties": 2,
+      "additionalProperties": false,
+      "properties": {
+        "sourceTag": { "$ref": "#/$defs/tagPattern" },
+        "onlyDependOnLibsWithTags": { "$ref": "#/$defs/tagPatterns" },
+        "notDependOnLibsWithTags": { "$ref": "#/$defs/tagPatterns" },
+        "bannedExternalImports": { "$ref": "#/$defs/externalPatterns" },
+        "description": { "type": "string", "minLength": 1 }
+      }
+    },
+    "moduleConstraint": {
+      "type": "object",
+      "required": ["sourceTag"],
+      "minProperties": 2,
+      "additionalProperties": false,
+      "properties": {
+        "sourceTag": { "$ref": "#/$defs/tagPattern" },
+        "onlyDependOnModulesWithTags": { "$ref": "#/$defs/tagPatterns" },
+        "notDependOnModulesWithTags": { "$ref": "#/$defs/tagPatterns" },
+        "bannedExternalImports": { "$ref": "#/$defs/externalPatterns" },
+        "description": { "type": "string", "minLength": 1 }
+      }
+    },
+    "endpoint": {
+      "description": "A project (\"chalk-devices\"), a module of a project (\"chalk-console::fees\"), or an external package (\"extern:sqlx\").",
+      "type": "string",
+      "pattern": "^([a-z][a-z0-9-]*(::(crate|[a-z_][a-z0-9_]*(::[a-z_][a-z0-9_]*)*))?|extern:[A-Za-z0-9_-]+)$"
+    },
+    "endpoints": {
+      "anyOf": [
+        { "$ref": "#/$defs/endpoint" },
+        {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/endpoint" }
+        }
+      ]
+    },
+    "exception": {
+      "type": "object",
+      "required": ["from", "to", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "$ref": "#/$defs/endpoints" },
+        "to": { "$ref": "#/$defs/endpoints" },
+        "reason": {
+          "description": "Why the edge is tolerated today, and the refactor that would remove it.",
+          "type": "string",
+          "minLength": 20
+        }
+      }
+    }
+  }
+}

@@ -98,12 +98,25 @@ pub async fn collect(
         });
     }
     if let Some(custody) = &state.custody {
-        let open = custody.list_open_custody().await.unwrap_or_default();
+        let mut open = custody.list_open_custody().await.unwrap_or_default();
+        // The loans count is a count of devices, so it obeys the same site
+        // boundary as the device counts above it.
+        if let (Some(p), Some(assets)) = (principal, &state.assets) {
+            if p.scope.schools().is_some() {
+                let mut inside = Vec::with_capacity(open.len());
+                for loan in open {
+                    if matches!(
+                        assets.get_asset(&loan.asset_id).await,
+                        Ok(Some(a)) if p.permits_school(a.school_org_sourced_id.as_deref())
+                    ) {
+                        inside.push(loan);
+                    }
+                }
+                open = inside;
+            }
+        }
         let now = Utc::now();
-        let overdue = open
-            .iter()
-            .filter(|c| c.due_at.is_some_and(|d| d < now))
-            .count() as i64;
+        let overdue = open.iter().filter(|c| c.is_overdue(now)).count() as i64;
         stats.push(StatCard {
             label: "Devices out",
             value: open.len() as i64,
@@ -122,10 +135,7 @@ pub async fn collect(
         for item in items.list_all_items().await.unwrap_or_default() {
             let issued = items.issued_quantity(&item.id).await.unwrap_or(0);
             let consumed = items.repair_consumed_quantity(&item.id).await.unwrap_or(0);
-            if item
-                .low_stock_threshold
-                .is_some_and(|t| item.quantity_total - issued - consumed <= t)
-            {
+            if item.is_low(item.available(issued, consumed)) {
                 low += 1;
             }
         }
@@ -149,17 +159,21 @@ pub async fn collect(
                 .unwrap_or_default();
             let max = buckets.iter().map(|b| b.count).max().unwrap_or(0).max(1);
             let total = buckets.iter().map(|b| b.count).sum();
+            let mut rows = Vec::with_capacity(buckets.len());
+            for b in &buckets {
+                rows.push(WidgetRow {
+                    // The report page's own labels (school names, not ids),
+                    // so a widget reads the same as the report it shows.
+                    label: crate::report_builder::bucket_label(state, report.group_by, &b.group_value)
+                        .await,
+                    count: b.count,
+                    pct: b.count * 100 / max,
+                });
+            }
             widgets.push(Widget {
                 name: report.name.clone(),
                 total,
-                rows: buckets
-                    .iter()
-                    .map(|b| WidgetRow {
-                        label: b.group_value.clone().unwrap_or_else(|| "—".to_string()),
-                        count: b.count,
-                        pct: b.count * 100 / max,
-                    })
-                    .collect(),
+                rows,
             });
         }
     }
@@ -179,6 +193,20 @@ pub struct DashboardTemplate {
     pub csrf_token: String,
 }
 
+/// Whether this principal may see, mint and revoke share links.
+///
+/// A share speaks for the whole district (it renders with no principal), so
+/// handing out its token is only for a principal who could see the whole
+/// district anyway: report-building permission AND no site boundary. Before
+/// this, the manage list printed every live token to anyone who could open
+/// the dashboard — a building technician with only `reports.view` could open
+/// a token and read district-wide numbers, and one with `reports.build`
+/// could mint a district-wide link of their own.
+pub(crate) fn may_manage_shares(principal: &crate::authz::Principal) -> bool {
+    principal.allows(chalk_core::models::permission::Permission::ReportsBuild)
+        && principal.scope.schools().is_none()
+}
+
 /// `GET /devices/dashboard`
 pub async fn dashboard_page(
     State(state): State<Arc<AppState>>,
@@ -187,8 +215,10 @@ pub async fn dashboard_page(
 ) -> Response {
     let data = collect(&state, Some(&principal)).await;
     let shares = match &state.dashboard_shares {
-        Some(s) => s.list_dashboard_shares().await.unwrap_or_default(),
-        None => Vec::new(),
+        Some(s) if may_manage_shares(&principal) => {
+            s.list_dashboard_shares().await.unwrap_or_default()
+        }
+        _ => Vec::new(),
     };
     DashboardTemplate {
         nav: crate::nav::Nav::new(&state.config, "devices"),
@@ -203,10 +233,16 @@ pub async fn dashboard_page(
 }
 
 /// `POST /devices/dashboard/share` — mint a link.
-pub async fn create_share(State(state): State<Arc<AppState>>) -> Response {
+pub async fn create_share(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
     let Some(shares) = state.dashboard_shares.clone() else {
         return Redirect::to(DASHBOARD_PATH).into_response();
     };
+    if !may_manage_shares(&principal) {
+        return Redirect::to(DASHBOARD_PATH).into_response();
+    }
     let token = crate::csrf::generate_csrf_token();
     if let Err(e) = shares.create_dashboard_share(&token).await {
         tracing::error!("create_dashboard_share failed: {e}");
@@ -218,9 +254,14 @@ pub async fn create_share(State(state): State<Arc<AppState>>) -> Response {
 pub async fn revoke_share(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
 ) -> Response {
-    if let Some(shares) = state.dashboard_shares.clone() {
-        let _ = shares.revoke_dashboard_share(&token).await;
+    if let (Some(shares), true) = (state.dashboard_shares.clone(), may_manage_shares(&principal)) {
+        if let Err(e) = shares.revoke_dashboard_share(&token).await {
+            // A revoke that silently fails leaves a link live that the
+            // operator believes is dead.
+            tracing::error!("could not revoke a dashboard share: {e}");
+        }
     }
     Redirect::to(DASHBOARD_PATH).into_response()
 }
