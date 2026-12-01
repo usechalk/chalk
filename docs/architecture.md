@@ -7,24 +7,49 @@ Chalk is a Rust workspace monorepo that compiles into a single binary. The archi
 ```
 chalk (workspace)
 ├── crates/
-│   ├── core/          # Data models, DB, connectors, sync engine
+│   ├── model/         # chalk-model: data models, config, repository traits, errors
+│   ├── db/            # chalk-db: SQLite/Postgres repositories, migrations
+│   ├── services/      # chalk-services: connectors, sync engine, domain services
+│   ├── core/          # chalk-core: facade re-exporting the three above
 │   ├── cli/           # Binary entry point and CLI commands
 │   ├── console/       # Web admin UI (Askama + HTMX)
 │   ├── idp/           # SAML 2.0 identity provider
 │   ├── google-sync/   # Google Workspace provisioning
+│   ├── ad-sync/       # Active Directory / Entra ID provisioning
+│   ├── devices/       # MDM device sync and the matching ladder
 │   ├── agent/         # AI diagnostic agent
 │   ├── marketplace/   # App marketplace integrations
-│   └── telemetry/     # Anonymous usage telemetry
+│   ├── telemetry/     # Anonymous usage telemetry
+│   └── formal/        # Test-only glue between the TLA+ specs and the code
 ├── migrations/
 │   └── sqlite/        # SQL migration scripts
 └── docs/              # Documentation
 ```
 
-## Core Crate (`chalk-core`)
+## Domain crates (`chalk-model`, `chalk-db`, `chalk-services`, `chalk-core`)
 
-The foundation crate with no dependencies on other Chalk crates.
+The domain is split into three crates so an edit recompiles only what
+depends on it:
 
-### Models (`models/`)
+| Crate | Holds | Depends on |
+|---|---|---|
+| `chalk-model` | `models/`, `config`, the repository traits (`repository`), `error`, `crypto`, `auth`, `totp`, `cookies`, `http`, `email`, `mail`, `ldap`, `analytics` | no other Chalk crate |
+| `chalk-db` | `db/`: pool setup, migrations, secret sealing, `SqliteRepository`, `PostgresRepository` | `chalk-model` |
+| `chalk-services` | `connectors/`, `oneroster_csv/`, `migration/`, `sync`, `change_plan`, `change_commit`, `jobs`, `ticket_service`, `inbound_email`, `attachments`, `webhooks`, ... | `chalk-model` (`chalk-db` only for its tests) |
+| `chalk-core` | nothing: `pub use` of the three crates | all three |
+
+Services reach storage only through the repository traits, so a change in
+`chalk-db` never recompiles `chalk-services`, and neither of them is
+recompiled by the other. `chalk-core` keeps every historical
+`chalk_core::…` path working (`chalk_core::db` is `chalk_db::db`,
+`chalk_core::models` is `chalk_model::models`, and so on);
+`crates/core/tests/public_paths.rs` guards that. The interface crates
+(`chalk-console`, `chalk-idp`, `chalk-cli`, `chalk-devices`) use the facade;
+`chalk-google-sync`, `chalk-ad-sync` and `chalk-agent` depend on
+`chalk-model` directly. `architecture.json` enforces the direction
+(`domain:model` / `domain:persistence` / `domain:service` / `domain:facade`).
+
+### Models (`chalk-model`: `models/`)
 
 OneRoster 1.1 compliant data models:
 
@@ -40,7 +65,7 @@ OneRoster 1.1 compliant data models:
 
 All models use `#[serde(rename_all = "camelCase")]` for OneRoster JSON/CSV compatibility.
 
-### Database Layer (`db/`)
+### Database Layer (`chalk-db`: `db/`; traits in `chalk-model`: `repository`)
 
 - **`DatabasePool`** — Enum abstracting over SQLite (and future PostgreSQL)
 - **Repository traits** — 15+ async traits defining CRUD operations
@@ -49,7 +74,7 @@ All models use `#[serde(rename_all = "camelCase")]` for OneRoster JSON/CSV compa
 
 Migrations are embedded via `include_str!` and run at startup.
 
-### Connectors (`connectors/`)
+### Connectors (`chalk-services`: `connectors/`)
 
 SIS connector trait and implementations:
 
@@ -64,7 +89,7 @@ pub trait SisConnector: Send + Sync {
 
 Implementations: PowerSchool, Infinite Campus, Skyward.
 
-### Sync Engine (`sync.rs`)
+### Sync Engine (`chalk-services`: `sync.rs`)
 
 `SyncEngine<R: ChalkRepository>` orchestrates full data syncs:
 1. Fetches `SyncPayload` from connector

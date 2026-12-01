@@ -1,7 +1,7 @@
 ------------------------------ MODULE LdapServerUri ------------------------------
 (***************************************************************************)
 (* LDAP server URIs: parse_ldap_uri / build_ldap_uri                       *)
-(* (crates/core/src/ldap.rs), shared by the hosted runtime (which stores  *)
+(* (crates/model/src/ldap.rs), shared by the hosted runtime (which stores *)
 (* host, port and use_tls in separate columns) and the console form       *)
 (* (which forgives a full URI pasted into the Host field).                 *)
 (*                                                                         *)
@@ -17,7 +17,7 @@
 (* a port, which build brackets); the literal ParseCases agree with the   *)
 (* model and with the Rust test.                                           *)
 (***************************************************************************)
-\* @covers crates/core/src/ldap.rs
+\* @covers crates/model/src/ldap.rs
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 \* ---- Conformance definitions: literal, and read by the Rust test ---------

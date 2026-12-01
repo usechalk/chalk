@@ -24,7 +24,10 @@ cargo clippy --all -- -D warnings
 
 | Crate | Description |
 |---|---|
-| `chalk-core` | OneRoster models, database layer, SIS connectors, sync engine |
+| `chalk-model` | OneRoster models, config, repository traits, errors and other foundation helpers |
+| `chalk-db` | Database layer: SQLite/Postgres repositories and migrations |
+| `chalk-services` | SIS connectors, sync engine and the other domain services |
+| `chalk-core` | Facade re-exporting the three crates above under `chalk_core::` |
 | `chalk-cli` | Binary entry point and CLI commands |
 | `chalk-console` | HTMX admin web UI |
 | `chalk-idp` | Identity provider (SAML, QR badges, picture passwords) |

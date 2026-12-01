@@ -5,7 +5,8 @@ edition = "2021"
 description = "Conformance glue between the TLA+ specs in formal/tla and the Rust code they model"
 publish = false
 
-# No dependencies on purpose. This crate is a dev-dependency of every other
-# crate, so anything it pulls in is compiled into every test binary, and the
+# No dependencies on purpose. This crate is a dev-dependency of every crate
+# with conformance tests (all but the chalk-core facade, which has no code),
+# so anything it pulls in is compiled into every test binary, and the
 # parser it carries is small enough that a dependency would buy nothing.
 [dependencies]

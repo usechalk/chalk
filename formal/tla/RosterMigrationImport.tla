@@ -4,8 +4,8 @@
 (* plain `chalk import`) parses an export directory into a MigrationPlan,  *)
 (* prints it, and -- unless it is a dry run -- persists the roster.        *)
 (*                                                                         *)
-(* Models: crates/core/src/migration/mod.rs (MigrationPlan, the cutover    *)
-(* checklist), crates/core/src/migration/clever.rs and classlink.rs (the   *)
+(* Models: crates/services/src/migration/mod.rs (MigrationPlan, the cutover *)
+(* checklist), crates/services/src/migration/clever.rs and classlink.rs (the *)
 (* export parsers: directory, OneRoster CSV roster, optional apps.json),   *)
 (* crates/cli/src/commands/migrate.rs and import.rs (dry run vs persist,   *)
 (* and what the command reports for the persist's sync run).               *)
@@ -27,9 +27,9 @@
 (* TLC finds ExitReflectsOutcome violated: a persist fails half way and    *)
 (* the command prints "Migration import completed" and exits 0.            *)
 (***************************************************************************)
-\* @covers crates/core/src/migration/mod.rs
-\* @covers crates/core/src/migration/clever.rs
-\* @covers crates/core/src/migration/classlink.rs
+\* @covers crates/services/src/migration/mod.rs
+\* @covers crates/services/src/migration/clever.rs
+\* @covers crates/services/src/migration/classlink.rs
 \* @covers crates/cli/src/commands/migrate.rs
 \* @covers crates/cli/src/commands/import.rs
 EXTENDS Naturals, FiniteSets

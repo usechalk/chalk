@@ -11,8 +11,8 @@
 //! same tables, and the conformance tests compare them.
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chalk_core::config::DirectoryKind;
-use chalk_core::models::user::User;
+use chalk_model::config::DirectoryKind;
+use chalk_model::models::user::User;
 use sha1::{Digest, Sha1};
 
 use crate::models::AdUserAttrs;
@@ -454,7 +454,7 @@ pub fn schema_defines(attribute_types: &[String], name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chalk_core::models::common::{RoleType, Status};
+    use chalk_model::models::common::{RoleType, Status};
     use chrono::Utc;
 
     fn attrs_for(display: &str, enabled: bool) -> AdUserAttrs {

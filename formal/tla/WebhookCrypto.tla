@@ -4,7 +4,7 @@
 (* accepts, against an attacker on the wire, across secret rotation and    *)
 (* retries.                                                                *)
 (*                                                                         *)
-(* Models: crates/core/src/webhooks/crypto.rs (sign_payload /              *)
+(* Models: crates/services/src/webhooks/crypto.rs (sign_payload /          *)
 (* signature_header / verify_signature, derive_key, encrypt_payload /      *)
 (* decrypt_payload with its error paths) as used by seal_body in           *)
 (* delivery.rs. A MAC is modelled as the (key, event) pair it binds; an    *)
@@ -21,7 +21,7 @@
 (* event id, which a retry preserves); no nonce repeats under a key; and a *)
 (* malformed message is an error, never a crash.                           *)
 (***************************************************************************)
-\* @covers crates/core/src/webhooks/crypto.rs
+\* @covers crates/services/src/webhooks/crypto.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

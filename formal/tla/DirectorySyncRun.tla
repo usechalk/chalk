@@ -4,11 +4,11 @@
 (* the run-row state machine, at most one live run per directory, crash   *)
 (* recovery, and partial failure.                                          *)
 (*                                                                         *)
-(* Models: AdSyncEngine::run_sync (crates/ad-sync/src/sync.rs) and         *)
-(* EntraSyncEngine::run_sync (crates/ad-sync/src/entra.rs), which wrap     *)
+(* Models: AdSyncEngine::run_sync (crates/ad-sync/src/sync.rs) and        *)
+(* EntraSyncEngine::run_sync (crates/ad-sync/src/entra.rs), which wrap    *)
 (* every sync in a run row claimed through the repositories'              *)
 (* claim_ad_sync_run / claim_entra_sync_run; the run-status enums in       *)
-(* crates/core/src/models/{ad_sync,entra}.rs; and the CLI front ends       *)
+(* crates/model/src/models/{ad_sync,entra}.rs; and the CLI front ends     *)
 (* (crates/cli/src/commands/{ad_sync,entra_sync}.rs), which are just more *)
 (* engines racing the console button and the cron loop.                    *)
 (*                                                                         *)
@@ -29,8 +29,8 @@
 (***************************************************************************)
 \* @covers crates/ad-sync/src/sync.rs
 \* @covers crates/ad-sync/src/entra.rs
-\* @covers crates/core/src/models/ad_sync.rs
-\* @covers crates/core/src/models/entra.rs
+\* @covers crates/model/src/models/ad_sync.rs
+\* @covers crates/model/src/models/entra.rs
 \* @covers crates/cli/src/commands/ad_sync.rs
 \* @covers crates/cli/src/commands/entra_sync.rs
 EXTENDS Naturals, FiniteSets

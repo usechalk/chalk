@@ -7,7 +7,7 @@
 (* Models: crates/console/src/webhooks.rs (create / edit / delete / test   *)
 (* handlers and the templates' Edit and Delete controls, all gated on      *)
 (* WebhookSource::is_ui_managed), the guarded update_webhook_endpoint      *)
-(* write, and load_all_endpoints in crates/core/src/webhooks/delivery.rs   *)
+(* write, and load_all_endpoints in crates/services/src/webhooks/delivery.rs *)
 (* (TOML blocks upserted, removed blocks deleted).                         *)
 (*                                                                         *)
 (* Endpoints: one of each source. A console endpoint is created once with  *)
@@ -22,7 +22,7 @@
 (* TOML endpoints mirror chalk.toml (a removed vendor stops receiving).    *)
 (***************************************************************************)
 \* @covers crates/console/src/webhooks.rs
-\* @covers crates/core/src/webhooks/delivery.rs
+\* @covers crates/services/src/webhooks/delivery.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

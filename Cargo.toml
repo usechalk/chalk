@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/model",
+    "crates/db",
+    "crates/services",
     "crates/core",
     "crates/cli",
     "crates/console",
@@ -14,6 +17,9 @@ members = [
     "crates/formal",
 ]
 default-members = [
+    "crates/model",
+    "crates/db",
+    "crates/services",
     "crates/core",
     "crates/cli",
     "crates/console",

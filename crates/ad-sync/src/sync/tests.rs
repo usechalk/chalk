@@ -16,20 +16,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chalk_core::config::{
+use chalk_db::db::sqlite::SqliteRepository;
+use chalk_db::db::DatabasePool;
+use chalk_model::config::{
     AdConnectionConfig, AdGroupConfig, AdOuMappingConfig, AdPasswordConfig, AdSyncOptions,
     DirectoryKind,
 };
-use chalk_core::db::repository::{
+use chalk_model::models::ad_sync::{AdSyncRunStatus, ABANDONED_RUN_DETAILS};
+use chalk_model::models::common::OrgType;
+use chalk_model::models::demographics::Demographics;
+use chalk_model::models::org::Org;
+use chalk_model::repository::{
     AdSyncRunRepository, AdSyncStateRepository, DemographicsRepository, OrgRepository,
     UserRepository,
 };
-use chalk_core::db::sqlite::SqliteRepository;
-use chalk_core::db::DatabasePool;
-use chalk_core::models::ad_sync::{AdSyncRunStatus, ABANDONED_RUN_DETAILS};
-use chalk_core::models::common::OrgType;
-use chalk_core::models::demographics::Demographics;
-use chalk_core::models::org::Org;
 use chrono::{NaiveDate, TimeZone};
 
 use crate::flavor::{

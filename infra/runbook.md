@@ -321,7 +321,7 @@ Cookies inventoried:
 
 The `Secure` flag is now set automatically when `chalk.public_url` begins with
 `https://` (controlled by `ChalkSection::cookies_secure()` in
-`crates/core/src/config.rs`). Hosted deployments behind Caddy have HTTPS
+`crates/model/src/config.rs`). Hosted deployments behind Caddy have HTTPS
 public URLs and therefore receive `Secure` cookies; OSS self-hosters running
 plain HTTP on a LAN keep working without it (forcing `Secure` on plain HTTP
 would cause browsers to drop the cookie entirely).
@@ -341,7 +341,7 @@ Findings:
   clean.** No bearer tokens, access tokens, SAML assertion bodies, OIDC ID
   tokens, reset/verification tokens, password fields, or DSN strings are
   emitted. The single sensitive-looking match —
-  `crates/core/src/connectors/oneroster_client.rs:63` — logs only the
+  `crates/services/src/connectors/oneroster_client.rs:63` — logs only the
   `token_url` (the OAuth endpoint), not the credential. Acceptable.
 - **CLI tooling intentionally prints secrets to the operator's terminal:**
   - `crates/cli/src/commands/init.rs:124` — prints the generated default

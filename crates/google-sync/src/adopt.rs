@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use chalk_core::models::google_sync::{AdoptExisting, GoogleSyncStatus};
+use chalk_model::models::google_sync::{AdoptExisting, GoogleSyncStatus};
 
 use crate::models::{GoogleExternalId, GoogleUser};
 

@@ -5,11 +5,11 @@
 (* calls failing part-way (including a create that lands but whose        *)
 (* response is lost).                                                      *)
 (*                                                                         *)
-(* Models: EntraSyncEngine::execute (crates/ad-sync/src/entra.rs):         *)
+(* Models: EntraSyncEngine::execute (crates/ad-sync/src/entra.rs):        *)
 (* classify each roster user / state pair (entra_situation), run the      *)
 (* situation's Graph calls, persist EntraUserState                         *)
-(* (crates/core/src/models/entra.rs). The CLI front end is                 *)
-(* crates/cli/src/commands/entra_sync.rs.                                  *)
+(* (crates/model/src/models/entra.rs). The CLI front end is               *)
+(* crates/cli/src/commands/entra_sync.rs.                                 *)
 (*                                                                         *)
 (* Abstractions: Graph enforces one account per UPN, so an account is     *)
 (* identified by its roster user; the state's object id is either known   *)
@@ -22,7 +22,7 @@
 (* account; once the roster settles every user converges.                 *)
 (***************************************************************************)
 \* @covers crates/ad-sync/src/entra.rs
-\* @covers crates/core/src/models/entra.rs
+\* @covers crates/model/src/models/entra.rs
 \* @covers crates/cli/src/commands/entra_sync.rs
 EXTENDS Naturals, FiniteSets
 

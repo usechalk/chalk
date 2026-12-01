@@ -6,7 +6,7 @@
 (* destructive-item count (every item, so the number an operator types    *)
 (* back is the number the commit handler checks).                         *)
 (*                                                                         *)
-(* Models: crates/core/src/change_plan.rs (select_for_plan),              *)
+(* Models: crates/services/src/change_plan.rs (select_for_plan),          *)
 (* crates/console/src/preview.rs (destructive_items), against the         *)
 (* repository rule that one PageRequest returns at most PageLimit rows.   *)
 (*                                                                         *)
@@ -17,7 +17,7 @@
 (* min(matching, ceiling) assets and says truncated exactly when more     *)
 (* matched; the count covers every item; both loops terminate.            *)
 (***************************************************************************)
-\* @covers crates/core/src/change_plan.rs
+\* @covers crates/services/src/change_plan.rs
 \* @covers crates/console/src/preview.rs
 EXTENDS Naturals
 

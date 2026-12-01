@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chalk_core::error::ChalkError;
+use chalk_model::error::ChalkError;
 use rand::RngExt;
 use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
@@ -1631,7 +1631,7 @@ mod tests {
         struct Recording(std::sync::Mutex<Vec<String>>);
         #[async_trait::async_trait]
         impl TokenProvider for Recording {
-            async fn token(&self) -> chalk_core::error::Result<String> {
+            async fn token(&self) -> chalk_model::error::Result<String> {
                 Ok("tok-a".to_string())
             }
             async fn invalidate(&self) {}

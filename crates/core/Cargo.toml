@@ -2,37 +2,9 @@
 name = "chalk-core"
 version = "1.48.0"
 edition = "2021"
+description = "Facade over chalk-model, chalk-db and chalk-services: re-exports every module under its historical chalk_core:: path."
 
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-toml = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-urlencoding = { workspace = true }
-lettre = { workspace = true }
-tracing = { workspace = true }
-sqlx = { workspace = true }
-chrono = { workspace = true }
-uuid = { workspace = true }
-reqwest = { workspace = true }
-async-trait = { workspace = true }
-csv = { workspace = true }
-aes-gcm = { workspace = true }
-anyhow = { workspace = true }
-argon2 = { workspace = true }
-hmac = { workspace = true }
-hex = { workspace = true }
-sha2 = { workspace = true }
-hkdf = { workspace = true }
-base64 = { workspace = true }
-rand = { workspace = true }
-
-[dev-dependencies]
-chalk-formal = { path = "../formal" }
-wiremock = { workspace = true }
-tokio = { workspace = true, features = ["full", "test-util"] }
-tempfile = { workspace = true }
-testcontainers = "0.24"
-testcontainers-modules = { version = "0.12", features = ["postgres"] }
-futures-util = { workspace = true }
+chalk-model = { path = "../model" }
+chalk-db = { path = "../db" }
+chalk-services = { path = "../services" }

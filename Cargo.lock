@@ -553,8 +553,9 @@ version = "1.48.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "chalk-core",
+ "chalk-db",
  "chalk-formal",
+ "chalk-model",
  "chrono",
  "ldap3",
  "rand 0.10.4",
@@ -573,8 +574,8 @@ dependencies = [
 name = "chalk-agent"
 version = "1.48.0"
 dependencies = [
- "chalk-core",
  "chalk-formal",
+ "chalk-model",
 ]
 
 [[package]]
@@ -651,35 +652,28 @@ dependencies = [
 name = "chalk-core"
 version = "1.48.0"
 dependencies = [
- "aes-gcm",
- "anyhow",
- "argon2",
+ "chalk-db",
+ "chalk-model",
+ "chalk-services",
+]
+
+[[package]]
+name = "chalk-db"
+version = "1.48.0"
+dependencies = [
  "async-trait",
- "base64 0.23.1",
  "chalk-formal",
+ "chalk-model",
  "chrono",
- "csv",
  "futures-util",
  "hex",
- "hkdf",
- "hmac",
- "lettre",
- "rand 0.10.4",
- "reqwest",
- "serde",
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "testcontainers",
  "testcontainers-modules",
- "thiserror",
  "tokio",
- "toml",
- "tracing",
- "urlencoding",
  "uuid",
- "wiremock",
 ]
 
 [[package]]
@@ -709,8 +703,9 @@ name = "chalk-google-sync"
 version = "1.48.0"
 dependencies = [
  "async-trait",
- "chalk-core",
+ "chalk-db",
  "chalk-formal",
+ "chalk-model",
  "chrono",
  "jsonwebtoken",
  "rand 0.10.4",
@@ -763,6 +758,59 @@ name = "chalk-marketplace"
 version = "1.48.0"
 dependencies = [
  "chalk-formal",
+]
+
+[[package]]
+name = "chalk-model"
+version = "1.48.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "chalk-formal",
+ "chrono",
+ "lettre",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "chalk-services"
+version = "1.48.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "base64 0.23.1",
+ "chalk-db",
+ "chalk-formal",
+ "chalk-model",
+ "chrono",
+ "csv",
+ "hex",
+ "hkdf",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "urlencoding",
+ "uuid",
+ "wiremock",
 ]
 
 [[package]]

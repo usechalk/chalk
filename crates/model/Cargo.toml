@@ -1,0 +1,29 @@
+[package]
+name = "chalk-model"
+version = "1.48.0"
+edition = "2021"
+publish = false
+description = "Chalk's domain model: OneRoster and product types, configuration, the repository ports, and the foundation helpers (errors, crypto, auth, mail seam) every other crate builds on."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+urlencoding = { workspace = true }
+lettre = { workspace = true }
+tracing = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+reqwest = { workspace = true }
+async-trait = { workspace = true }
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+argon2 = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+chalk-formal = { path = "../formal" }
+tokio = { workspace = true, features = ["full", "test-util"] }

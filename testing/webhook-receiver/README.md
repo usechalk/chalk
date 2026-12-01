@@ -9,7 +9,7 @@ signing with `X-Chalk-Signature: sha256=<hex>`, plus the standard
 ✅ A vendor receiver implementing the documented HMAC verification works
    against a payload generated with the same secret + algorithm chalk uses.
 
-✅ The signing scheme in `crates/core/src/webhooks/delivery.rs:65`
+✅ The signing scheme in `crates/services/src/webhooks/delivery.rs:65`
    (`sign_payload(&secret, &body) → hex(HMAC-SHA256(secret, body))`) is
    reproducible from outside the binary.
 

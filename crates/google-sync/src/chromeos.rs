@@ -30,12 +30,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use chalk_core::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use chalk_core::models::device_action::{ChangeStatusAction, DeprovisionReason};
+pub use chalk_model::models::device_action::{ChangeStatusAction, DeprovisionReason};
 
 use crate::backoff::{
     GoogleApiError, GoogleErrorClass, OperationKind, RateLimiter, RetryExecutor, RetryPolicy,
@@ -483,7 +483,7 @@ impl AnnotatedFields {
 // ---------------------------------------------------------------------------
 
 /// Google's wire constants for the domain actions in
-/// [`chalk_core::models::device_action`].
+/// [`chalk_model::models::device_action`].
 ///
 /// The mapping lives here, not in core: which string Google wants is Google's
 /// business, and core must not learn it. Verified against the Directory API

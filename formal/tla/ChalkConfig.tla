@@ -5,7 +5,7 @@
 (* processes (`chalk serve`, `chalk sync`) start on it and reconcile the   *)
 (* TOML webhook endpoints.                                                 *)
 (*                                                                         *)
-(* Models: crates/core/src/config.rs — ChalkConfig::load (serde, with      *)
+(* Models: crates/model/src/config.rs — ChalkConfig::load (serde, with     *)
 (* deny_unknown_fields on [[webhooks]] and [webhooks.scoping]),            *)
 (* ChalkConfig::validate (SIS provider requirements, webhook blocks:       *)
 (* name, URL scheme, secret, entity types, one scoping layout, unique      *)
@@ -20,7 +20,7 @@
 (* protocol (INVARIANT): no process runs on a rejected file, and the TOML  *)
 (* endpoints are exactly the blocks of the config loaded last.             *)
 (***************************************************************************)
-\* @covers crates/core/src/config.rs
+\* @covers crates/model/src/config.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

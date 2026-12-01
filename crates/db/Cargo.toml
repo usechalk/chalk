@@ -1,0 +1,23 @@
+[package]
+name = "chalk-db"
+version = "1.48.0"
+edition = "2021"
+publish = false
+description = "Chalk's persistence: database pool setup and migrations, and the SQLite/Postgres implementations of chalk-model's repository ports."
+
+[dependencies]
+chalk-model = { path = "../model" }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+chalk-formal = { path = "../formal" }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tempfile = { workspace = true }
+testcontainers-modules = { version = "0.12", features = ["postgres"] }
+futures-util = { workspace = true }

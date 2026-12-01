@@ -4,7 +4,7 @@
 (* boundary, the plan's device-type gate, and what a date field means.     *)
 (*                                                                         *)
 (* Models: crates/console/src/asset_edit.rs (AssetForm::validate, create,  *)
-(* update, may_place_at, changed_fields) over crates/core/src/models/      *)
+(* update, may_place_at, changed_fields) over crates/model/src/models/     *)
 (* asset.rs (AssetType, Patch's Unchanged/Set/Clear, AssetPatch) and the   *)
 (* serial's UNIQUE index.                                                  *)
 (*                                                                         *)
@@ -27,7 +27,7 @@
 (* purchase and warranty dates.                                            *)
 (***************************************************************************)
 \* @covers crates/console/src/asset_edit.rs
-\* @covers crates/core/src/models/asset.rs
+\* @covers crates/model/src/models/asset.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, read by the Rust test ------------

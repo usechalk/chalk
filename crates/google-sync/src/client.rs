@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use chalk_core::error::{ChalkError, Result};
+use chalk_model::error::{ChalkError, Result};
 use serde::de::DeserializeOwned;
 
 use crate::backoff::{

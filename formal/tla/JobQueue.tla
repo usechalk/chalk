@@ -7,12 +7,12 @@
 (* died is failed by the sweep -- never re-queued, because a job that    *)
 (* writes to Google may already have applied part of its work.          *)
 (*                                                                         *)
-(* Models: crates/core/src/models/job.rs (JobStatus, JobKind and the      *)
-(* per-kind attempt budget), crates/core/src/jobs/mod.rs (JobRunner:      *)
+(* Models: crates/model/src/models/job.rs (JobStatus, JobKind and the    *)
+(* per-kind attempt budget), crates/services/src/jobs/mod.rs (JobRunner: *)
 (* select, claim, heartbeat, finish/requeue, periodic sweep, and the     *)
 (* graceful stop `chalk serve` drains on shutdown),                       *)
 (* crates/cli/src/jobs.rs (the handlers the runner dispatches to and the *)
-(* runner `chalk serve` builds), crates/cli/src/commands/jobs.rs        *)
+(* runner `chalk serve` builds), crates/cli/src/commands/jobs.rs         *)
 (* (`chalk jobs retry` queues a FRESH job for a finished one).           *)
 (*                                                                         *)
 (* Concurrency: two worker processes race to claim the same row (the     *)
@@ -33,8 +33,8 @@
 (* worker finished the job in hand and claimed nothing after the stop,   *)
 (* so a graceful shutdown leaves no lease for the sweep to fail.         *)
 (***************************************************************************)
-\* @covers crates/core/src/models/job.rs
-\* @covers crates/core/src/jobs/mod.rs
+\* @covers crates/model/src/models/job.rs
+\* @covers crates/services/src/jobs/mod.rs
 \* @covers crates/cli/src/jobs.rs
 \* @covers crates/cli/src/commands/jobs.rs
 EXTENDS Naturals, FiniteSets

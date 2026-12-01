@@ -3,7 +3,7 @@
 (* The run row and the single-live-run guard of Google user provisioning: *)
 (* GoogleSyncEngine::run_sync / run_sync_in / claim_live_run in            *)
 (* crates/google-sync/src/sync.rs, the GoogleSyncRunStatus machine in      *)
-(* crates/core/src/models/google_sync.rs, `chalk google-sync`              *)
+(* crates/model/src/models/google_sync.rs, `chalk google-sync`             *)
 (* (crates/cli/src/commands/google_sync.rs), which a cron entry and an     *)
 (* operator can start at the same time, and the console and hosted runner *)
 (* (run_google_sync_for_tenant in crates/console/src/lib.rs), which opens  *)
@@ -47,7 +47,7 @@
 (* not crash ends.                                                        *)
 (***************************************************************************)
 \* @covers crates/google-sync/src/sync.rs
-\* @covers crates/core/src/models/google_sync.rs
+\* @covers crates/model/src/models/google_sync.rs
 \* @covers crates/cli/src/commands/google_sync.rs
 EXTENDS Naturals, FiniteSets
 

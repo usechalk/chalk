@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Schema migrations, both drivers.                                        *)
 (*                                                                         *)
-(* Models: crates/core/src/db/mod.rs.                                      *)
+(* Models: crates/db/src/db/mod.rs.                                        *)
 (*  - DatabasePool::run_migrations_postgres: per tenant schema, a session  *)
 (*    advisory lock keyed by the schema name; CREATE SCHEMA and the meta   *)
 (*    table tolerate the catalog race (SQLSTATE CatalogRaceSqlstate); then *)
@@ -27,7 +27,7 @@
 (* stopped; SQLite re-runs are clean; and under bounded failures with     *)
 (* retries every schema converges to fully migrated.                       *)
 (***************************************************************************)
-\* @covers crates/core/src/db/mod.rs
+\* @covers crates/db/src/db/mod.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

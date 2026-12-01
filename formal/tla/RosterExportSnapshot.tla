@@ -4,7 +4,7 @@
 (*                                                                         *)
 (* Models: crates/cli/src/commands/export.rs (read_roster: one list query  *)
 (* per collection, in EXPORT_READ_ORDER, with no enclosing snapshot) racing *)
-(* a sync (crates/core/src/sync.rs persists parents before children, and   *)
+(* a sync (crates/services/src/sync.rs persists parents before children, and *)
 (* roster rows are upserted, never deleted).                               *)
 (*                                                                         *)
 (* Abstractions: each sync batch adds one row to every collection, and the *)

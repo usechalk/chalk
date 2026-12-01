@@ -21,8 +21,8 @@
 \* @covers crates/idp/src/compat_common.rs
 \* @covers crates/idp/src/clever_compat.rs
 \* @covers crates/idp/src/classlink_compat.rs
-\* @covers crates/core/src/models/sso.rs
-\* @covers crates/core/src/models/access_token.rs
+\* @covers crates/model/src/models/sso.rs
+\* @covers crates/model/src/models/access_token.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

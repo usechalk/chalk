@@ -6,7 +6,7 @@
 (* Models: `chalk passwords generate [--user-id] [--force]`               *)
 (* (crates/cli/src/commands/passwords.rs) and the roster sync's default   *)
 (* generation, both deciding through PasswordGenerator::matches_role and  *)
-(* needs_default_password (crates/core/src/passwords.rs) and writing      *)
+(* needs_default_password (crates/services/src/passwords.rs) and writing  *)
 (* through the repository's set_password_hash_if_absent (a conditional    *)
 (* UPDATE ... WHERE password_hash IS NULL OR password_hash = '') unless   *)
 (* --force asked for an overwrite. Racing them: a person setting their    *)
@@ -21,7 +21,7 @@
 (* with a password.                                                        *)
 (***************************************************************************)
 \* @covers crates/cli/src/commands/passwords.rs
-\* @covers crates/core/src/passwords.rs
+\* @covers crates/services/src/passwords.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

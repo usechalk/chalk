@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* Planning a device CSV import as a change set (plan_csv_import).         *)
 (*                                                                         *)
-(* Models: crates/core/src/csv_import.rs: rows are matched serial first,   *)
+(* Models: crates/services/src/csv_import.rs: rows are matched serial first, *)
 (* then asset tag; a key seen earlier in the file, a tag on several        *)
 (* devices, or a device another row already claimed is rejected; a row     *)
 (* matching nothing creates one item, a matched row one item per changed   *)
@@ -29,7 +29,7 @@
 (* Matches and the serial unique index do; the code once case-folded its   *)
 (* seen-set, refusing a row whose key named a different device.            *)
 (***************************************************************************)
-\* @covers crates/core/src/csv_import.rs
+\* @covers crates/services/src/csv_import.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

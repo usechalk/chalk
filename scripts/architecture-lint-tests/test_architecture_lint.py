@@ -477,6 +477,26 @@ class WorkspaceTests(FixtureCase):
         self.crates["fx-core"]["dev"] = ["fx-testkit", "fx-web"]
         self.assertError(self.lint(), "crate edge fx-core -> fx-web (dev dependency")
 
+    def test_kinds_scope_a_dep_constraint_to_dependency_kinds(self):
+        # A domain crate may test against the interface crate, but never link it.
+        rules = self.arch["depConstraints"]
+        rules[1]["kinds"] = ["normal", "build"]
+        rules.insert(2, {"sourceTag": "layer:domain", "kinds": ["dev"],
+                         "onlyDependOnLibsWithTags": ["layer:interface", "layer:foundation"]})
+        self.crates["fx-core"]["dev"] = ["fx-testkit", "fx-web"]
+        self.assertClean(self.lint())
+        self.crates["fx-core"]["deps"] = ["fx-web"]
+        e = self.assertError(self.lint(), "crate edge fx-core -> fx-web (normal dependency")
+        self.assertIn("layer:domain (normal/build dependencies) may only depend on crates tagged layer:foundation", e)
+        # The normal/build rule still carries its external bans.
+        self.crates["fx-core"]["deps"] = []
+        self.crates["fx-core"]["ext"] = ["axum"]
+        self.assertError(self.lint(), "crate fx-core", "dependency on axum", "banned for layer:domain")
+
+    def test_unknown_dependency_kind_is_a_schema_error(self):
+        self.arch["depConstraints"][1]["kinds"] = ["runtime"]
+        self.assertError(self.lint(), "depConstraints[1].kinds[0]", "must be one of")
+
     def test_dev_dependency_only_violation_fails(self):
         self.crates["fx-app"]["deps"] = ["fx-core", "fx-testkit"]
         self.assertError(self.lint(), "fx-app -> fx-testkit", "devDependencyOnly")
@@ -494,6 +514,21 @@ class WorkspaceTests(FixtureCase):
         self.assertClean(self.lint())
         self.core()["models/mod.rs"] += "#[derive(sqlx::FromRow)]\npub struct Row;\n"
         self.assertError(self.lint(), "module models [tier:types] uses crate sqlx", "models/mod.rs:3")
+
+    def test_module_of_a_sibling_crate_can_be_banned(self):
+        self.crates["fx-core"]["deps"] = ["fx-testkit"]
+        self.arch["projects"]["fx-testkit"].pop("devDependencyOnly")
+        self.crates["fx-testkit"]["files"]["lib.rs"] = "pub mod ports;\npub mod types;\n"
+        self.crates["fx-testkit"]["files"]["ports.rs"] = "pub trait Repo {}\n"
+        self.crates["fx-testkit"]["files"]["types.rs"] = "pub struct Row;\n"
+        self.arch["projects"]["fx-testkit"]["modules"].update(
+            {"ports": {"tags": ["tier:ports"]}, "types": {"tags": ["tier:types"]}})
+        rule = self.arch["projects"]["fx-core"]["moduleConstraints"][1]  # tier:types
+        rule["bannedExternalImports"] = ["sqlx", "fx-testkit::ports"]
+        self.core()["models/mod.rs"] += "use fx_testkit::types::Row;\n"
+        self.assertClean(self.lint())
+        self.core()["models/mod.rs"] += "use fx_testkit::{ports::Repo};\n"
+        self.assertError(self.lint(), "module models [tier:types] uses crate fx-testkit::ports", "models/mod.rs:4")
 
     def setup_cycle(self):
         self.core()["lib.rs"] += "pub mod jobs;\n"

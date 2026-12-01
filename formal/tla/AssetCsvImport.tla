@@ -3,7 +3,7 @@
 (* The device CSV contract and the upload that turns a file into a        *)
 (* previewed change set: export, edit in a spreadsheet, import back.       *)
 (*                                                                         *)
-(* Models: crates/core/src/asset_csv.rs (one column list for export and   *)
+(* Models: crates/services/src/asset_csv.rs (one column list for export and *)
 (* import; Google-owned reference columns written but never read; every   *)
 (* exported cell made spreadsheet-safe by escape_cell and read back by    *)
 (* unescape_cell; rows of empty cells skipped like blank lines; per-row   *)
@@ -37,7 +37,7 @@
 (*  - a row of empty cells (what a spreadsheet saves for a cleared row)   *)
 (*    was rejected as "cannot be matched" (EveryLineAccounted).           *)
 (***************************************************************************)
-\* @covers crates/core/src/asset_csv.rs
+\* @covers crates/services/src/asset_csv.rs
 \* @covers crates/console/src/asset_import.rs
 EXTENDS Naturals, FiniteSets, Sequences
 

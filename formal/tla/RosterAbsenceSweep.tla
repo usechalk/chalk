@@ -7,15 +7,15 @@
 (* fraction of the collection's active records, which an SIS outage        *)
 (* returning an empty or near-empty roster would.                          *)
 (*                                                                         *)
-(* Models: crates/core/src/sync.rs (sweep_absences and the engine's       *)
+(* Models: crates/services/src/sync.rs (sweep_absences and the engine's   *)
 (* order: upsert, claim, sweep, then the counts and the warning),         *)
-(* crates/core/src/models/sync.rs (deletion_refused, AbsenceSweep),       *)
-(* crates/core/src/connectors/mod.rs (SnapshotScope: which collections a  *)
+(* crates/model/src/models/sync.rs (deletion_refused, AbsenceSweep),      *)
+(* crates/services/src/connectors/mod.rs (SnapshotScope: which collections a *)
 (* payload holds completely, and the records a normalizer withheld, which *)
 (* count as listed), and the repository's claim_roster_records (one        *)
 (* transaction) and mark_absent_records (one locked-read transaction:     *)
 (* read the active rows of the source, apply the guard, mark) in          *)
-(* crates/core/src/db/sqlite.rs and postgres.rs; and the callers: `chalk *)
+(* crates/db/src/db/sqlite.rs and postgres.rs; and the callers: `chalk    *)
 (* sync` and `chalk import` (and their --dry-run previews), and the       *)
 (* console's "Sync now" (run_admin_console_sync).                         *)
 (*                                                                         *)
@@ -38,13 +38,13 @@
 (* since (reappearance restores); the dry run's plan is exactly what the  *)
 (* run does unless another run wrote in between; every run ends.          *)
 (***************************************************************************)
-\* @covers crates/core/src/sync.rs
-\* @covers crates/core/src/models/sync.rs
-\* @covers crates/core/src/connectors/mod.rs
-\* @covers crates/core/src/oneroster_csv/reader.rs
-\* @covers crates/core/src/db/repository.rs
-\* @covers crates/core/src/db/sqlite.rs
-\* @covers crates/core/src/db/postgres.rs
+\* @covers crates/services/src/sync.rs
+\* @covers crates/model/src/models/sync.rs
+\* @covers crates/services/src/connectors/mod.rs
+\* @covers crates/services/src/oneroster_csv/reader.rs
+\* @covers crates/model/src/repository.rs
+\* @covers crates/db/src/db/sqlite.rs
+\* @covers crates/db/src/db/postgres.rs
 \* @covers crates/cli/src/commands/sync.rs
 \* @covers crates/cli/src/commands/import.rs
 \* @covers crates/console/src/lib.rs

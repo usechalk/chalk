@@ -3,11 +3,11 @@
 (* The platform seams: product analytics, the client-IP helper, the error *)
 (* type, and the agent and marketplace extension points.                   *)
 (*                                                                         *)
-(* Models: crates/core/src/analytics.rs (AnalyticsSink/AnalyticsEvent: a   *)
+(* Models: crates/model/src/analytics.rs (AnalyticsSink/AnalyticsEvent: a  *)
 (* console request emits an event only when a deployment wires a sink,     *)
 (* and the event type has room for nothing but EventFields);               *)
-(* crates/core/src/http.rs (extract_client_ip: the leftmost                *)
-(* X-Forwarded-For entry, for audit records only); crates/core/src/        *)
+(* crates/model/src/http.rs (extract_client_ip: the leftmost               *)
+(* X-Forwarded-For entry, for audit records only); crates/model/src/       *)
 (* error.rs (ChalkError: every kind displays with its prefix, and only     *)
 (* Validation's message is written for the person who caused it);          *)
 (* crates/agent/src/lib.rs (AgentService has no implementation, so         *)
@@ -28,9 +28,9 @@
 (* only for a user-facing kind, and otherwise a generic page; the agent    *)
 (* never runs and the marketplace never adds an endpoint.                  *)
 (***************************************************************************)
-\* @covers crates/core/src/analytics.rs
-\* @covers crates/core/src/http.rs
-\* @covers crates/core/src/error.rs
+\* @covers crates/model/src/analytics.rs
+\* @covers crates/model/src/http.rs
+\* @covers crates/model/src/error.rs
 \* @covers crates/agent/src/lib.rs
 \* @covers crates/marketplace/src/lib.rs
 EXTENDS Naturals, FiniteSets

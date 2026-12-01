@@ -3,10 +3,10 @@
 (* How a roster read from an SIS becomes Chalk's OneRoster model: wire     *)
 (* decoding, then the provider's normalizer.                               *)
 (*                                                                         *)
-(* Models: crates/core/src/models/*.rs (the OneRoster entities and the     *)
+(* Models: crates/model/src/models/*.rs (the OneRoster entities and the    *)
 (* `wire` readers in common.rs that accept both a bare sourcedId and a     *)
 (* OneRoster 1.1 GUIDRef for every reference, and both JSON booleans and   *)
-(* "true"/"false" strings), crates/core/src/connectors/*/mapper.rs (the    *)
+(* "true"/"false" strings), crates/services/src/connectors/*/mapper.rs (the *)
 (* PowerSchool, Infinite Campus and Skyward RosterNormalizers). The        *)
 (* `wire` writer Chalk's own OneRoster API serves with is a sender here:   *)
 (* its shapes (WritesRefForms, WritesBoolForms) are among those an SIS     *)
@@ -37,18 +37,18 @@
 (* OneRoster 1.1 role `relative` was missing from RoleType, so a roster    *)
 (* naming one failed to decode (StandardPayloadDecodes, via SentRoles).    *)
 (***************************************************************************)
-\* @covers crates/core/src/models/common.rs
-\* @covers crates/core/src/models/org.rs
-\* @covers crates/core/src/models/academic_session.rs
-\* @covers crates/core/src/models/user.rs
-\* @covers crates/core/src/models/course.rs
-\* @covers crates/core/src/models/class.rs
-\* @covers crates/core/src/models/enrollment.rs
-\* @covers crates/core/src/models/demographics.rs
-\* @covers crates/core/src/connectors/powerschool/mapper.rs
-\* @covers crates/core/src/connectors/powerschool/models.rs
-\* @covers crates/core/src/connectors/infinite_campus/mapper.rs
-\* @covers crates/core/src/connectors/skyward/mapper.rs
+\* @covers crates/model/src/models/common.rs
+\* @covers crates/model/src/models/org.rs
+\* @covers crates/model/src/models/academic_session.rs
+\* @covers crates/model/src/models/user.rs
+\* @covers crates/model/src/models/course.rs
+\* @covers crates/model/src/models/class.rs
+\* @covers crates/model/src/models/enrollment.rs
+\* @covers crates/model/src/models/demographics.rs
+\* @covers crates/services/src/connectors/powerschool/mapper.rs
+\* @covers crates/services/src/connectors/powerschool/models.rs
+\* @covers crates/services/src/connectors/infinite_campus/mapper.rs
+\* @covers crates/services/src/connectors/skyward/mapper.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

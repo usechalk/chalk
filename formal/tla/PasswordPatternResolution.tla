@@ -3,7 +3,7 @@
 (* Password patterns: how a pattern such as "{lastName}{birthYear}!"      *)
 (* becomes a password, for the two resolvers Chalk has.                    *)
 (*                                                                         *)
-(* Models: PasswordGenerator::generate_for_user (crates/core/src/          *)
+(* Models: PasswordGenerator::generate_for_user (crates/services/src/     *)
 (* passwords.rs), the IdP/roster default-password resolver, which errors  *)
 (* on an unknown placeholder, on missing data and on an empty result; and *)
 (* the AD initial-password resolver (crates/ad-sync/src/password.rs:      *)
@@ -21,7 +21,7 @@
 (* placeholder and always meets its minimum length; a random password of  *)
 (* at least four characters contains every character class.               *)
 (***************************************************************************)
-\* @covers crates/core/src/passwords.rs
+\* @covers crates/services/src/passwords.rs
 \* @covers crates/ad-sync/src/password.rs
 EXTENDS Naturals, FiniteSets, Sequences
 

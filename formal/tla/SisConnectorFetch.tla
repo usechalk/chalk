@@ -3,10 +3,10 @@
 (* Fetching a full roster from a OneRoster 1.1 REST SIS (PowerSchool,      *)
 (* Infinite Campus, Skyward) through the shared OneRosterClient.           *)
 (*                                                                         *)
-(* Models: crates/core/src/connectors/oneroster_client.rs (OAuth client    *)
+(* Models: crates/services/src/connectors/oneroster_client.rs (OAuth client *)
 (* credentials, the shared bearer-token slot, get_all's offset pagination  *)
 (* with its stop / advance / malformed-body rules, re-authentication on a  *)
-(* 401), crates/core/src/connectors/mod.rs (fetch_oneroster_payload: the   *)
+(* 401), crates/services/src/connectors/mod.rs (fetch_oneroster_payload: the *)
 (* fixed endpoint order and the all-or-nothing SyncPayload), and the three *)
 (* REST connectors that drive it (their full_sync is that one function).   *)
 (*                                                                         *)
@@ -30,12 +30,12 @@
 (* records, "fewer than the limit" is read as "last page", and the run     *)
 (* returns a third of the roster as if it were all of it.                  *)
 (***************************************************************************)
-\* @covers crates/core/src/connectors/mod.rs
-\* @covers crates/core/src/connectors/oneroster_client.rs
-\* @covers crates/core/src/connectors/powerschool/mod.rs
-\* @covers crates/core/src/connectors/powerschool/models.rs
-\* @covers crates/core/src/connectors/infinite_campus/mod.rs
-\* @covers crates/core/src/connectors/skyward/mod.rs
+\* @covers crates/services/src/connectors/mod.rs
+\* @covers crates/services/src/connectors/oneroster_client.rs
+\* @covers crates/services/src/connectors/powerschool/mod.rs
+\* @covers crates/services/src/connectors/powerschool/models.rs
+\* @covers crates/services/src/connectors/infinite_campus/mod.rs
+\* @covers crates/services/src/connectors/skyward/mod.rs
 EXTENDS Naturals, Sequences, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

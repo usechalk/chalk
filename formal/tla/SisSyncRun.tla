@@ -6,11 +6,11 @@
 (* failed and report that, never success. The webhook changeset is built   *)
 (* alongside and is only ever delivered for a completed run.              *)
 (*                                                                         *)
-(* Models: crates/core/src/sync.rs (SyncEngine: run, run_with_webhooks,   *)
-(* persist_payload; PERSIST_ORDER; settling the run), crates/core/src/    *)
-(* models/sync.rs (SyncStatus and its transitions), crates/core/src/      *)
+(* Models: crates/services/src/sync.rs (SyncEngine: run, run_with_webhooks, *)
+(* persist_payload; PERSIST_ORDER; settling the run), crates/model/src/    *)
+(* models/sync.rs (SyncStatus and its transitions), crates/services/src/   *)
 (* webhooks/changeset.rs (the changeset accumulates per persisted entity, *)
-(* tagged with its run), crates/cli/src/commands/sync.rs (`chalk sync`:   *)
+(* tagged with its run), crates/cli/src/commands/sync.rs (`chalk sync`:    *)
 (* the exit status and webhook delivery follow the run's status).         *)
 (*                                                                         *)
 (* Concurrency: two triggers (the CLI from cron, the console button) can  *)
@@ -37,9 +37,9 @@
 (* for absences, so a failed or partial fetch marks nothing; and every     *)
 (* completed run of a complete snapshot did sweep.                         *)
 (***************************************************************************)
-\* @covers crates/core/src/sync.rs
-\* @covers crates/core/src/models/sync.rs
-\* @covers crates/core/src/webhooks/changeset.rs
+\* @covers crates/services/src/sync.rs
+\* @covers crates/model/src/models/sync.rs
+\* @covers crates/services/src/webhooks/changeset.rs
 \* @covers crates/cli/src/commands/sync.rs
 EXTENDS Naturals, Sequences, FiniteSets
 

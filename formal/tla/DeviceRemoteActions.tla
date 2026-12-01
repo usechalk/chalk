@@ -5,7 +5,7 @@
 (* per-device truth.                                                       *)
 (*                                                                         *)
 (* Models: ChangeStatusAction / DeprovisionReason and the item encoding    *)
-(* (crates/core/src/models/device_action.rs: as_item_value,                *)
+(* (crates/model/src/models/device_action.rs: as_item_value,               *)
 (* parse_item_value, is_destructive); ChromeOsWriter                       *)
 (* (crates/devices/src/writer.rs: per_device for the chunked moves and     *)
 (* status changes, write_field for annotated fields); and `chalk devices   *)
@@ -30,7 +30,7 @@
 (* a chunk of one (ChromeOsDeviceWrites' ChunkClassification), and the     *)
 (* writer maps that answer with ChunkVerdict like every other write.       *)
 (***************************************************************************)
-\* @covers crates/core/src/models/device_action.rs
+\* @covers crates/model/src/models/device_action.rs
 \* @covers crates/devices/src/writer.rs
 \* @covers crates/cli/src/commands/devices.rs
 EXTENDS Naturals, FiniteSets, Sequences

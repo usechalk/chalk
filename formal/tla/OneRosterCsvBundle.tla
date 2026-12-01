@@ -4,10 +4,10 @@
 (* optional manifest.csv, written by Chalk's exporter or by a vendor       *)
 (* (an SIS, Clever, ClassLink), and read back by Chalk's reader.           *)
 (*                                                                         *)
-(* Models: crates/core/src/oneroster_csv/writer.rs and manifest.rs (which  *)
+(* Models: crates/services/src/oneroster_csv/writer.rs and manifest.rs (which *)
 (* files are written, and the manifest entry each gets),                   *)
-(* crates/core/src/oneroster_csv/reader.rs (which files are read and in    *)
-(* which mode), crates/core/src/oneroster_csv/rows.rs (header forms, and   *)
+(* crates/services/src/oneroster_csv/reader.rs (which files are read and in *)
+(* which mode), crates/services/src/oneroster_csv/rows.rs (header forms, and *)
 (* when a row may leave status / dateLastModified blank), and the paths    *)
 (* that read bundles: the oneroster_csv connector and `chalk import`.      *)
 (*                                                                         *)
@@ -36,11 +36,11 @@
 (* header (orgSourcedIds) and on a blank bulk status; a typo'd mode was    *)
 (* read as absent and silently skipped the file.                           *)
 (***************************************************************************)
-\* @covers crates/core/src/oneroster_csv/manifest.rs
-\* @covers crates/core/src/oneroster_csv/reader.rs
-\* @covers crates/core/src/oneroster_csv/rows.rs
-\* @covers crates/core/src/oneroster_csv/writer.rs
-\* @covers crates/core/src/connectors/oneroster_csv/mod.rs
+\* @covers crates/services/src/oneroster_csv/manifest.rs
+\* @covers crates/services/src/oneroster_csv/reader.rs
+\* @covers crates/services/src/oneroster_csv/rows.rs
+\* @covers crates/services/src/oneroster_csv/writer.rs
+\* @covers crates/services/src/connectors/oneroster_csv/mod.rs
 \* @covers crates/cli/src/commands/import.rs
 EXTENDS Naturals, FiniteSets
 

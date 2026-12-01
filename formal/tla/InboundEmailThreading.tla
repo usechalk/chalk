@@ -5,10 +5,10 @@
 (* allocation, and when `From:` may name a roster user.                    *)
 (*                                                                         *)
 (* Models: crates/console/src/inbound.rs (the shared-secret door and the  *)
-(* status each outcome answers with), crates/core/src/inbound_email.rs    *)
+(* status each outcome answers with), crates/services/src/inbound_email.rs *)
 (* (EmailIngestor::ingest: drop -> dedupe -> find_thread -> raise/reply),  *)
-(* crates/core/src/inbound_email/providers.rs (automatic detection and    *)
-(* Postmark sender authentication) and crates/core/src/email.rs (the      *)
+(* crates/services/src/inbound_email/providers.rs (automatic detection and *)
+(* Postmark sender authentication) and crates/model/src/email.rs (the     *)
 (* address and domain a `From:` header is reduced to).                     *)
 (*                                                                         *)
 (* Abstractions: four messages with a fixed reply structure (m2 answers   *)
@@ -32,9 +32,9 @@
 (* enabled every message is eventually acknowledged.                       *)
 (***************************************************************************)
 \* @covers crates/console/src/inbound.rs
-\* @covers crates/core/src/inbound_email.rs
-\* @covers crates/core/src/inbound_email/providers.rs
-\* @covers crates/core/src/email.rs
+\* @covers crates/services/src/inbound_email.rs
+\* @covers crates/services/src/inbound_email/providers.rs
+\* @covers crates/model/src/email.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

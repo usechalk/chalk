@@ -4,9 +4,9 @@
 (* fields are stripped first. No change outside an endpoint's scope, and   *)
 (* no excluded field, may ever reach it.                                   *)
 (*                                                                         *)
-(* Models: crates/core/src/webhooks/scoping.rs (apply_scoping,             *)
+(* Models: crates/services/src/webhooks/scoping.rs (apply_scoping,         *)
 (* org_association, role_association, exclusion_target) over the entity    *)
-(* JSON that crates/core/src/webhooks/models.rs carries, and the delivery  *)
+(* JSON that crates/model/src/webhooks/models.rs carries, and the delivery *)
 (* snapshot taken by deliver_all.                                          *)
 (*                                                                         *)
 (* Ground truth vs. what the filter can see: every entity belongs to an    *)
@@ -23,8 +23,8 @@
 (* domains), completeness for entities the filter can see, totality of the *)
 (* rule tables, and no leak in anything delivered (INVARIANT).             *)
 (***************************************************************************)
-\* @covers crates/core/src/webhooks/scoping.rs
-\* @covers crates/core/src/webhooks/models.rs
+\* @covers crates/services/src/webhooks/scoping.rs
+\* @covers crates/model/src/webhooks/models.rs
 EXTENDS Naturals, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------

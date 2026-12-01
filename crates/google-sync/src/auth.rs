@@ -12,7 +12,7 @@
 //! this type is a thin façade over it so there is exactly one implementation
 //! of the service-account JWT flow in the crate.
 
-use chalk_core::error::Result;
+use chalk_model::error::Result;
 use chrono::{Duration, Utc};
 
 use crate::token::GoogleTokenSource;

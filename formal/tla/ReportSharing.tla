@@ -3,8 +3,8 @@
 (* Saved reports, the fleet dashboard, its tokened share links, and the   *)
 (* daily digest.                                                           *)
 (*                                                                         *)
-(* Models: crates/core/src/models/report.rs (ReportDimension: the closed  *)
-(* set of GROUP BY columns), crates/core/src/models/saved_view.rs (a      *)
+(* Models: crates/model/src/models/report.rs (ReportDimension: the closed *)
+(* set of GROUP BY columns), crates/model/src/models/saved_view.rs (a     *)
 (* saved query is an opaque string replayed through its page's own parser *)
 (* under the viewer's own boundary), crates/console/src/report_builder.rs *)
 (* (save, delete, run and export a report; saved_query), crates/console/  *)
@@ -40,8 +40,8 @@
 (* (SchoolRowsOpenWhatTheyCount: they now carry no_school=true);           *)
 (* the share form rendered for principals it would not mint for.          *)
 (***************************************************************************)
-\* @covers crates/core/src/models/report.rs
-\* @covers crates/core/src/models/saved_view.rs
+\* @covers crates/model/src/models/report.rs
+\* @covers crates/model/src/models/saved_view.rs
 \* @covers crates/console/src/report_builder.rs
 \* @covers crates/console/src/reports.rs
 \* @covers crates/console/src/dashboard.rs

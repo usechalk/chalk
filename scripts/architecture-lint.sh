@@ -913,24 +913,34 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
             return True
         return False
 
-    def violations(src_tags, dst_tags, constraints, kind):
+    def applies(c, tags, dep_kind):
+        """A constraint applies to a source with these tags and, for a crate
+        edge, to its dependency kind ('normal' | 'build' | 'dev'); a
+        constraint without "kinds" applies to every kind. Module edges pass
+        dep_kind=None (the schema allows "kinds" on depConstraints only)."""
+        if not tags_match(tags, [c["sourceTag"]]):
+            return False
+        return dep_kind is None or dep_kind in c.get("kinds", set(DEP_KINDS.values()))
+
+    def violations(src_tags, dst_tags, constraints, kind, dep_kind=None):
         """kind: 'Libs' (crate edges) or 'Modules' (module edges)."""
         noun = "crates" if kind == "Libs" else "modules"
         out = []
         for c in constraints:
-            if not tags_match(src_tags, [c["sourceTag"]]):
+            if not applies(c, src_tags, dep_kind):
                 continue
             only, never = c.get(f"onlyDependOn{kind}WithTags"), c.get(f"notDependOn{kind}WithTags")
+            src = c["sourceTag"] + (f" ({'/'.join(c['kinds'])} dependencies)" if "kinds" in c else "")
             if only is not None and not tags_match(dst_tags, only):
-                out.append(f"violates: {c['sourceTag']} may only depend on {noun} tagged "
+                out.append(f"violates: {src} may only depend on {noun} tagged "
                            f"{', '.join(only) or '(nothing)'}")
             if never is not None and tags_match(dst_tags, never):
-                out.append(f"violates: {c['sourceTag']} must not depend on {noun} tagged {', '.join(never)}")
+                out.append(f"violates: {src} must not depend on {noun} tagged {', '.join(never)}")
         return out
 
-    def banned_by(tags, pkg, constraints):
+    def banned_by(tags, pkg, constraints, dep_kind=None):
         for c in constraints:
-            if tags_match(tags, [c["sourceTag"]]):
+            if applies(c, tags, dep_kind):
                 for p in c.get("bannedExternalImports", []):
                     if fnmatch.fnmatchcase(pkg, p):
                         return c["sourceTag"], p
@@ -953,7 +963,7 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
                 if dname not in projects:
                     continue
                 target = projects[dname]
-                problems = violations(proj["tags"], target["tags"], dep_constraints, "Libs")
+                problems = violations(proj["tags"], target["tags"], dep_constraints, "Libs", kind)
                 if target.get("devDependencyOnly") and kind != "dev":
                     problems.append(f"violates: {dname} is devDependencyOnly, but this is a {kind} dependency")
                 if problems and not excepted(name, dname):
@@ -962,7 +972,7 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
                         + "\n".join(f"    - {p}" for p in problems))
             elif kind in ("normal", "build"):
                 observed.add((name, f"extern:{dname}"))
-                ban = banned_by(proj["tags"], dname, dep_constraints)
+                ban = banned_by(proj["tags"], dname, dep_constraints, kind)
                 if ban and not excepted(name, f"extern:{dname}"):
                     err(f"crate {name} {fmt_tags(proj['tags'])} has a {kind} dependency on {dname} "
                         f"({cargo_line(ws_root, toml, dname)}), banned for {ban[0]} by bannedExternalImports {ban[1]!r}")
@@ -1015,6 +1025,12 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
                     pkg = lib_names[name].get(resolver.extern_head(scope, segs) or "")
                     if pkg:
                         externs[(src_key, pkg)].append(loc)
+                        # A sibling workspace crate is also recorded per top-level
+                        # module ("chalk-model::repository"), so a module tier can
+                        # ban one module of a crate it otherwise uses.
+                        rest = segs[2:] if segs[0] == "::" else segs[1:]
+                        if pkg in pkgs and rest and rest[0] != "*":
+                            externs[(src_key, f"{pkg}::{rest[0]}")].append(loc)
                     continue
                 dst_key = resolve_key(resolver.canonical(absp), keys)
                 if dst_key is not None and dst_key != src_key:

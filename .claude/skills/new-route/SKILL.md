@@ -15,7 +15,7 @@ router source and fails on any undeclared path. At runtime, an undeclared
 **mutating** route is refused outright by the middleware.
 
 Choosing the permission: match the page-group a district would grant as a
-unit (see the `Permission` enum in `crates/core/src/models/permission.rs`).
+unit (see the `Permission` enum in `crates/model/src/models/permission.rs`).
 Form GETs carry the write permission — an edit form the caller can never
 submit is a dead end, not a read.
 
