@@ -175,8 +175,9 @@ pub async fn create(
     }
     let rule = RoutingRule {
         id: uuid::Uuid::new_v4().to_string(),
-        category: (!category.is_empty() && !category.eq_ignore_ascii_case("any"))
-            .then(|| category.to_lowercase()),
+        category: (!category.is_empty()
+            && !category.eq_ignore_ascii_case(chalk_core::models::routing::CATCH_ALL_CATEGORY))
+        .then(|| category.to_lowercase()),
         school_org_sourced_id: (!school.is_empty()).then(|| school.to_string()),
         assignee_console_user_id: technician.to_string(),
         created_at: chrono::Utc::now(),

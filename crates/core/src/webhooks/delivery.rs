@@ -25,7 +25,7 @@ use crate::config::WebhookConfig;
 use crate::db::repository::ChalkRepository;
 use crate::error::{ChalkError, Result};
 
-use super::crypto::{encrypt_payload, sign_payload};
+use super::crypto::{encrypt_payload, signature_header};
 use super::models::{
     DeliveryOutcome, DeliveryStatus, EntityChange, SyncChangeset, WebhookDelivery,
     WebhookEndpoint, WebhookEvent, WebhookEventData, WebhookMode, WebhookSource,
@@ -136,8 +136,10 @@ pub fn entity_event_type(change: &EntityChange) -> String {
 /// `X-Chalk-Signature` value when the mode signs.
 pub fn seal_body(endpoint: &WebhookEndpoint, event_json: &[u8]) -> Result<(Vec<u8>, Option<String>)> {
     if endpoint.security_mode.is_signed() {
-        let sig = sign_payload(&endpoint.secret, event_json);
-        return Ok((event_json.to_vec(), Some(format!("sha256={sig}"))));
+        return Ok((
+            event_json.to_vec(),
+            Some(signature_header(&endpoint.secret, event_json)),
+        ));
     }
     let encrypted = encrypt_payload(&endpoint.secret, event_json)?;
     let body = serde_json::to_vec(&encrypted)
@@ -1246,10 +1248,11 @@ mod tests {
                 .get(name)
                 .map(|v| v.to_str().unwrap().to_string())
         };
-        assert_eq!(
-            header("X-Chalk-Signature"),
-            Some(format!("sha256={}", sign_payload("test-secret", &retry.body)))
-        );
+        assert!(super::super::crypto::verify_signature(
+            "test-secret",
+            &retry.body,
+            &header("X-Chalk-Signature").unwrap()
+        ));
         assert_eq!(header("X-Chalk-Retry-Attempt").as_deref(), Some("2"));
         assert!(header("X-Chalk-Timestamp").is_some());
         assert_eq!(header("X-Chalk-Security-Mode").as_deref(), Some("sign_only"));

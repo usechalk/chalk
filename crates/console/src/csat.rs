@@ -91,7 +91,7 @@ pub async fn send_survey_on_resolve(state: &Arc<AppState>, ticket_id: &str) {
 
     let message = EmailMessage::new(
         to.clone(),
-        format!("[#{}] How did we do?", ticket.number),
+        chalk_core::inbound_email::subject_for_ticket(ticket.number, "How did we do?"),
         lines.join("\n"),
     );
     if let Err(e) = mailer.send_email(&message).await {

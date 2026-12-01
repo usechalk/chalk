@@ -8,6 +8,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// What an admin types in the category box to mean "any category" — a
+/// catch-all has to be asked for by name rather than by leaving both
+/// conditions blank.
+pub const CATCH_ALL_CATEGORY: &str = "any";
+
 /// One auto-assignment rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

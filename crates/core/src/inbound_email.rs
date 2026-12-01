@@ -109,6 +109,8 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    pub const ALL: &'static [DropReason] = &[Self::Automatic, Self::Empty, Self::NoMessageId];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Automatic => "automatic message",
@@ -181,15 +183,30 @@ pub fn strip_quoted(body: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
+/// The token that opens a ticket number in a subject: `[#412]`.
+pub const SUBJECT_TAG_OPEN: &str = "[#";
+/// The token that closes it.
+pub const SUBJECT_TAG_CLOSE: &str = "]";
+
+/// The subject of an outbound message about ticket `number`: `[#N] rest`.
+///
+/// Every message Chalk sends about a ticket uses this, so a reply to any of
+/// them — the reply notification, the CSAT survey — threads back through
+/// [`ticket_number_in_subject`]. One formatter beside the one parser, rather
+/// than a `format!` per sender that could drift from it.
+pub fn subject_for_ticket(number: i64, rest: &str) -> String {
+    format!("{SUBJECT_TAG_OPEN}{number}{SUBJECT_TAG_CLOSE} {}", rest.trim())
+}
+
 /// Extract a ticket number from a subject like `Re: [#412] Broken screen`.
 ///
 /// The bracketed token is what outbound notifications put there, so a reply
 /// threads even when a client drops `In-Reply-To` — which Outlook does when
 /// somebody forwards rather than replies.
 pub fn ticket_number_in_subject(subject: &str) -> Option<i64> {
-    let start = subject.find("[#")?;
-    let rest = &subject[start + 2..];
-    let end = rest.find(']')?;
+    let start = subject.find(SUBJECT_TAG_OPEN)?;
+    let rest = &subject[start + SUBJECT_TAG_OPEN.len()..];
+    let end = rest.find(SUBJECT_TAG_CLOSE)?;
     rest[..end].trim().parse().ok()
 }
 

@@ -876,7 +876,7 @@ async fn notify_requester_of_reply(state: &Arc<AppState>, ticket_id: &str, reply
         return;
     }
 
-    let subject = format!("[#{}] {}", ticket.number, ticket.subject);
+    let subject = chalk_core::inbound_email::subject_for_ticket(ticket.number, &ticket.subject);
     let body = format!(
         "IT Help replied to your request:\n\n{reply_text}\n\n\
          ----\n\
