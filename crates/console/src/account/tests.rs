@@ -144,6 +144,18 @@ fn challenge_of(step_two: &str) -> String {
 
 /// Enroll and confirm 2FA through the routes; returns (session, secret).
 async fn enrolled(f: &Fx) -> (String, String) {
+    let (session, secret, _) = enrolled_at_step(f).await;
+    (session, secret)
+}
+
+/// The code for TOTP time step `step`, independent of the clock.
+fn code_for_step(secret: &str, step: u64) -> String {
+    chalk_core::totp::code_at(secret, step * chalk_core::totp::TOTP_STEP_SECONDS).unwrap()
+}
+
+/// [`enrolled`], plus the time step whose code confirmed the enrollment
+/// (and is therefore spent).
+async fn enrolled_at_step(f: &Fx) -> (String, String, u64) {
     let (session, _) = password_login(f).await;
     let session = session.unwrap();
     post(
@@ -161,10 +173,11 @@ async fn enrolled(f: &Fx) -> (String, String) {
         .unwrap()
         .totp_secret
         .unwrap();
+    let step = Utc::now().timestamp() as u64 / chalk_core::totp::TOTP_STEP_SECONDS;
     post(
         f.state.clone(),
         "/account/security/totp/confirm",
-        &format!("code={}", current_code(&secret)),
+        &format!("code={}", code_for_step(&secret, step)),
         Some(&session),
     )
     .await;
@@ -176,7 +189,7 @@ async fn enrolled(f: &Fx) -> (String, String) {
             .unwrap()
             .totp_confirmed
     );
-    (session, secret)
+    (session, secret, step)
 }
 
 fn has_session_cookie(res: &axum::response::Response) -> bool {
@@ -501,17 +514,19 @@ async fn a_confirmed_enrollment_cannot_be_restarted_without_a_code() {
 #[tokio::test]
 async fn a_totp_code_is_accepted_only_once() {
     let f = fixture().await;
-    let (_, secret) = enrolled(&f).await;
+    // Codes are derived from the step enrollment claimed, once, not from the
+    // clock at each use: recomputing "the current code" after a 30-second
+    // boundary yields a fresh, unspent code, which is rightly accepted. That
+    // made this test fail on CI whenever a step boundary fell mid-test.
+    let (_, secret, step) = enrolled_at_step(&f).await;
+    let spent = code_for_step(&secret, step);
+    let fresh = code_for_step(&secret, step + 1);
 
     let (_, step_two) = password_login(&f).await;
     let res = post(
         f.state.clone(),
         "/login/totp",
-        &format!(
-            "challenge={}&code={}",
-            challenge_of(&step_two),
-            current_code(&secret)
-        ),
+        &format!("challenge={}&code={spent}", challenge_of(&step_two)),
         None,
     )
     .await;
@@ -521,11 +536,7 @@ async fn a_totp_code_is_accepted_only_once() {
     let res = post(
         f.state.clone(),
         "/login/totp",
-        &format!(
-            "challenge={}&code={}",
-            challenge_of(&step_two),
-            next_code(&secret)
-        ),
+        &format!("challenge={}&code={fresh}", challenge_of(&step_two)),
         None,
     )
     .await;
@@ -536,11 +547,7 @@ async fn a_totp_code_is_accepted_only_once() {
     let res = post(
         f.state.clone(),
         "/login/totp",
-        &format!(
-            "challenge={}&code={}",
-            challenge_of(&step_two),
-            next_code(&secret)
-        ),
+        &format!("challenge={}&code={fresh}", challenge_of(&step_two)),
         None,
     )
     .await;
