@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Changed
+- **`chalk-core` is split into three crates for build speed**: `chalk-model`
+  (models, config, repository traits, errors and other foundation helpers),
+  `chalk-db` (the SQLite/Postgres repositories and migrations) and
+  `chalk-services` (connectors, sync and the other domain services, which
+  reach storage only through the repository traits). `chalk-core` is now a
+  facade that re-exports all three, so every `chalk_core::…` path still names
+  the same item (`crates/core/tests/public_paths.rs` guards this), and
+  `chalk-google-sync`, `chalk-ad-sync` and `chalk-agent` build on
+  `chalk-model` directly. Measured on a 4-core Linux dev box, warm cache, dev
+  profile: after a one-line edit, `cargo test -p <owning crate> --no-run`
+  drops from about 6 s to about 2-2.5 s for `db/sqlite.rs`, a connector or
+  `models/user.rs`, and the follow-up `cargo build -p chalk-cli` from about
+  8 s to 5-6 s; with an edit that shifts every line of the file, `sqlite.rs`
+  goes 14.3 s to 9.2 s (test) and 16.2 s to 12.0 s (binary).
+- Log targets follow the code: `chalk_core::db::…` is now `chalk_db::db::…`,
+  `chalk_core::sync` (and the other services) `chalk_services::…`, and the
+  model modules `chalk_model::…`. A `RUST_LOG` filter naming a `chalk_core`
+  module needs the new name. Outbound mail keeps its explicit
+  `chalk_core::mail` target.
+
 ## [1.48.0] - 2026-12-01
 
 ### Upgrade notes (read before upgrading)

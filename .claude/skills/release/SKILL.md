@@ -24,13 +24,12 @@ Then sync the lockfile — CI's release build runs `--locked` and fails on a
 stale lock:
 
 ```bash
-cargo update -p chalk-core -p chalk-cli -p chalk-console -p chalk-idp \
-  -p chalk-google-sync -p chalk-agent -p chalk-marketplace -p chalk-telemetry \
-  -p chalk-ad-sync -p chalk-devices --precise NEW
+cargo update $(sed -n 's/^name = "\(chalk-[a-z-]*\)"/-p \1/p' crates/*/Cargo.toml) --precise NEW
 ```
 
-(If a crate was added since this file was written, `ls crates/` already
-covered it in the bump; add it to the `cargo update` line too.)
+The package list is derived from `crates/*/Cargo.toml`, like the bump, so a
+new crate (chalk-model, chalk-db and chalk-services were added in the crate
+split) is never left at the old version in the lockfile.
 
 ## 2. Changelog
 
