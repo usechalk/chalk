@@ -402,7 +402,7 @@ pub async fn return_item(
     let Ok(Some(item)) = items.get_item(&id).await else {
         return back("failed");
     };
-    if item.item_type != ItemType::Accessory {
+    if !item.item_type.is_returnable() {
         return detail_back(&id, "failed");
     }
     // Scoped to this item: a consumable's holding posted under an

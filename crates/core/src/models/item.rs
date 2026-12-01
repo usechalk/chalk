@@ -31,6 +31,14 @@ impl ItemType {
             _ => None,
         }
     }
+
+    pub const ALL: [ItemType; 2] = [ItemType::Accessory, ItemType::Consumable];
+
+    /// Whether a holding of this type can be handed back. A consumable's
+    /// holding never closes: it is the record of where the stock went.
+    pub fn is_returnable(&self) -> bool {
+        matches!(self, ItemType::Accessory)
+    }
 }
 
 /// One counted stock line.

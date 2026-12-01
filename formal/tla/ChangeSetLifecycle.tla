@@ -288,11 +288,13 @@ DeleteAsset(i) ==
 \* ---- `chalk devices changeset retry-failed` ------------------------------
 
 \* change_commit::rearm_for_retry: only a set whose status may become
-\* `planned` again (a finished commit, or a stuck `committing` one), and only
-\* when no commit job for it is still running. Then the failed, unknown and
-\* never-attempted items go back to pending and a commit job is queued.
+\* `planned` again -- a finished commit, or a `committing` one that is
+\* interrupted (stale claim; the repository's guard checks this atomically)
+\* -- and only when no commit job for it is still running. Then the failed,
+\* unknown and never-attempted items go back to pending and a job is queued.
 Rearm(s) ==
     /\ <<set[s], "planned">> \in SetTransitions
+    /\ set[s] = "committing" => ~claimFresh[s]
     /\ ~RunningCommitJob(s)
     /\ \E i \in ItemsOf(s) : item[i] \in RetryableItemStatuses
     /\ MoveSet(s, "planned")

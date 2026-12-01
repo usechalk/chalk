@@ -111,5 +111,8 @@ CountCoversEveryItem == countPc = "done" => counted = items
 
 NoRequestExceedsAPage == maxAsk <= PageLimit
 
+\* The cfg turns TLC's deadlock check off for the finished state only.
+OnlyFinishedStops == ~(planPc = "done" /\ countPc = "done") => ENABLED Next
+
 BothLoopsFinish == <>(planPc = "done" /\ countPc = "done")
 =============================================================================
