@@ -188,6 +188,17 @@ fn bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBand> {
     bands
 }
 
+/// The warranty runway: the same bands over `warranty_expires`, linking to
+/// the warranty filter and explained in warranty words.
+fn warranty_bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBand> {
+    let mut bands = bands_from_cumulative(cumulative);
+    for (band, note) in bands.iter_mut().zip(WARRANTY_NOTES) {
+        band.href = band.href.replace("aue_before", "warranty_before");
+        band.note = (*note).to_string();
+    }
+    bands
+}
+
 fn href(pairs: &[(&str, &str)]) -> String {
     let query: Vec<String> = pairs
         .iter()
