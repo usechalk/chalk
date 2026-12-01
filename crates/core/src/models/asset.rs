@@ -536,6 +536,14 @@ pub struct AssetFilter {
     /// This flag is the explicit per-user grant that widens the boundary to
     /// include it (GP-2 `include_unscoped`). Meaningless without the IN-list.
     pub include_unscoped_school: bool,
+    /// Only devices with no school recorded (`school_org_sourced_id IS
+    /// NULL`): the reports page's "No school" row, so its link opens the
+    /// devices it counted rather than the whole inventory.
+    ///
+    /// ANDed with the boundary above like every other field, so a scoped
+    /// principal without the unassigned-pool grant matches nothing — the
+    /// pool is not theirs to see — and one with it sees the pool.
+    pub no_school: bool,
     pub assigned_user_sourced_id: Option<String>,
     /// Matches devices at or below this OU path.
     pub org_unit_path_prefix: Option<String>,
@@ -756,6 +764,19 @@ pub struct AssetEventFilter {
     /// denormalising a school onto every event row, freezing a value that the
     /// roster sync legitimately changes.
     pub school_org_sourced_id: Option<String>,
+    /// Events belonging to devices currently at any of these schools: a
+    /// scoped console principal's site boundary (GP-2), the event log's twin
+    /// of [`AssetFilter::school_org_sourced_ids`].
+    ///
+    /// An IN-list rather than the single school above, so a principal granted
+    /// three schools reads all three at once instead of one at a time. ANDed
+    /// with the single-school filter, so an operator's pick narrows within
+    /// the boundary and never widens past it. Empty means no restriction.
+    pub school_org_sourced_ids: Vec<String>,
+    /// With the IN-list above: also match devices whose school is NULL (the
+    /// unassigned pool), per the principal's `include_unscoped` grant.
+    /// Meaningless without the IN-list.
+    pub include_unscoped_school: bool,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
 }

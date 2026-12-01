@@ -982,6 +982,24 @@ mod tests {
         assert!(content_type.contains("samlmetadata+xml"));
     }
 
+    /// SamlSso's MetadataSsoPath and SsoBindings are what the metadata
+    /// advertises and what the router answers.
+    #[test]
+    fn conforms_to_tla_saml_sso_endpoint() {
+        let spec = chalk_formal::Spec::load("SamlSso");
+        let url = saml_sso_url("https://chalk.test");
+        spec.assert_value(
+            "MetadataSsoPath",
+            url.strip_prefix("https://chalk.test").unwrap(),
+        );
+        spec.assert_strings(
+            "SsoBindings",
+            crate::saml::SSO_BINDINGS
+                .iter()
+                .map(|b| b.rsplit(':').next().unwrap()),
+        );
+    }
+
     /// An SP configured from the metadata must reach the endpoint that reads
     /// its AuthnRequest, on every binding the metadata lists. The metadata
     /// used to advertise `/idp/login`, which ignores SAMLRequest, so every

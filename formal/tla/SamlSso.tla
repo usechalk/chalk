@@ -5,8 +5,9 @@
 (* Models: crates/idp/src/saml.rs (assertion construction, escaping, the   *)
 (* exclusive-c14n form that is digested and signed, the signed-or-error    *)
 (* rule, AuthnRequest parsing) and the three issuing paths in routes.rs    *)
-(* and portal.rs: SP-initiated (/idp/saml/sso then a login form that       *)
-(* carries partner_id and saml_request_id), IdP-initiated                  *)
+(* and portal.rs: SP-initiated (/idp/saml/sso, the SSO URL the metadata    *)
+(* advertises for both bindings, then a login form that carries partner_id *)
+(* and saml_request_id), IdP-initiated                                     *)
 (* (/idp/saml/initiate/{partner}) and the portal tile launch.              *)
 (*                                                                         *)
 (* The login form is in the user's hands, so every field it carries back   *)
@@ -33,6 +34,12 @@ SignedFormIsCanonical == TRUE
 \* Characters a value may contain that would otherwise be read as markup.
 EscapedInText == {"&", "<", ">"}
 EscapedInAttributes == {"&", "<", "\""}
+\* The SSO URL the metadata advertises (under public_url) is the endpoint that
+\* reads a SAMLRequest, and it answers every binding the metadata lists. It
+\* used to advertise /idp/login, which ignores SAMLRequest, so SPs configured
+\* from the metadata had every AuthnRequest dropped.
+MetadataSsoPath == "/idp/saml/sso"
+SsoBindings == {"HTTP-Redirect", "HTTP-POST"}
 
 CONSTANTS NONE
 
@@ -81,9 +88,11 @@ Build(path, p, reqId) ==
           signed |-> keyState = "usable",
           canonical |-> SignedFormIsCanonical]
 
-(* GET /idp/saml/sso?SAMLRequest=...: the issuer must be an enabled        *)
-(* partner; the login page carries its id and the request ID onward.       *)
-SpRequest(p, reqId, acs) ==
+(* MetadataSsoPath, on any of SsoBindings (GET ?SAMLRequest= or a form     *)
+(* POST): the issuer must be an enabled partner; the login page carries    *)
+(* its id and the request ID onward.                                       *)
+SpRequest(p, reqId, acs, binding) ==
+    /\ binding \in SsoBindings
     /\ form' = [partner |-> p, reqId |-> reqId]
     /\ UNCHANGED <<keyState, issued>>
 
@@ -111,7 +120,8 @@ Launch(path, p) ==
     /\ UNCHANGED <<keyState, form>>
 
 Next ==
-    \/ \E p \in Partners, r \in RequestIds, a \in AcsUrls : SpRequest(p, r, a)
+    \/ \E p \in Partners, r \in RequestIds, a \in AcsUrls, b \in SsoBindings :
+           SpRequest(p, r, a, b)
     \/ \E p \in Partners, r \in RequestIds : Tamper(p, r)
     \/ LoginWithForm
     \/ \E path \in Paths, p \in Partners : Launch(path, p)

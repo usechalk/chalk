@@ -68,6 +68,14 @@ pub(crate) fn c14n_attr(value: &str) -> String {
 }
 
 /// Generate IDP metadata XML.
+/// The bindings the metadata advertises for `SingleSignOnService`. Both point
+/// at the one SSO URL, and `routes.rs` answers both there (GET for
+/// HTTP-Redirect, a form POST for HTTP-POST).
+pub const SSO_BINDINGS: [&str; 2] = [
+    "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect",
+    "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+];
+
 pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> String {
     // Strip PEM headers/footers and whitespace for the X509Certificate element
     let cert_base64 = cert_pem
@@ -78,6 +86,14 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
     let entity_id = c14n_attr(entity_id);
     let sso_url = c14n_attr(sso_url);
     let cert_base64 = c14n_text(&cert_base64);
+    let sso_services: String = SSO_BINDINGS
+        .iter()
+        .map(|binding| {
+            format!(
+                "\n    <md:SingleSignOnService Binding=\"{binding}\"\n                            Location=\"{sso_url}\"/>"
+            )
+        })
+        .collect();
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -92,11 +108,7 @@ pub fn generate_metadata(entity_id: &str, sso_url: &str, cert_pem: &str) -> Stri
         </ds:X509Data>
       </ds:KeyInfo>
     </md:KeyDescriptor>
-    <md:NameIDFormat>{NAME_ID_FORMAT}</md:NameIDFormat>
-    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect"
-                            Location="{sso_url}"/>
-    <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
-                            Location="{sso_url}"/>
+    <md:NameIDFormat>{NAME_ID_FORMAT}</md:NameIDFormat>{sso_services}
   </md:IDPSSODescriptor>
 </md:EntityDescriptor>"#
     )

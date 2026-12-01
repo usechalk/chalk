@@ -35,6 +35,9 @@
 (* each runway band linked only its upper edge, so "within 24 months: 30" *)
 (* opened 80 devices and "no expiry recorded" opened the whole fleet      *)
 (* (BandLinksOpenWhatTheyCount: the links now carry aue_from / aue=unknown);*)
+(* the by-school table's "No school" row linked an empty `school`, which   *)
+(* filters nothing, so it and its status cells opened the whole inventory  *)
+(* (SchoolRowsOpenWhatTheyCount: they now carry no_school=true);           *)
 (* the share form rendered for principals it would not mint for.          *)
 (***************************************************************************)
 \* @covers crates/core/src/models/report.rs
@@ -64,6 +67,10 @@ WarrantySoonDays == 90
 BandMonths == <<0, 12, 24, 36>>
 \* SavedView's wire shape: the query string travels as-is beside its name.
 SavedViewJsonKeys == {"id", "name", "queryString", "createdAt"}
+\* reports::school_key: the inventory query key a by-school row (and each of
+\* its status cells) links with -- a school by its id, the devices with no
+\* school by their own key.
+SchoolRowKey == [school |-> "school", none |-> "no_school"]
 
 CONSTANTS ReportIds, Tokens
 
@@ -255,6 +262,29 @@ BandLinksOpenWhatTheyCount ==
         /\ \A i \in 1..Len(BandMonths) : Cardinality(Opened(who, i)) = BandCount(who, i)
         /\ Cardinality(Visible(who) \ Dated) =
                Cardinality(Visible(who)) - Cardinality(Dated \cap Visible(who))
+
+\* ---- The reports page's by-school table ----------------------------------
+\* A row per school the viewer's devices sit at, a cell per status.
+TableSchools(who) == {School[d] : d \in Visible(who)}
+RowCount(who, s, st) ==
+    Cardinality({d \in Visible(who) : School[d] = s /\ (st = "any" \/ Status[d] = st)})
+\* The query pair a row links with.
+RowLink(s) == IF s = "none" THEN <<SchoolRowKey.none, "true">> ELSE <<SchoolRowKey.school, s>>
+\* What the inventory opens for one pair (devices.rs to_asset_filter):
+\* `school=<id>` that school, `no_school=true` the devices with none, and
+\* anything else -- an empty `school` among it -- no constraint at all.
+Opens(who, link) ==
+    CASE link[1] = "school" /\ link[2] # "" -> {d \in Visible(who) : School[d] = link[2]}
+      [] link[1] = "no_school"            -> {d \in Visible(who) : School[d] = "none"}
+      [] OTHER                            -> Visible(who)
+
+\* Every by-school row, and every status cell in it, opens exactly the
+\* devices it counted -- the "No school" row included.
+SchoolRowsOpenWhatTheyCount ==
+    \A who \in Principals \cup {District} : \A s \in TableSchools(who) :
+        \A st \in {"any", "active", "repair"} :
+            Cardinality({d \in Opens(who, RowLink(s)) : st = "any" \/ Status[d] = st})
+                = RowCount(who, s, st)
 
 \* The warranty card counts warranties that end within the window, not ones
 \* that already ended.

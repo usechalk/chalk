@@ -9,14 +9,16 @@
 (*                                                                         *)
 (* Models: crates/core/src/models/job.rs (JobStatus, JobKind and the      *)
 (* per-kind attempt budget), crates/core/src/jobs/mod.rs (JobRunner:      *)
-(* select, claim, heartbeat, finish/requeue, periodic sweep),            *)
+(* select, claim, heartbeat, finish/requeue, periodic sweep, and the     *)
+(* graceful stop `chalk serve` drains on shutdown),                       *)
 (* crates/cli/src/jobs.rs (the handlers the runner dispatches to and the *)
 (* runner `chalk serve` builds), crates/cli/src/commands/jobs.rs        *)
 (* (`chalk jobs retry` queues a FRESH job for a finished one).           *)
 (*                                                                         *)
 (* Concurrency: two worker processes race to claim the same row (the     *)
 (* select is not the claim), either can crash at any point and restart, *)
-(* and the operator re-arms a finished job from the CLI.                 *)
+(* the operator re-arms a finished job from the CLI, and a worker is      *)
+(* asked to stop (shutdown) at any point, mid-job included.              *)
 (*                                                                         *)
 (* Abstractions: jobs are model values with a kind; time advances in     *)
 (* heartbeat periods, and a lease's age is how long since its last       *)
@@ -27,7 +29,9 @@
 (* most once; a live worker's job is never swept; statuses move only     *)
 (* along Transitions and terminal is terminal; and, under weak fairness, *)
 (* every job settles -- including one whose worker crashed moments       *)
-(* before a restart (the sweep is periodic, not startup-only).           *)
+(* before a restart (the sweep is periodic, not startup-only). A stopped *)
+(* worker finished the job in hand and claimed nothing after the stop,   *)
+(* so a graceful shutdown leaves no lease for the sweep to fail.         *)
 (***************************************************************************)
 \* @covers crates/core/src/models/job.rs
 \* @covers crates/core/src/jobs/mod.rs
@@ -52,7 +56,8 @@ HeartbeatMinutes == 10
 
 CONSTANTS CommitJob, SyncJob, RetrySlot,  \* model values: two jobs + one CLI re-arm
           Workers,                        \* two worker processes
-          MaxCrashes
+          MaxCrashes,                     \* bound crashes + stops together, so
+          MaxStops                        \* each disruption is checked anywhere
 
 Jobs   == {CommitJob, SyncJob, RetrySlot}
 NoJob  == "none"
@@ -70,10 +75,12 @@ VARIABLES
     cur,       \* the job a worker selected or is running
     runs,      \* ghost: handler invocations per job
     sweptLive, \* ghost: the sweep failed a job whose owner was alive
-    crashes
+    crashes,
+    stopping,  \* run_until's stop future has resolved for this worker
+    stops
 
 vars == <<exists, kind, status, attempt, due, leaseAge, wpc, cur, runs,
-          sweptLive, crashes>>
+          sweptLive, crashes, stopping, stops>>
 
 TypeOK ==
     /\ exists \in [Jobs -> BOOLEAN]
@@ -82,11 +89,13 @@ TypeOK ==
     /\ attempt \in [Jobs -> 0..3]
     /\ due \in [Jobs -> BOOLEAN]
     /\ leaseAge \in [Jobs -> 0..MaxAge]
-    /\ wpc \in [Workers -> {"idle", "selected", "running", "dead"}]
+    /\ wpc \in [Workers -> {"idle", "selected", "running", "dead", "stopped"}]
     /\ cur \in [Workers -> Jobs \cup {NoJob}]
     /\ runs \in [Jobs -> 0..3]
     /\ sweptLive \in BOOLEAN
     /\ crashes \in 0..MaxCrashes
+    /\ stopping \in [Workers -> BOOLEAN]
+    /\ stops \in 0..MaxStops
 
 Init ==
     /\ exists = [j \in Jobs |-> j # RetrySlot]
@@ -101,6 +110,8 @@ Init ==
     /\ runs = [j \in Jobs |-> 0]
     /\ sweptLive = FALSE
     /\ crashes = 0
+    /\ stopping = [w \in Workers |-> FALSE]
+    /\ stops = 0
 
 \* Every status write goes through the transition table.
 Move(j, to) ==
@@ -115,11 +126,12 @@ LiveOwner(j) == \E w \in Workers : wpc[w] = "running" /\ cur[w] = j
 \* next_claimable: a candidate, NOT yet claimed.
 Select(w) ==
     /\ wpc[w] = "idle"
+    /\ ~stopping[w]          \* run_until checks the stop before each tick
     /\ \E j \in Jobs :
         /\ Claimable(j)
         /\ cur' = [cur EXCEPT ![w] = j]
         /\ wpc' = [wpc EXCEPT ![w] = "selected"]
-    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, runs, sweptLive, crashes>>
+    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, runs, sweptLive, crashes, stopping, stops>>
 
 \* claim: UPDATE ... SET status='running', attempt=attempt+1, updated_at=now
 \*        WHERE id=? AND status='queued' AND (run_after IS NULL OR
@@ -138,7 +150,7 @@ Claim(w) ==
           ELSE /\ wpc' = [wpc EXCEPT ![w] = "idle"]     \* Tick::Lost
                /\ cur' = [cur EXCEPT ![w] = NoJob]
                /\ UNCHANGED <<status, attempt, leaseAge, runs>>
-    /\ UNCHANGED <<exists, kind, due, sweptLive, crashes>>
+    /\ UNCHANGED <<exists, kind, due, sweptLive, crashes, stopping, stops>>
 
 \* heartbeat: UPDATE ... SET updated_at=now WHERE id=? AND status='running'.
 Heartbeat(w) ==
@@ -147,7 +159,7 @@ Heartbeat(w) ==
     /\ status[j] = "running"
     /\ leaseAge[j] > 0
     /\ leaseAge' = [leaseAge EXCEPT ![j] = 0]
-    /\ UNCHANGED <<exists, kind, status, attempt, due, wpc, cur, runs, sweptLive, crashes>>
+    /\ UNCHANGED <<exists, kind, status, attempt, due, wpc, cur, runs, sweptLive, crashes, stopping, stops>>
 
 Done(w) ==
     /\ wpc' = [wpc EXCEPT ![w] = "idle"]
@@ -160,7 +172,7 @@ Succeed(w) ==
     /\ wpc[w] = "running"
     /\ IF status[j] = "running" THEN Move(j, "succeeded") ELSE UNCHANGED status
     /\ Done(w)
-    /\ UNCHANGED <<exists, kind, attempt, due, leaseAge, runs, sweptLive, crashes>>
+    /\ UNCHANGED <<exists, kind, attempt, due, leaseAge, runs, sweptLive, crashes, stopping, stops>>
 
 \* Handler returned Err: requeue while the budget lasts (Job::may_retry),
 \* otherwise finish(failed). Both are conditional on status='running'.
@@ -175,20 +187,41 @@ Fail(w) ==
                   ELSE /\ Move(j, "failed")
                        /\ UNCHANGED due
     /\ Done(w)
-    /\ UNCHANGED <<exists, kind, attempt, leaseAge, runs, sweptLive, crashes>>
+    /\ UNCHANGED <<exists, kind, attempt, leaseAge, runs, sweptLive, crashes, stopping, stops>>
 
 \* The process dies anywhere: between select and claim, or mid-handler.
 Crash(w) ==
-    /\ wpc[w] # "dead"
-    /\ crashes < MaxCrashes
+    /\ wpc[w] \notin {"dead", "stopped"}
+    /\ crashes + stops < MaxCrashes
     /\ wpc' = [wpc EXCEPT ![w] = "dead"]
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, cur, runs, sweptLive>>
+    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, cur, runs, sweptLive, stopping, stops>>
 
+\* The supervisor restarts a dead worker; the next boot starts a stopped one.
 Restart(w) ==
-    /\ wpc[w] = "dead"
+    /\ wpc[w] \in {"dead", "stopped"}
     /\ Done(w)
-    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, runs, sweptLive, crashes>>
+    /\ stopping' = [stopping EXCEPT ![w] = FALSE]
+    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, runs, sweptLive, crashes, stops>>
+
+\* Shutdown resolves the worker's stop future, at any point: idle, between
+\* select and claim, or mid-handler.
+RequestStop(w) ==
+    /\ wpc[w] \in {"idle", "selected", "running"}
+    /\ ~stopping[w]
+    /\ crashes + stops < MaxStops
+    /\ stopping' = [stopping EXCEPT ![w] = TRUE]
+    /\ stops' = stops + 1
+    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, wpc, cur, runs, sweptLive, crashes>>
+
+\* run_until returns: only between ticks, so only once the job in hand (if
+\* any) has been settled by Succeed or Fail.
+Stop(w) ==
+    /\ wpc[w] = "idle"
+    /\ stopping[w]
+    /\ wpc' = [wpc EXCEPT ![w] = "stopped"]
+    /\ UNCHANGED <<exists, kind, status, attempt, due, leaseAge, cur, runs, sweptLive, crashes,
+                   stopping, stops>>
 
 \* fail_abandoned(now - liveness): a running row whose lease is older than
 \* the window. Run by every live worker's loop between ticks, periodically.
@@ -198,7 +231,7 @@ Sweep(j) ==
     /\ leaseAge[j] > LivenessMinutes
     /\ Move(j, "failed")
     /\ sweptLive' = (sweptLive \/ LiveOwner(j))
-    /\ UNCHANGED <<exists, kind, attempt, due, leaseAge, wpc, cur, runs, crashes>>
+    /\ UNCHANGED <<exists, kind, attempt, due, leaseAge, wpc, cur, runs, crashes, stopping, stops>>
 
 \* One heartbeat period passes. A live owner beats inside every period, so
 \* time cannot run past one whose lease is already a period old.
@@ -211,7 +244,7 @@ Tick ==
                                  THEN MaxAge ELSE leaseAge[j] + HeartbeatMinutes
                          ELSE leaseAge[j]]
     /\ due' = [j \in Jobs |-> TRUE]
-    /\ UNCHANGED <<exists, kind, status, attempt, wpc, cur, runs, sweptLive, crashes>>
+    /\ UNCHANGED <<exists, kind, status, attempt, wpc, cur, runs, sweptLive, crashes, stopping, stops>>
 
 \* `chalk jobs retry <id>`: only a finished job, and as a NEW row -- the
 \* original keeps its error and attempt count. Modelled for the commit job,
@@ -224,13 +257,13 @@ Retry(j) ==
     /\ ~exists[RetrySlot]
     /\ exists' = [exists EXCEPT ![RetrySlot] = TRUE]
     /\ kind' = [kind EXCEPT ![RetrySlot] = kind[j]]
-    /\ UNCHANGED <<status, attempt, due, leaseAge, wpc, cur, runs, sweptLive, crashes>>
+    /\ UNCHANGED <<status, attempt, due, leaseAge, wpc, cur, runs, sweptLive, crashes, stopping, stops>>
 
 WorkerStep(w) ==
-    Select(w) \/ Claim(w) \/ Heartbeat(w) \/ Succeed(w) \/ Fail(w) \/ Restart(w)
+    Select(w) \/ Claim(w) \/ Heartbeat(w) \/ Succeed(w) \/ Fail(w) \/ Restart(w) \/ Stop(w)
 
 Next ==
-    \/ \E w \in Workers : WorkerStep(w) \/ Crash(w)
+    \/ \E w \in Workers : WorkerStep(w) \/ Crash(w) \/ RequestStop(w)
     \/ \E j \in Jobs : Sweep(j) \/ Retry(j)
     \/ Tick
 
@@ -243,6 +276,7 @@ Fairness ==
         /\ WF_vars(Heartbeat(w))
         /\ WF_vars(Succeed(w) \/ Fail(w))
         /\ WF_vars(Restart(w))
+        /\ WF_vars(Stop(w))
     /\ WF_vars(\E j \in Jobs : Sweep(j))
     /\ WF_vars(Tick)
 
@@ -274,6 +308,12 @@ StatusChangesFollowTable ==
 \* A retry delay is honoured even by a worker whose selection went stale.
 ClaimsRespectRetryDelay ==
     [][\A j \in Jobs : (status[j] = "queued" /\ status'[j] = "running") => due[j]]_vars
+
+\* A graceful stop never strands a lease: a stopped worker holds no job, and
+\* a worker that has been asked to stop claims nothing new.
+StopLeavesNoLease == \A w \in Workers : wpc[w] = "stopped" => cur[w] = NoJob
+NoClaimOnceStopping ==
+    [][\A w \in Workers : (stopping[w] /\ wpc[w] = "idle") => wpc'[w] \in {"idle", "stopped", "dead"}]_vars
 
 TerminalIsFinal ==
     [][\A j \in Jobs : status[j] \in TerminalStatuses => status'[j] = status[j]]_vars

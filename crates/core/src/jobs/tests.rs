@@ -609,3 +609,118 @@ async fn a_stale_selection_cannot_claim_a_job_inside_its_retry_delay() {
         "once the delay has passed it is claimable"
     );
 }
+
+/// Says when its handler starts, then holds the job until released.
+struct GatedHandler {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl JobHandler for GatedHandler {
+    fn kind(&self) -> JobKind {
+        JobKind::GoogleDeviceSync
+    }
+
+    async fn run(&self, _job: &Job) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+/// Regression: the runner had no stop hook, so shutdown cancelled a job
+/// mid-run; it kept its lease and the next start's sweep failed it. Now a
+/// stop lets the job in hand finish and settle, and nothing more is claimed.
+#[tokio::test]
+async fn a_stop_lets_the_running_job_finish_and_claims_nothing_more() {
+    let repo = repo().await;
+    let handler = Arc::new(GatedHandler {
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
+    let first = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    let runner = JobRunner::new(repo.clone())
+        .register(handler.clone())
+        .with_poll_interval(std::time::Duration::from_millis(5));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::spawn(runner.run_until(async move {
+        let _ = stop_rx.await;
+    }));
+
+    handler.started.notified().await;
+    // A second job arrives while the first runs, then the stop.
+    let second = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    stop_tx.send(()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !worker.is_finished(),
+        "the runner must wait for the job in hand, not abandon it"
+    );
+
+    handler.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .expect("the runner returns once the job is settled")
+        .unwrap();
+
+    let first = repo.get_job(&first.id).await.unwrap().unwrap();
+    assert_eq!(
+        first.status,
+        JobStatus::Succeeded,
+        "settled, not left running"
+    );
+    let second = repo.get_job(&second.id).await.unwrap().unwrap();
+    assert_eq!(
+        second.status,
+        JobStatus::Queued,
+        "nothing claimed after the stop"
+    );
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+}
+
+/// An idle runner stops promptly instead of finishing its poll sleep.
+#[tokio::test]
+async fn an_idle_runner_stops_without_waiting_out_its_poll_interval() {
+    let repo = repo().await;
+    let runner = JobRunner::new(repo.clone())
+        .register(SpyHandler::new(JobKind::GoogleDeviceSync))
+        .with_poll_interval(std::time::Duration::from_secs(3600));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let worker = tokio::spawn(runner.run_until(async move {
+        let _ = stop_rx.await;
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .expect("an idle runner must stop at once")
+        .unwrap();
+}
+
+/// A stop that is already in effect claims nothing at all.
+#[tokio::test]
+async fn a_runner_started_after_the_stop_claims_nothing() {
+    let repo = repo().await;
+    let handler = SpyHandler::new(JobKind::GoogleDeviceSync);
+    let job = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    JobRunner::new(repo.clone())
+        .register(handler.clone())
+        .run_until(std::future::ready(()))
+        .await;
+    assert!(handler.calls().is_empty());
+    let job = repo.get_job(&job.id).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Queued);
+}

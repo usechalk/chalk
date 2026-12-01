@@ -308,11 +308,27 @@ impl JobRunner {
 
     /// Poll forever, sweeping lapsed leases at startup and every sweep
     /// interval after. Intended for `tokio::spawn`.
+    pub async fn run_forever(self) {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Poll until `stop` resolves, then return once the job in hand (if any)
+    /// has finished and been settled. No job is claimed after `stop` fires.
+    ///
+    /// This is the graceful stop `chalk serve` drains on shutdown. Before it,
+    /// the runner had no stop hook: shutdown cancelled it wherever it stood, a
+    /// job mid-run kept its lease, and the next start's sweep failed it,
+    /// although nothing had gone wrong with it. `stop` is only looked at
+    /// between ticks, never during one, so a handler is never cut off halfway
+    /// through a Google write.
     ///
     /// A failure inside one tick is logged and the loop continues: a worker
     /// that exits on the first database blip stops every scheduled sync in the
     /// install, which is a far worse outcome than a retried tick.
-    pub async fn run_forever(self) {
+    pub async fn run_until<F>(self, stop: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
         for kind in self.unhandled_kinds() {
             tracing::warn!(
                 "no handler registered for job kind {} — jobs of that kind will fail",
@@ -320,8 +336,13 @@ impl JobRunner {
             );
         }
 
+        tokio::pin!(stop);
         let mut last_sweep: Option<Instant> = None;
         loop {
+            // Between ticks only: a stop never interrupts the job in hand.
+            if stop_requested(stop.as_mut()).await {
+                return;
+            }
             if sweep_due(last_sweep, Instant::now(), self.sweep_interval) {
                 if let Err(e) = self.recover_abandoned().await {
                     tracing::error!("sweeping abandoned jobs failed: {e}");
@@ -339,8 +360,23 @@ impl JobRunner {
                     tracing::error!("job worker tick failed: {e}");
                 }
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::select! {
+                () = &mut stop => return,
+                () = tokio::time::sleep(self.poll_interval) => {}
+            }
         }
+    }
+}
+
+/// Whether `stop` has already resolved, without waiting for it.
+async fn stop_requested<F>(stop: std::pin::Pin<&mut F>) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = stop => true,
+        () = std::future::ready(()) => false,
     }
 }
 

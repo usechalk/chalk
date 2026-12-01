@@ -276,6 +276,10 @@ pub struct TableNav {
     pub per_page: i64,
     /// Rows matching the filter across all pages.
     pub total: i64,
+    /// What a row is, plural (`"tickets"`), for the summary's empty case.
+    /// The struct knows nothing about the domain, so each page names its own
+    /// rows: a fixed noun here once told an empty help desk "0 devices".
+    pub noun: &'static str,
 }
 
 impl TableNav {
@@ -531,11 +535,11 @@ impl TableNav {
         self.page.clamp(1, self.total_pages())
     }
 
-    /// `"1–100 of 3,412"`, or `"0 of 0"` when nothing matches. Thousands
+    /// `"1–100 of 3,412"`, or `"0 <noun>"` when nothing matches. Thousands
     /// separators because a technician reads these as quantities, not tokens.
     pub fn range_summary(&self) -> String {
         if self.total == 0 {
-            return "0 devices".to_string();
+            return format!("0 {}", self.noun);
         }
         if self.is_past_end() {
             return format!("Past the last page — {} in all", thousands(self.total));
@@ -592,6 +596,7 @@ mod tests {
             page: 1,
             per_page: 100,
             total: 412,
+            noun: "devices",
         }
     }
 
@@ -637,6 +642,7 @@ mod tests {
                         page,
                         per_page,
                         total,
+                        noun: "devices",
                     };
                     let at = format!("total {total}, page {page}, per_page {per_page}");
                     let (start, end) = (nav.range_start(), nav.range_end());
@@ -843,6 +849,9 @@ mod tests {
         assert_eq!(n.range_summary(), "0 devices");
         assert!(n.is_first_page());
         assert!(n.is_last_page());
+        // The empty summary counts in the table's own rows, not devices.
+        n.noun = "tickets";
+        assert_eq!(n.range_summary(), "0 tickets");
     }
 
     #[test]
@@ -956,6 +965,7 @@ mod tests {
                         page,
                         per_page,
                         total,
+                        noun: "devices",
                     };
                     let (start, end) = (nav.range_start(), nav.range_end());
                     let where_ = format!("page {page}, per_page {per_page}, total {total}");

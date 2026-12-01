@@ -1132,6 +1132,7 @@ fn announcements_stay_inside_the_length_budget() {
                 page: 1,
                 per_page: 100,
                 total,
+                noun: "devices",
             },
             selection: Selection::new(SelectionMode::Matching, &[], total, 0),
             query: DevicesQuery::default(),
@@ -1355,4 +1356,14 @@ async fn the_csv_export_carries_more_than_one_listing() {
     let (status, csv) = get_raw(f.state.clone(), "/devices/export.csv").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(csv.lines().count(), total + 1, "every row plus the header");
+}
+
+/// The inventory's empty summary counts devices (each table names its own
+/// rows since the noun moved onto `TableNav`).
+#[test]
+fn an_empty_inventory_is_summarised_in_devices() {
+    assert_eq!(
+        DevicesQuery::default().to_nav(0).range_summary(),
+        "0 devices"
+    );
 }

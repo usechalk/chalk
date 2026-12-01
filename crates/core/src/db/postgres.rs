@@ -4340,6 +4340,36 @@ fn bind_patch_value<'q>(q: PgQuery<'q>, column: &str, value: &PatchValue) -> PgQ
     }
 }
 
+/// A site boundary over `assets.school_org_sourced_id`, numbered from `w`'s
+/// next placeholder: `IN (…)`, widened to `(… OR IS NULL)` when the
+/// unassigned pool is granted. Returned rather than appended so the caller
+/// places it — on the assets table directly, or inside the event filter's
+/// `assets` subquery — and the two cannot drift on how a boundary reads.
+/// `None` for an empty list, which means no restriction.
+fn school_scope_condition(
+    w: &PgWhere,
+    schools: &[String],
+    include_unscoped: bool,
+) -> Option<(String, Vec<PgBind>)> {
+    if schools.is_empty() {
+        return None;
+    }
+    let start = w.next_idx();
+    let placeholders: Vec<String> = (0..schools.len())
+        .map(|i| format!("${}", start + i))
+        .collect();
+    let in_list = format!("school_org_sourced_id IN ({})", placeholders.join(", "));
+    let condition = if include_unscoped {
+        format!("({in_list} OR school_org_sourced_id IS NULL)")
+    } else {
+        in_list
+    };
+    Some((
+        condition,
+        schools.iter().map(|v| PgBind::Text(v.clone())).collect(),
+    ))
+}
+
 /// Push every [`AssetFilter`] field into SQL. Called once per list/count.
 fn asset_where(filter: &AssetFilter) -> PgWhere {
     let mut w = PgWhere::new();
@@ -4359,27 +4389,17 @@ fn asset_where(filter: &AssetFilter) -> PgWhere {
     if let Some(v) = &filter.school_org_sourced_id {
         w.eq("school_org_sourced_id", PgBind::Text(v.clone()));
     }
-    if !filter.school_org_sourced_ids.is_empty() {
-        // ANDed with the single filter above, so an operator's choice narrows
-        // within a token's boundary and can never widen past it.
-        let start = w.next_idx();
-        let placeholders: Vec<String> = (0..filter.school_org_sourced_ids.len())
-            .map(|i| format!("${}", start + i))
-            .collect();
-        let in_list = format!("school_org_sourced_id IN ({})", placeholders.join(", "));
-        let condition = if filter.include_unscoped_school {
-            format!("({in_list} OR school_org_sourced_id IS NULL)")
-        } else {
-            in_list
-        };
-        w.raw(
-            condition,
-            filter
-                .school_org_sourced_ids
-                .iter()
-                .map(|v| PgBind::Text(v.clone()))
-                .collect(),
-        );
+    // ANDed with the single filter above, so an operator's choice narrows
+    // within a token's boundary and can never widen past it.
+    if let Some((condition, binds)) = school_scope_condition(
+        &w,
+        &filter.school_org_sourced_ids,
+        filter.include_unscoped_school,
+    ) {
+        w.raw(condition, binds);
+    }
+    if filter.no_school {
+        w.raw("school_org_sourced_id IS NULL".to_string(), vec![]);
     }
     if let Some(v) = &filter.assigned_user_sourced_id {
         w.eq("assigned_user_sourced_id", PgBind::Text(v.clone()));
@@ -4475,6 +4495,18 @@ fn asset_event_where(filter: &AssetEventFilter) -> PgWhere {
         w.raw(
             format!("asset_id IN (SELECT id FROM assets WHERE school_org_sourced_id = ${i})"),
             vec![PgBind::Text(v.clone())],
+        );
+    }
+    // The site boundary: every granted school at once (and the pool when
+    // granted), through the same subquery, ANDed with the pick above.
+    if let Some((condition, binds)) = school_scope_condition(
+        &w,
+        &filter.school_org_sourced_ids,
+        filter.include_unscoped_school,
+    ) {
+        w.raw(
+            format!("asset_id IN (SELECT id FROM assets WHERE {condition})"),
+            binds,
         );
     }
     if let Some(t) = filter.since {

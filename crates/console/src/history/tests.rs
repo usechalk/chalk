@@ -879,3 +879,13 @@ fn closing_a_repair_says_what_the_device_is_now() {
     };
     assert!(fee.message(AssetStatus::Retired).contains("Retired"));
 }
+
+/// Regression: the shared table summary said "0 devices" on an empty event
+/// log. The log names its own rows.
+#[test]
+fn an_empty_log_is_summarised_in_events() {
+    assert_eq!(
+        HistoryQuery::default().to_nav(0).range_summary(),
+        "0 events"
+    );
+}

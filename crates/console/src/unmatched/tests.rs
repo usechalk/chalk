@@ -1202,3 +1202,13 @@ async fn conforms_to_tla_device_inventory_scope() {
     );
     assert_eq!(ignore.actor_kind, ActorKind::Technician);
 }
+
+/// Regression: the shared table summary named every table's rows "devices";
+/// the queue names its own.
+#[test]
+fn an_empty_queue_is_summarised_in_unmatched_devices() {
+    assert_eq!(
+        UnmatchedQuery::default().to_nav(0).range_summary(),
+        "0 unmatched devices"
+    );
+}

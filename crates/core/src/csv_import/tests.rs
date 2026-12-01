@@ -363,6 +363,43 @@ async fn a_duplicate_row_is_reported_and_only_the_first_is_planned() {
     );
 }
 
+/// Regression: the duplicate check folded case while the lookups do not, so
+/// a file naming two real devices whose serials differ only in case (the
+/// unique index allows both) refused the second row as a "duplicate" of the
+/// first even though the repository matched it to a different device. The
+/// key a row is deduplicated on is now the key it is looked up by.
+#[tokio::test]
+async fn serials_differing_only_in_case_are_two_devices_not_a_duplicate() {
+    let f = fixture().await;
+    let mut upper = Asset::new("upper");
+    upper.serial_number = Some("SN-CASE".into());
+    f.repo.create_asset(&upper).await.unwrap();
+    let mut lower = Asset::new("lower");
+    lower.serial_number = Some("sn-case".into());
+    f.repo.create_asset(&lower).await.unwrap();
+
+    let p = plan(
+        &f,
+        b"serial_number,location\nSN-CASE,Room 1\nsn-case,Room 2\n",
+    )
+    .await;
+    assert!(p.rejected.is_empty(), "{:?}", p.rejected);
+    assert_eq!(p.updated_count, 2, "each row updates its own device");
+    let mut targets: Vec<String> = items(&f, &p.change_set_id)
+        .await
+        .into_iter()
+        .filter_map(|i| i.asset_id)
+        .collect();
+    targets.sort();
+    assert_eq!(targets, ["lower", "upper"]);
+
+    // An exact repeat is still one device twice, and still refused.
+    let p = plan(&f, b"serial_number,location\nsn-case,Room 3\nsn-case,Room 4\n").await;
+    assert_eq!(p.updated_count, 1);
+    assert_eq!(p.rejected.len(), 1);
+    assert_eq!(p.rejected[0].line, 3);
+}
+
 /// Rows the parser could not read at all land in the same list as rows the
 /// planner refused, so the operator gets one account of what the file did not
 /// do rather than two half-lists.

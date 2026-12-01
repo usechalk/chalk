@@ -1,7 +1,9 @@
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use axum::extract::connect_info::IntoMakeServiceWithConnectInfo;
 use axum::http::HeaderValue;
 use axum::Router;
 use chalk_core::config::{ChalkConfig, DatabaseDriver};
@@ -406,13 +408,18 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
     );
     let state = Arc::new(state);
 
+    // One stop request for every background task, sent when the shutdown
+    // signal arrives: supervisors stop restarting, and the job worker
+    // finishes the job in hand and claims no other (see `Drain`).
+    let mut drain = Drain::new();
+
     // The daily fleet digest (GP-5): one email a day to [chalk] alerts_email
     // when daily_digest is on. A plain 24-hour loop rather than a job row —
     // a missed tick during downtime costs one digest, which is the right
     // price for zero new machinery.
     if config.chalk.daily_digest {
         let digest_state = state.clone();
-        supervise("fleet_digest", RESTART_DELAY, move || {
+        supervise("fleet_digest", RESTART_DELAY, drain.stop(), move || {
             let digest_state = digest_state.clone();
             async move {
                 loop {
@@ -440,8 +447,11 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
         || config.mdm.jamf.is_configured()
     {
         let config = config.clone();
-        // Rebuilt on every (re)start: `run_forever` consumes the runner.
-        supervise("job_worker", RESTART_DELAY, move || {
+        let stop = drain.stop();
+        // Rebuilt on every (re)start: `run_until` consumes the runner. Its
+        // supervisor is awaited on shutdown, so a running job is finished
+        // and settled instead of cancelled with its lease held.
+        let worker = supervise("job_worker", RESTART_DELAY, drain.stop(), move || {
             crate::jobs::build_runner(
                 config.clone(),
                 jobs_repo.clone(),
@@ -454,8 +464,9 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
                 sealing_for_jobs.clone(),
                 change_sets_for_jobs.clone(),
             )
-            .run_forever()
+            .run_until(stop.clone().requested())
         });
+        drain.wait_for("job_worker", worker);
         info!("Background job worker started");
     } else {
         info!("Device sync disabled — background job worker not started");
@@ -466,7 +477,7 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
     // retry-pending` by hand, although the partner docs promise automatic
     // retries. Claims make it safe beside that command.
     let retry_repo = repo.clone();
-    supervise("webhook_retry", RESTART_DELAY, move || {
+    supervise("webhook_retry", RESTART_DELAY, drain.stop(), move || {
         webhook_retry_loop(retry_repo.clone())
     });
     info!("Webhook retry worker started");
@@ -512,20 +523,127 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
         ));
 
     let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr).await?;
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            // The workers are already running: a job claimed before the bind
+            // failed is finished, not cut off, before the error exits.
+            drain.finish().await;
+            return Err(e.into());
+        }
+    };
 
     println!("Chalk admin console listening on http://{}", addr);
     info!("Starting server on {}", addr);
 
-    axum::serve(listener, app)
+    let stopper = drain.stopper();
+    let served = axum::serve(listener, with_peer_addresses(app))
         .with_graceful_shutdown(async move {
             let name = shutdown.wait().await;
             info!("Received {name}, shutting down");
+            // Stop claiming jobs now, while in-flight requests drain.
+            stopper.request();
         })
-        .await?;
+        .await;
+    // Requests are drained; wait for the job in hand before exiting.
+    drain.finish().await;
+    served?;
 
     info!("Server shut down gracefully");
     Ok(())
+}
+
+/// The service `axum::serve` runs: the app, with each connection's peer
+/// address attached as `ConnectInfo<SocketAddr>`.
+///
+/// Without it no handler could see the peer, so the console's login limiter
+/// (`rate_limit_key`) fell back to the rightmost `X-Forwarded-For` entry,
+/// which the client writes itself when nothing sits in front of Chalk:
+/// a script could put a fresh address on every attempt and never run out
+/// of tries. With the peer known, a client that connects directly is charged
+/// to its own address whatever its headers say.
+fn with_peer_addresses(app: Router) -> IntoMakeServiceWithConnectInfo<Router, SocketAddr> {
+    app.into_make_service_with_connect_info::<SocketAddr>()
+}
+
+/// A stop request shared by every background task. Cheap to clone; once
+/// sent it stays sent.
+#[derive(Clone)]
+struct StopRequest(tokio::sync::watch::Receiver<bool>);
+
+impl StopRequest {
+    fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolve once the stop has been requested (at once if it already was).
+    async fn requested(mut self) {
+        // An error means the sender is gone: nothing can ask any more, so
+        // treat it as asked.
+        let _ = self.0.wait_for(|stop| *stop).await;
+    }
+}
+
+/// Sends the stop request.
+struct Stopper(tokio::sync::watch::Sender<bool>);
+
+impl Stopper {
+    fn request(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Graceful shutdown of the background tasks.
+///
+/// Every supervisor stops restarting its task once the stop is requested.
+/// The tasks registered with [`wait_for`](Self::wait_for) (the job worker)
+/// are also awaited: `JobRunner::run_until` finishes the job in hand and
+/// claims no other, so shutdown no longer cancels a job mid-run, leaving its
+/// lease for the next start's sweep to fail. The rest (webhook retries, the
+/// digest) are cancelled where they stand when the runtime drops; their
+/// work is retried from durable state.
+struct Drain {
+    stopper: Arc<Stopper>,
+    stop: StopRequest,
+    awaited: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+}
+
+impl Drain {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            stopper: Arc::new(Stopper(tx)),
+            stop: StopRequest(rx),
+            awaited: Vec::new(),
+        }
+    }
+
+    /// The stop request, for a supervisor or a task to watch.
+    fn stop(&self) -> StopRequest {
+        self.stop.clone()
+    }
+
+    /// What the shutdown signal handler calls to request the stop.
+    fn stopper(&self) -> Arc<Stopper> {
+        self.stopper.clone()
+    }
+
+    /// Await this supervisor before exiting.
+    fn wait_for(&mut self, name: &'static str, task: tokio::task::JoinHandle<()>) {
+        self.awaited.push((name, task));
+    }
+
+    /// Request the stop (if the signal handler has not already) and wait for
+    /// every awaited task to return.
+    async fn finish(self) {
+        self.stopper.request();
+        for (name, task) in self.awaited {
+            info!("Waiting for {name} to finish its current work");
+            if let Err(e) = task.await {
+                warn!("{name} did not stop cleanly: {e}");
+            }
+        }
+    }
 }
 
 /// Everything the IdP's routes are built from, besides the partner list.
@@ -737,15 +855,30 @@ impl LiveApp {
 /// holds, and the job queue, webhook retries or digest stop until the next
 /// restart while the console keeps accepting work for them. The supervisor
 /// logs the death at error level and starts a fresh instance after `delay`.
-/// It stops only when the runtime shuts down and cancels it.
-fn supervise<F, Fut>(name: &'static str, delay: std::time::Duration, mut start: F)
+///
+/// It stops when `stop` is requested (a task that returns after that is
+/// done, not dead) or when the runtime shuts down and cancels it. The
+/// returned handle resolves when it has stopped.
+fn supervise<F, Fut>(
+    name: &'static str,
+    delay: std::time::Duration,
+    stop: StopRequest,
+    mut start: F,
+) -> tokio::task::JoinHandle<()>
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     tokio::spawn(async move {
         loop {
-            match tokio::spawn(start()).await {
+            if stop.is_requested() {
+                return;
+            }
+            let ended = tokio::spawn(start()).await;
+            if stop.is_requested() {
+                return;
+            }
+            match ended {
                 Ok(()) => tracing::error!("background task {name} stopped; restarting it"),
                 Err(e) if e.is_panic() => {
                     tracing::error!("background task {name} panicked; restarting it")
@@ -753,9 +886,12 @@ where
                 // Cancelled: the runtime is going down with the server.
                 Err(_) => return,
             }
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                () = stop.clone().requested() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
         }
-    });
+    })
 }
 
 /// Drain the webhook retry queue forever, on the engine's poll interval. A
@@ -1096,9 +1232,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let starts = Arc::new(AtomicUsize::new(0));
         let counter = starts.clone();
-        supervise(
+        let drain = Drain::new();
+        let _supervisor = supervise(
             "test_task",
             std::time::Duration::from_millis(10),
+            drain.stop(),
             move || {
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 async move {
@@ -1120,6 +1258,187 @@ mod tests {
             "the task was started {} time(s); it must come back after a panic and a return",
             starts.load(Ordering::SeqCst)
         );
+    }
+
+    /// Once the stop is requested a supervisor stops restarting its task and
+    /// its handle resolves, so shutdown can await it.
+    #[tokio::test]
+    async fn a_stopped_supervisor_does_not_restart_its_task() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let drain = Drain::new();
+        let supervisor = supervise(
+            "test_task",
+            std::time::Duration::from_millis(5),
+            drain.stop(),
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        );
+        while starts.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drain.stopper().request();
+        tokio::time::timeout(std::time::Duration::from_secs(5), supervisor)
+            .await
+            .expect("the supervisor must stop once asked")
+            .unwrap();
+        let after = starts.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            after,
+            "no restart after stop"
+        );
+    }
+
+    /// Holds the job it is handed until released.
+    struct GatedHandler {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl chalk_core::jobs::JobHandler for GatedHandler {
+        fn kind(&self) -> chalk_core::models::job::JobKind {
+            chalk_core::models::job::JobKind::GoogleDeviceSync
+        }
+
+        async fn run(&self, _job: &chalk_core::models::job::Job) -> chalk_core::error::Result<()> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    /// Regression: the job worker had no stop hook, so shutdown cancelled a
+    /// running job; it kept its lease and the next start's sweep failed it.
+    /// `serve` now drains it exactly as wired here: the supervisor is awaited,
+    /// the job in hand finishes and settles, and nothing more is claimed.
+    #[tokio::test]
+    async fn shutdown_waits_for_the_job_in_hand_and_claims_no_more() {
+        use chalk_core::db::repository::JobRepository;
+        use chalk_core::jobs::JobRunner;
+        use chalk_core::models::job::{JobKind, JobStatus, NewJob};
+
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let DatabasePool::Sqlite(p) = pool else {
+            unreachable!()
+        };
+        let repo = Arc::new(SqliteRepository::new(p));
+        let first = repo
+            .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+            .await
+            .unwrap();
+        let handler = Arc::new(GatedHandler {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+
+        let mut drain = Drain::new();
+        let stop = drain.stop();
+        let (jobs, h) = (repo.clone(), handler.clone());
+        let worker = supervise("job_worker", RESTART_DELAY, drain.stop(), move || {
+            JobRunner::new(jobs.clone())
+                .register(h.clone())
+                .with_poll_interval(std::time::Duration::from_millis(5))
+                .run_until(stop.clone().requested())
+        });
+        drain.wait_for("job_worker", worker);
+
+        handler.started.notified().await;
+        let second = repo
+            .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+            .await
+            .unwrap();
+        let shutdown = tokio::spawn(drain.finish());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown must wait for the job in hand"
+        );
+
+        handler.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown completes once the job is settled")
+            .unwrap();
+        let first = repo.get_job(&first.id).await.unwrap().unwrap();
+        assert_eq!(first.status, JobStatus::Succeeded);
+        let second = repo.get_job(&second.id).await.unwrap().unwrap();
+        assert_eq!(second.status, JobStatus::Queued, "claimed after the stop");
+    }
+
+    /// Regression: `serve` ran without connect info, so the console's login
+    /// limiter never saw the peer and charged the rightmost X-Forwarded-For
+    /// entry, which a client connecting directly writes itself: a fresh
+    /// address per attempt meant unlimited attempts. Served the way `run`
+    /// serves, a direct peer is charged to its own address.
+    #[tokio::test]
+    async fn a_direct_peer_is_charged_whatever_it_forwards() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use chalk_console::auth::LOGIN_BUCKET_CAPACITY;
+
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo: Arc<dyn ChalkRepository> = match pool {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let mut config = ChalkConfig::generate_default();
+        config.chalk.admin_password_hash =
+            Some(chalk_console::auth::hash_password("right").unwrap());
+        config.idp.enabled = false;
+        let app = || {
+            let state = Arc::new(chalk_console::AppState::new(repo.clone(), config.clone()));
+            let idp = IdpRoutes {
+                config: config.clone(),
+                repo: repo.clone(),
+                console_sso: None,
+                signing_key: None,
+                signing_cert: None,
+            };
+            async move {
+                Arc::new(
+                    LiveApp::new(
+                        chalk_console::router(state),
+                        idp,
+                        Arc::new(AtomicU64::new(0)),
+                    )
+                    .await,
+                )
+                .into_router()
+            }
+        };
+        let attempt = |n: u32| {
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header("content-type", "application/x-www-form-urlencoded")
+                // Every entry rotates: no proxy appended anything.
+                .header("x-forwarded-for", format!("198.51.100.{n}"))
+                .body(Body::from("password=wrong"))
+                .unwrap()
+        };
+
+        // Without the peer address, rotating the header never runs dry.
+        let blind = app().await;
+        for n in 0..=LOGIN_BUCKET_CAPACITY {
+            let status = blind.clone().oneshot(attempt(n)).await.unwrap().status();
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        // As served: each connection carries its peer address.
+        let served = with_peer_addresses(app().await);
+        let mut last = StatusCode::OK;
+        for n in 0..=LOGIN_BUCKET_CAPACITY {
+            let peer = SocketAddr::from(([203, 0, 113, 9], 40_000 + n as u16));
+            let connection = served.clone().oneshot(peer).await.unwrap();
+            last = connection.oneshot(attempt(n)).await.unwrap().status();
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
     }
 
     /// The text of `fn` starting at `signature`, up to its closing brace.
@@ -1198,6 +1517,32 @@ mod tests {
         spec.assert_value(
             "Supervised",
             !run.contains("tokio::spawn(") && !run.contains(".run_forever());"),
+        );
+
+        // Shutdown drains the job worker: it runs with a stop hook, its
+        // supervisor is awaited, the graceful-shutdown future sends the stop,
+        // and both exits after spawn_workers (a failed bind, the end of
+        // serving) wait for it. The behaviour itself is tested by
+        // shutdown_waits_for_the_job_in_hand_and_claims_no_more.
+        let serve_at = at(run, "axum::serve(");
+        let finishes: Vec<usize> = run
+            .match_indices("drain.finish().await")
+            .map(|(i, _)| i)
+            .collect();
+        let graceful = &run[serve_at..];
+        let graceful = &graceful[..graceful.find(".await;").unwrap()];
+        spec.assert_value(
+            "ShutdownDrainsJobs",
+            run.contains(".run_until(stop.clone().requested())")
+                && run.contains("drain.wait_for(\"job_worker\", worker)")
+                && graceful.contains("stopper.request()")
+                && finishes.len() == 2
+                && (at(run, "TcpListener::bind(")..serve_at).contains(&finishes[0])
+                && finishes[1] > serve_at,
+        );
+        spec.assert_value(
+            "PeerAddressAttached",
+            run.contains("axum::serve(listener, with_peer_addresses(app))"),
         );
 
         #[cfg(unix)]

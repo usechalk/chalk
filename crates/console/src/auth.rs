@@ -417,7 +417,7 @@ fn client_ip(req: &Request<Body>) -> Option<String> {
 // multi-replica deployments each replica enforces its own budget.
 
 /// Capacity and refill rate for the login bucket: 5 attempts per 60 seconds.
-const LOGIN_BUCKET_CAPACITY: u32 = 5;
+pub const LOGIN_BUCKET_CAPACITY: u32 = 5;
 const LOGIN_BUCKET_WINDOW_SECS: u64 = 60;
 
 /// Idle entries older than this are evicted on each `check_and_consume` so

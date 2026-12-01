@@ -304,6 +304,23 @@ pub fn route_authz(method: &Method, matched: &str) -> Option<RouteAuthz> {
     })
 }
 
+/// The audit `actor_kind` category for a signed-in console identity: an
+/// administrator or a technician, by console role.
+///
+/// Coarser than the `actor` string (which names the person). A read-only
+/// account never reaches a write handler, so it lands in the technician
+/// bucket harmlessly. One definition for every page that writes an audit row
+/// — the device editor, the circulation desk, the fee ledger and the
+/// unmatched queue each used to carry their own copy.
+pub fn console_actor_kind(actor: &Actor) -> chalk_core::models::asset::ActorKind {
+    use chalk_core::models::asset::ActorKind;
+    use chalk_core::models::console_user::ConsoleRole;
+    match actor.role {
+        ConsoleRole::Admin => ActorKind::Admin,
+        ConsoleRole::Technician | ConsoleRole::ReadOnly => ActorKind::Technician,
+    }
+}
+
 /// The resolved caller: identity plus what they may do and where.
 ///
 /// Sits in request extensions beside [`Actor`] — `Actor` answers "who did
@@ -330,22 +347,51 @@ impl Principal {
         &self,
         mut f: chalk_core::models::asset::AssetFilter,
     ) -> chalk_core::models::asset::AssetFilter {
-        if let Some(schools) = self.scope.schools() {
-            if f.school_org_sourced_ids.is_empty() {
-                f.school_org_sourced_ids = schools.to_vec();
-            } else {
-                f.school_org_sourced_ids
-                    .retain(|s| schools.iter().any(|x| x == s));
-            }
-            if f.school_org_sourced_ids.is_empty() {
-                // Empty after intersecting (or an empty grant): an
-                // impossible id keeps the IN-list present so the boundary
-                // cannot silently vanish into "unrestricted".
-                f.school_org_sourced_ids = vec!["\u{0}no-school".to_string()];
-            }
-            f.include_unscoped_school = self.scope.includes_unscoped();
+        if let Some((schools, pool)) = self.school_boundary(&f.school_org_sourced_ids) {
+            f.school_org_sourced_ids = schools;
+            f.include_unscoped_school = pool;
         }
         f
+    }
+
+    /// The same boundary over the device event log: every granted school at
+    /// once, and the unassigned pool exactly when the grant includes it, so a
+    /// site-scoped history reads the whole of what its owner may see.
+    pub fn scope_event_filter(
+        &self,
+        mut f: chalk_core::models::asset::AssetEventFilter,
+    ) -> chalk_core::models::asset::AssetEventFilter {
+        if let Some((schools, pool)) = self.school_boundary(&f.school_org_sourced_ids) {
+            f.school_org_sourced_ids = schools;
+            f.include_unscoped_school = pool;
+        }
+        f
+    }
+
+    /// The school IN-list and pool flag this principal's boundary imposes on
+    /// a filter whose own IN-list is `chosen` (empty for none), or `None`
+    /// when there is no boundary. Stated once for every filter it applies to.
+    ///
+    /// Composes by intersection: the caller's choice narrows within the
+    /// boundary, never widens past it.
+    fn school_boundary(&self, chosen: &[String]) -> Option<(Vec<String>, bool)> {
+        let granted = self.scope.schools()?;
+        let mut schools: Vec<String> = if chosen.is_empty() {
+            granted.to_vec()
+        } else {
+            chosen
+                .iter()
+                .filter(|s| granted.contains(s))
+                .cloned()
+                .collect()
+        };
+        if schools.is_empty() {
+            // Empty after intersecting (or an empty grant): an impossible id
+            // keeps the IN-list present so the boundary cannot silently
+            // vanish into "unrestricted".
+            schools = vec!["\u{0}no-school".to_string()];
+        }
+        Some((schools, self.scope.includes_unscoped()))
     }
 
     /// The object-level check for a loaded row: is this school (or the lack

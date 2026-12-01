@@ -10,8 +10,10 @@
 (* crates/cli/src/commands/serve.rs (run: load + validate the config,      *)
 (* refuse an unauthenticated console, connect and migrate, wire every      *)
 (* repository into AppState, start the background workers under a         *)
-(* supervisor, bind, serve, and drain on SIGINT/SIGTERM). Serve is the     *)
-(* single-tenant runtime; the hosted multi-tenant one is another binary.   *)
+(* supervisor, bind, serve with each connection's peer address attached,  *)
+(* and drain on SIGINT/SIGTERM: requests first, then the job worker).      *)
+(* Serve is the single-tenant runtime; the hosted multi-tenant one is      *)
+(* another binary.                                                         *)
 (*                                                                         *)
 (* Concurrency: clients send requests whenever the listener accepts; the   *)
 (* container runtime sends a stop signal at any moment, startup included   *)
@@ -24,10 +26,15 @@
 (* values; a worker is off, running or crashed (panicked or returned). The *)
 (* process starts at its first statement: a signal delivered before the    *)
 (* runtime has run a line of `main` is the exec window every process has.  *)
-(* At exit the workers are cancelled where they stand: a job mid-run keeps *)
-(* its lease and the next start's sweep fails it (JobQueue); a webhook     *)
-(* mid-attempt is retried when its lease lapses (WebhookDelivery). Letting *)
-(* them finish first needs a stop hook JobRunner does not have yet.        *)
+(* At exit the job worker is drained: the stop request is sent when the  *)
+(* signal is acted on (or when a step after spawn_workers fails), the     *)
+(* runner finishes the job in hand and claims no other (JobRunner::        *)
+(* run_until, JobQueue), and serve awaits it before returning. It used to *)
+(* be cancelled where it stood, so a job mid-run kept its lease and the   *)
+(* next start's sweep failed it. The other workers are still cancelled at *)
+(* exit: a webhook mid-attempt is retried when its lease lapses           *)
+(* (WebhookDelivery), and a missed digest is one email. A SIGKILL from the *)
+(* runtime's stop timeout is outside the process; then the sweep applies. *)
 (*                                                                         *)
 (* Properties: no request is served before migrations, wiring and the      *)
 (* workers; no in-flight request is cut off; a clean exit is a drained     *)
@@ -35,7 +42,8 @@
 (* process (it used to be lost on PID 1 when it came before the handler    *)
 (* was installed, after bind); every request is answered; and a crashed    *)
 (* worker comes back while serving (they used to die silently, forever);   *)
-(* and an SSO partner change reaches the IdP's routes without a restart.   *)
+(* an SSO partner change reaches the IdP's routes without a restart; and   *)
+(* no job is cut off by the process exiting (NoJobCutByShutdown).          *)
 (***************************************************************************)
 \* @covers crates/cli/src/main.rs
 \* @covers crates/cli/src/commands/serve.rs
@@ -65,6 +73,14 @@ ExitCodes == [ok |-> 0, error |-> 1]
 \* it reads the partners, so a change landing mid-rebuild leaves the new
 \* routes marked stale instead of being lost.
 ChangeCountReadFirst == TRUE
+\* TRUE: shutdown stops the job worker claiming and awaits the job in hand
+\* before the process exits (the error path after spawn_workers included).
+ShutdownDrainsJobs == TRUE
+\* TRUE: axum::serve runs the app with each connection's peer address
+\* attached (ConnectInfo), so the console's login limiter charges a direct
+\* client to its own address rather than to an X-Forwarded-For entry the
+\* client wrote. A wiring fact, checked by the Rust test.
+PeerAddressAttached == TRUE
 
 CONSTANTS Reqs, MaxCrashes, MaxPartnerEdits
 
@@ -87,7 +103,9 @@ VARIABLES
     changes,     \* partner changes announced through the invalidator hook
     editing,     \* a console handler wrote a partner, hook not called yet
     built,       \* [changes, version] the live IdP routes were built from
-    rb           \* the rebuild in progress: [stage, changes, version]
+    rb,          \* the rebuild in progress: [stage, changes, version]
+    job,         \* the job worker: "idle" | "running" (a job in hand)
+    stopReq      \* the background tasks' stop request has been sent
 
 idpVars == <<partners, changes, editing, built, rb>>
 
@@ -95,14 +113,14 @@ idpVars == <<partners, changes, editing, built, rb>>
 Done(s) == step > Pos(s)
 
 coreVars == <<step, phase, exit, handler, pid1, configFound, signal, enabled, task,
-              inflight, answered, cut, crashes>>
+              inflight, answered, cut, crashes, job, stopReq>>
 vars == <<coreVars, idpVars>>
 
 NoRebuild == [stage |-> "idle", changes |-> 0, version |-> 0]
 
 TypeOK ==
     /\ step \in 1..(N + 1)
-    /\ phase \in {"starting", "serving", "draining", "exited"}
+    /\ phase \in {"starting", "serving", "draining", "failing", "exited"}
     /\ exit \in {"none", "killed"} \cup DOMAIN ExitCodes
     /\ handler \in BOOLEAN /\ pid1 \in BOOLEAN /\ configFound \in BOOLEAN
     /\ signal \in {"none", "caught", "ignored", "fatal"}
@@ -110,6 +128,8 @@ TypeOK ==
     /\ task \in [BackgroundTasks -> {"off", "running", "crashed"}]
     /\ inflight \subseteq Reqs /\ answered \subseteq Reqs /\ cut \subseteq Reqs
     /\ crashes \in 0..MaxCrashes
+    /\ job \in {"idle", "running"}
+    /\ stopReq \in BOOLEAN
     /\ partners \in 0..MaxPartnerEdits /\ changes \in 0..MaxPartnerEdits
     /\ editing \in BOOLEAN
     /\ built \in [changes : 0..MaxPartnerEdits, version : 0..MaxPartnerEdits]
@@ -128,6 +148,8 @@ Init ==
     /\ task = [t \in BackgroundTasks |-> "off"]
     /\ inflight = {} /\ answered = {} /\ cut = {}
     /\ crashes = 0
+    /\ job = "idle"
+    /\ stopReq = FALSE
     /\ partners = 0 /\ changes = 0 /\ editing = FALSE
     /\ built = [changes |-> 0, version |-> 0]
     /\ rb = NoRebuild
@@ -149,17 +171,34 @@ Step ==
             /\ phase' = IF s = "serve" THEN "serving" ELSE phase
             /\ step' = step + 1
             /\ UNCHANGED exit
-    /\ UNCHANGED <<idpVars, pid1, configFound, signal, enabled, inflight, answered, cut, crashes>>
+    /\ UNCHANGED <<idpVars, pid1, configFound, signal, enabled, inflight, answered, cut, crashes,
+                   job, stopReq>>
 
 \* A fallible step fails: the error reaches main, which exits non-zero.
+\* Once the workers run (a bind failure), the error path first requests the
+\* stop and drains the job worker.
 Fail ==
     /\ phase = "starting"
     /\ step <= N
     /\ StartupSteps[step] \in FallibleSteps
+    /\ IF Done("spawn_workers") /\ ShutdownDrainsJobs
+       THEN /\ phase' = "failing"
+            /\ stopReq' = TRUE
+            /\ UNCHANGED exit
+       ELSE /\ phase' = "exited"
+            /\ exit' = "error"
+            /\ UNCHANGED stopReq
+    /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, signal, enabled, task,
+                   inflight, answered, cut, crashes, job>>
+
+\* The failing start has drained the job worker; main exits non-zero.
+ExitAfterFailure ==
+    /\ phase = "failing"
+    /\ job = "idle"
     /\ phase' = "exited"
     /\ exit' = "error"
     /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, signal, enabled, task,
-                   inflight, answered, cut, crashes>>
+                   inflight, answered, cut, crashes, job, stopReq>>
 
 \* `docker stop` / systemd / Ctrl-C. Caught once a handler exists; before
 \* that the default disposition applies: ignored as PID 1, fatal otherwise.
@@ -180,14 +219,15 @@ SendSignal ==
             /\ exit' = "killed"
             /\ cut' = cut \cup inflight
             /\ inflight' = {}
-    /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, enabled, task, answered, crashes>>
+    /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, enabled, task, answered, crashes,
+                   job, stopReq>>
 
 Arrive(r) ==
     /\ phase = "serving"
     /\ r \notin inflight \cup answered \cup cut
     /\ inflight' = inflight \cup {r}
     /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled, task,
-                   answered, cut, crashes>>
+                   answered, cut, crashes, job, stopReq>>
 
 Answer(r) ==
     /\ r \in inflight
@@ -195,43 +235,71 @@ Answer(r) ==
     /\ inflight' = inflight \ {r}
     /\ answered' = answered \cup {r}
     /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled, task,
-                   cut, crashes>>
+                   cut, crashes, job, stopReq>>
 
-\* The graceful-shutdown future resolves: stop accepting, keep answering.
+\* The graceful-shutdown future resolves: stop accepting, keep answering,
+\* and send the stop request (the job worker claims nothing more).
 BeginDrain ==
     /\ phase = "serving"
     /\ signal = "caught"
     /\ phase' = "draining"
+    /\ stopReq' = ShutdownDrainsJobs
     /\ UNCHANGED <<idpVars, step, exit, handler, pid1, configFound, signal, enabled, task,
-                   inflight, answered, cut, crashes>>
+                   inflight, answered, cut, crashes, job>>
 
-\* axum::serve returns once every connection is done; main returns Ok.
+\* axum::serve returns once every connection is done; serve then awaits the
+\* job worker (Drain::finish), and main returns Ok.
 Exit ==
     /\ phase = "draining"
     /\ inflight = {}
+    /\ ShutdownDrainsJobs => job = "idle"
     /\ phase' = "exited"
     /\ exit' = "ok"
     /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, signal, enabled, task,
-                   inflight, answered, cut, crashes>>
+                   inflight, answered, cut, crashes, job, stopReq>>
 
-\* A worker panics, or its loop returns.
+\* The job worker claims a job: only before the stop request (run_until
+\* checks it between ticks).
+JobStart ==
+    /\ task["job_worker"] = "running"
+    /\ phase # "exited"
+    /\ ~stopReq
+    /\ job = "idle"
+    /\ job' = "running"
+    /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled, task,
+                   inflight, answered, cut, crashes, stopReq>>
+
+\* The handler returns and the job is settled.
+JobFinish ==
+    /\ job = "running"
+    /\ phase # "exited"
+    /\ job' = "idle"
+    /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled, task,
+                   inflight, answered, cut, crashes, stopReq>>
+
+\* A worker panics, or its loop returns. A job worker that panics mid-job
+\* loses that job to the crash (JobQueue's sweep settles it), not to the
+\* shutdown.
 Crash(t) ==
     /\ task[t] = "running"
     /\ phase # "exited"
     /\ crashes < MaxCrashes
     /\ task' = [task EXCEPT ![t] = "crashed"]
     /\ crashes' = crashes + 1
+    /\ job' = IF t = "job_worker" THEN "idle" ELSE job
     /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled,
-                   inflight, answered, cut>>
+                   inflight, answered, cut, stopReq>>
 
-\* The supervisor sees the task end and starts it again after a delay.
+\* The supervisor sees the task end and starts it again after a delay,
+\* unless the stop has been requested.
 Restart(t) ==
     /\ Supervised
     /\ task[t] = "crashed"
     /\ phase # "exited"
+    /\ ~stopReq
     /\ task' = [task EXCEPT ![t] = "running"]
     /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled,
-                   inflight, answered, cut, crashes>>
+                   inflight, answered, cut, crashes, job, stopReq>>
 
 \* ---- SSO partners and the live IdP routes ----------------------------------
 
@@ -277,13 +345,15 @@ RebuildInstall ==
     /\ UNCHANGED <<coreVars, partners, changes, editing>>
 
 Next ==
-    \/ Step \/ Fail \/ SendSignal \/ BeginDrain \/ Exit
+    \/ Step \/ Fail \/ ExitAfterFailure \/ SendSignal \/ BeginDrain \/ Exit
+    \/ JobStart \/ JobFinish
     \/ \E r \in Reqs : Arrive(r) \/ Answer(r)
     \/ \E t \in BackgroundTasks : Crash(t) \/ Restart(t)
     \/ EditPartner \/ Announce \/ RebuildBegin \/ RebuildRead \/ RebuildInstall
 
 Fairness ==
-    /\ WF_vars(Step) /\ WF_vars(BeginDrain) /\ WF_vars(Exit)
+    /\ WF_vars(Step) /\ WF_vars(BeginDrain) /\ WF_vars(Exit) /\ WF_vars(ExitAfterFailure)
+    /\ WF_vars(JobFinish)
     /\ \A r \in Reqs : WF_vars(Answer(r))
     /\ \A t \in BackgroundTasks : WF_vars(Restart(t))
     /\ WF_vars(Announce) /\ WF_vars(RebuildBegin) /\ WF_vars(RebuildRead)
@@ -303,6 +373,11 @@ WorkersStartBeforeListener ==
     phase = "serving" => \A t \in BackgroundTasks : enabled[t] => task[t] # "off"
 
 NoRequestCut == cut = {}
+
+\* The process never exits with a job in hand: shutdown and the failed-start
+\* path both drain the job worker first, so no lease is left for the next
+\* start's sweep to fail.
+NoJobCutByShutdown == phase = "exited" => job = "idle"
 
 \* Exit 0 only after a stop signal and a full drain.
 CleanExitIsDrained == exit = "ok" => (signal = "caught" /\ inflight = {})

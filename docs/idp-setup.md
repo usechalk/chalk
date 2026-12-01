@@ -122,7 +122,7 @@ For general guidance on configuring SSO with a third-party Identity Provider in 
 1. Sign in to the [Google Admin Console](https://admin.google.com)
 2. Go to **Security > Authentication > SSO with third party IdP**
 3. Click **Add SAML profile**
-4. Set **IDP entity ID** to `{public_url}/idp/saml/metadata` (e.g., `https://chalk.springfield.k12.us/idp/saml/metadata`)
+4. Set **IDP entity ID** to your `public_url` itself (e.g., `https://chalk.springfield.k12.us`). This is the Issuer on every assertion Chalk signs; the metadata document at `{public_url}/idp/saml/metadata` lists it as `entityID`
 5. Set **SSO URL** to `{public_url}/idp/saml/sso` (e.g., `https://chalk.springfield.k12.us/idp/saml/sso`)
 6. Upload the SAML certificate from the path configured in `saml_cert_path`
 7. Save the profile and assign it to the appropriate organizational units

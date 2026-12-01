@@ -4561,6 +4561,36 @@ fn bind_patch_value<'q>(q: SqliteQuery<'q>, value: &PatchValue) -> SqliteQuery<'
     }
 }
 
+/// A site boundary over `assets.school_org_sourced_id`: `IN (…)`, widened
+/// to `(… OR IS NULL)` when the unassigned pool is granted. The values are
+/// bound into `f`; the returned condition is for the caller to place — on the
+/// assets table directly, or inside the event filter's `assets` subquery —
+/// so the two cannot drift on how a boundary reads. `None` for an empty list,
+/// which means no restriction.
+fn school_scope_condition(
+    f: &mut FilterSql,
+    schools: &[String],
+    include_unscoped: bool,
+) -> Option<String> {
+    if schools.is_empty() {
+        return None;
+    }
+    let placeholders: Vec<String> = schools
+        .iter()
+        .map(|v| {
+            let n = f.next_placeholder();
+            f.binds.push(v.clone());
+            format!("?{n}")
+        })
+        .collect();
+    let in_list = format!("school_org_sourced_id IN ({})", placeholders.join(", "));
+    Some(if include_unscoped {
+        format!("({in_list} OR school_org_sourced_id IS NULL)")
+    } else {
+        in_list
+    })
+}
+
 /// Every [`AssetFilter`] field pushed into SQL.
 fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
     let mut f = FilterSql::default();
@@ -4580,30 +4610,18 @@ fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
     if let Some(v) = &filter.school_org_sourced_id {
         f.text_eq("school_org_sourced_id", v.clone());
     }
-    if !filter.school_org_sourced_ids.is_empty() {
-        // An IN list rather than a second equality, and ANDed with the single
-        // filter above so an operator's choice narrows *within* the token's
-        // boundary and can never widen past it.
-        let placeholders: Vec<String> = filter
-            .school_org_sourced_ids
-            .iter()
-            .map(|v| {
-                let n = f.next_placeholder();
-                f.binds.push(v.clone());
-                format!("?{n}")
-            })
-            .collect();
-        if filter.include_unscoped_school {
-            f.conditions.push(format!(
-                "(school_org_sourced_id IN ({}) OR school_org_sourced_id IS NULL)",
-                placeholders.join(", ")
-            ));
-        } else {
-            f.conditions.push(format!(
-                "school_org_sourced_id IN ({})",
-                placeholders.join(", ")
-            ));
-        }
+    // An IN list rather than a second equality, and ANDed with the single
+    // filter above so an operator's choice narrows *within* the token's
+    // boundary and can never widen past it.
+    if let Some(condition) = school_scope_condition(
+        &mut f,
+        &filter.school_org_sourced_ids,
+        filter.include_unscoped_school,
+    ) {
+        f.conditions.push(condition);
+    }
+    if filter.no_school {
+        f.bare("school_org_sourced_id IS NULL");
     }
     if let Some(v) = &filter.assigned_user_sourced_id {
         f.text_eq("assigned_user_sourced_id", v.clone());
@@ -5220,6 +5238,16 @@ impl AssetEventRepository for SqliteRepository {
             f.text_custom(v.clone(), |n| {
                 format!("asset_id IN (SELECT id FROM assets WHERE school_org_sourced_id = ?{n})")
             });
+        }
+        // The site boundary: every granted school at once (and the pool when
+        // granted), through the same subquery, ANDed with the pick above.
+        if let Some(condition) = school_scope_condition(
+            &mut f,
+            &filter.school_org_sourced_ids,
+            filter.include_unscoped_school,
+        ) {
+            f.conditions
+                .push(format!("asset_id IN (SELECT id FROM assets WHERE {condition})"));
         }
         if let Some(v) = filter.since {
             f.text_cmp("created_at", ">=", datetime_to_str(&v));
@@ -13053,6 +13081,113 @@ mod tests {
             after.total, 0,
             "the filter follows the device's current school, by design"
         );
+    }
+
+    /// A site boundary over the event log reads every granted school at
+    /// once, takes the unassigned pool only when granted, and composes with
+    /// an operator's single-school pick by intersection.
+    #[tokio::test]
+    async fn events_can_be_scoped_to_several_schools_and_the_pool() {
+        let repo = asset_setup().await;
+        // org-001 is the district org; assets reference orgs, so it stands
+        // in for a second school here.
+        for (id, school) in [
+            ("ev-hs", Some("org-002")),
+            ("ev-dist", Some("org-001")),
+            ("ev-none", None),
+        ] {
+            let mut a = Asset::new(id);
+            a.school_org_sourced_id = school.map(str::to_string);
+            repo.create_asset(&a).await.unwrap();
+            repo.append_event(&NewAssetEvent::simple(
+                id,
+                "system:google-sync",
+                ActorKind::System,
+                AssetEventType::Imported,
+            ))
+            .await
+            .unwrap();
+        }
+        let ids = |filter: AssetEventFilter| {
+            let repo = &repo;
+            async move {
+                let mut ids: Vec<String> = repo
+                    .list_events(&filter, PageRequest::new(50, 0))
+                    .await
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .map(|e| e.asset_id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        let both = vec!["org-001".to_string(), "org-002".to_string()];
+
+        assert_eq!(
+            ids(AssetEventFilter {
+                school_org_sourced_ids: both.clone(),
+                ..Default::default()
+            })
+            .await,
+            ["ev-dist", "ev-hs"],
+            "every granted school, never the pool by default"
+        );
+        assert_eq!(
+            ids(AssetEventFilter {
+                school_org_sourced_ids: vec!["org-002".into()],
+                include_unscoped_school: true,
+                ..Default::default()
+            })
+            .await,
+            ["ev-hs", "ev-none"],
+            "the pool joins only with the grant"
+        );
+        assert_eq!(
+            ids(AssetEventFilter {
+                school_org_sourced_id: Some("org-001".into()),
+                school_org_sourced_ids: vec!["org-002".into()],
+                ..Default::default()
+            })
+            .await,
+            Vec::<String>::new(),
+            "a pick outside the boundary narrows to nothing, never widens"
+        );
+    }
+
+    /// `no_school` is exactly the devices with no school, and stays inside
+    /// a site boundary: the pool is visible only with its grant.
+    #[tokio::test]
+    async fn assets_can_be_filtered_to_no_school() {
+        let repo = asset_setup().await;
+        let mut at_school = Asset::new("ns-hs");
+        at_school.school_org_sourced_id = Some("org-002".into());
+        repo.create_asset(&at_school).await.unwrap();
+        repo.create_asset(&Asset::new("ns-none")).await.unwrap();
+
+        let none = AssetFilter {
+            no_school: true,
+            ..Default::default()
+        };
+        let page = repo
+            .list_assets(&none, PageRequest::new(50, 0))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, "ns-none");
+        assert_eq!(repo.count_assets(&none).await.unwrap(), 1);
+
+        let scoped = AssetFilter {
+            school_org_sourced_ids: vec!["org-002".into()],
+            ..none.clone()
+        };
+        assert_eq!(repo.count_assets(&scoped).await.unwrap(), 0, "no pool grant");
+        let pooled = AssetFilter {
+            include_unscoped_school: true,
+            ..scoped
+        };
+        assert_eq!(repo.count_assets(&pooled).await.unwrap(), 1, "pool granted");
     }
 
     /// "Everything this administrator did" — the audit question the actor

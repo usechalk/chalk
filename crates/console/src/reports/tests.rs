@@ -407,6 +407,53 @@ async fn each_runway_band_link_opens_exactly_the_devices_it_counted() {
     );
 }
 
+/// Regression (ReportSharing, SchoolRowsOpenWhatTheyCount): the "No school"
+/// row linked `?school=` — no filter at all — so it and each of its status
+/// cells opened the whole inventory. Every by-school link now opens exactly
+/// the devices its cell counted, the school-less row included.
+#[tokio::test]
+async fn each_by_school_link_opens_exactly_the_devices_it_counted() {
+    let f = fixture().await;
+    device(&f, "a1", Some("org-a"), AssetStatus::Active, None, None).await;
+    device(&f, "a2", Some("org-a"), AssetStatus::Repair, None, None).await;
+    device(&f, "b1", Some("org-b"), AssetStatus::Active, None, None).await;
+    device(&f, "n1", None, AssetStatus::Active, None, None).await;
+    device(&f, "n2", None, AssetStatus::Active, None, None).await;
+    device(&f, "n3", None, AssetStatus::Repair, None, None).await;
+
+    let (_, body) = get(f.state.clone(), REPORTS_PATH).await;
+    let none = links_with(&body, "no_school=true");
+    assert!(!none.is_empty(), "the No school row links somewhere: {body}");
+    let row = none
+        .iter()
+        .find(|h| !h.contains("status="))
+        .expect("the row's own link");
+    assert_eq!(opened_by(&f, row).await, 3, "{row}: only the school-less devices");
+    let active = none
+        .iter()
+        .find(|h| h.contains("status=active"))
+        .expect("the active cell");
+    assert_eq!(opened_by(&f, active).await, 2, "{active}");
+    let repair = none
+        .iter()
+        .find(|h| h.contains("status=repair"))
+        .expect("the repair cell");
+    assert_eq!(opened_by(&f, repair).await, 1, "{repair}");
+
+    let alpha = links_with(&body, "school=org-a");
+    let alpha_row = alpha.iter().find(|h| !h.contains("status=")).unwrap();
+    assert_eq!(opened_by(&f, alpha_row).await, 2, "{alpha_row}");
+
+    // The link round-trips through the inventory's own query: it is a filter
+    // the page states, so a bulk action over it touches the same devices.
+    let qs = row.split_once('?').unwrap().1;
+    let q: crate::devices::DevicesQuery = serde_urlencoded::from_str(qs).unwrap();
+    assert!(q.to_asset_filter().no_school);
+    assert!(q
+        .filter_pairs()
+        .contains(&("no_school".to_string(), "true".to_string())));
+}
+
 /// The warranty runway's links are bounded the same way, and explained in
 /// warranty words rather than ChromeOS ones.
 #[tokio::test]
@@ -495,10 +542,15 @@ fn every_status_is_a_column() {
     assert_eq!(REPORT_STATUSES, AssetStatus::ALL);
 }
 
-/// The runway boundaries the spec checks the band links against.
+/// The runway boundaries the spec checks the band links against, and the
+/// query key each by-school row links with.
 #[test]
 fn conforms_to_tla_report_sharing() {
     let spec = chalk_formal::Spec::load("ReportSharing");
+    let keys = spec.mapping("SchoolRowKey");
+    assert_eq!(keys["school"], school_key(Some("org-a")).0.into());
+    assert_eq!(keys["none"], school_key(None).0.into());
+    assert_eq!(keys.len(), 2, "a row is a school or no school");
     spec.assert_value(
         "BandMonths",
         chalk_formal::Value::Tuple(

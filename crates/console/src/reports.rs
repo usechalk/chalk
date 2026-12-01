@@ -214,6 +214,17 @@ fn warranty_bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBan
     bands
 }
 
+/// The inventory query pair that opens exactly one row of the by-school
+/// table: the school itself, or `no_school` for the devices with none. An
+/// empty `school` is no filter at all, so the "No school" row (and each of its
+/// status cells) used to open the whole inventory instead of what it counted.
+fn school_key(school: Option<&str>) -> (&'static str, &str) {
+    match school {
+        Some(id) => ("school", id),
+        None => ("no_school", "true"),
+    }
+}
+
 fn href(pairs: &[(&str, &str)]) -> String {
     let query: Vec<String> = pairs
         .iter()
@@ -327,7 +338,7 @@ pub async fn reports_page(
         }
     }
     for school in seen {
-        let key = school.clone().unwrap_or_default();
+        let key = school_key(school.as_deref());
         let name = school
             .as_ref()
             .and_then(|id| {
@@ -354,7 +365,7 @@ pub async fn reports_page(
                     .filter(|g| g.school_org_sourced_id == school && g.status == *st)
                     .map(|g| g.count)
                     .sum(),
-                href: href(&[("school", &key), ("status", st.as_str())]),
+                href: href(&[key, ("status", st.as_str())]),
             })
             .collect();
 
@@ -362,7 +373,7 @@ pub async fn reports_page(
             total: cells.iter().map(|c| c.count).sum(),
             name,
             cells,
-            href: href(&[("school", &key)]),
+            href: href(&[key]),
         });
     }
 

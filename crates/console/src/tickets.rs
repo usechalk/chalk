@@ -158,6 +158,7 @@ impl TicketsQuery {
             page: self.page_number(),
             per_page: self.per_page(),
             total,
+            noun: "tickets",
         }
     }
 }

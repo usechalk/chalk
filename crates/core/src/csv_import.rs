@@ -122,7 +122,14 @@ pub async fn plan_csv_import(
             continue;
         };
 
-        let dedupe = format!("{key_field}={}", key_value.to_ascii_lowercase());
+        // Exact, never case-folded: a key is "seen" exactly when it would look
+        // up the same device. The lookups below are exact (`=`), and so is the
+        // unique index on `serial_number`, so `SN-a` and `sn-A` can be two
+        // real devices. Folding here refused the second row as a duplicate of
+        // the first while the repository would have matched it to a different
+        // device. A second row reaching the *same* device through its other
+        // key (one by serial, one by tag) is still refused, by `claimed`.
+        let dedupe = format!("{key_field}={key_value}");
         if !seen.insert(dedupe) {
             rejected.push(CsvRowError {
                 line: row.line,

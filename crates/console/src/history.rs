@@ -363,6 +363,7 @@ impl HistoryQuery {
             page: self.page_number(),
             per_page: clamp_page_size(self.per_page),
             total,
+            noun: "events",
         }
     }
 }

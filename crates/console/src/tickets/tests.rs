@@ -1439,3 +1439,13 @@ async fn moving_a_closed_ticket_back_to_resolved_clears_closed_at() {
     assert!(after.closed_at.is_none(), "no longer closed");
     assert!(after.resolved_at.is_some());
 }
+
+/// Regression: the shared table summary said "0 devices" on an empty help
+/// desk. The queue names its own rows.
+#[test]
+fn an_empty_queue_is_summarised_in_tickets() {
+    assert_eq!(
+        TicketsQuery::default().to_nav(0).range_summary(),
+        "0 tickets"
+    );
+}

@@ -80,6 +80,11 @@ pub struct DevicesQuery {
     pub status: String,
     /// `orgs.sourced_id` of the school.
     pub school: String,
+    /// `"true"`: devices with no school recorded — the reports page's "No
+    /// school" row. Anything else means no constraint. Its own key rather
+    /// than a sentinel value of `school`, which is an org id and could
+    /// collide with a real one.
+    pub no_school: String,
     /// `"assigned"` / `"unassigned"`; anything else means no constraint.
     pub assigned: String,
     /// Org-unit path prefix, e.g. `/Students`.
@@ -130,6 +135,9 @@ impl DevicesQuery {
         }
         if let Some(school) = f.school_org_sourced_id {
             push("school", school);
+        }
+        if f.no_school {
+            push("no_school", "true".to_string());
         }
         match f.assigned {
             Some(true) => push("assigned", "assigned".to_string()),
@@ -186,6 +194,7 @@ impl DevicesQuery {
             // console principal via Principal::scope_asset_filter.
             school_org_sourced_ids: Vec::new(),
             include_unscoped_school: false,
+            no_school: self.no_school.trim() == "true",
             assigned_user_sourced_id: None,
             org_unit_path_prefix: non_empty(&self.ou),
             assigned: match self.assigned.trim() {
@@ -245,6 +254,7 @@ impl DevicesQuery {
             page: self.page_number(),
             per_page: self.per_page(),
             total,
+            noun: "devices",
         }
     }
 }
