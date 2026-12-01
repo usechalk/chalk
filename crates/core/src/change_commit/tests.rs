@@ -1036,6 +1036,12 @@ fn conforms_to_tla_change_set_lifecycle() {
         "DisplayStatuses",
         ChangeSetDisplayStatus::ALL.iter().map(|s| s.as_str()),
     );
+    spec.assert_strings(
+        "DriftCheckedColumns",
+        crate::models::change_set::DRIFT_CHECKED_COLUMNS
+            .iter()
+            .copied(),
+    );
 }
 
 /// The regression: a device deleted after planning (asset_id goes NULL) used
@@ -1323,4 +1329,142 @@ async fn the_claim_stamps_when_the_commit_started() {
         .claimed_at
         .expect("stamped by the claim");
     assert!(claimed >= before - chrono::Duration::seconds(1));
+}
+
+// ---------------------------------------------------------------------------
+// Compare-and-set against the device (NoSilentOverwrite in the spec)
+// ---------------------------------------------------------------------------
+
+/// The regression: the plan hash only compared the stored plan with itself,
+/// so a device edited between preview and commit was silently overwritten —
+/// here, a bulk assignment would have replaced a hand assignment made in
+/// another tab. The item now fails "changed since preview" and the edit
+/// stands.
+#[tokio::test]
+async fn a_device_changed_since_preview_is_failed_not_overwritten() {
+    let f = fixture().await;
+    device(&f, "a", AssetStatus::Active, None).await;
+    device(&f, "b", AssetStatus::Active, None).await;
+    let plan = plan_change(
+        &f.assets,
+        &f.sets,
+        &all(),
+        &PlannedChange::Assign {
+            user_sourced_id: "u-1".into(),
+        },
+        &[],
+        "admin",
+    )
+    .await
+    .unwrap();
+    let set = f
+        .sets
+        .get_change_set(&plan.change_set_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Another tab assigns device b by hand after the preview was built.
+    f.assets
+        .update_asset(
+            "b",
+            &AssetPatch {
+                assigned_user_sourced_id: Patch::Set("u-2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let outcome = commit_change_set(
+        &f.sets,
+        &set.id,
+        &set.plan_hash,
+        set.expected_item_count,
+        "admin",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.applied, 1, "device a still matched its preview");
+    assert_eq!(outcome.failed, 1);
+
+    let b = f.assets.get_asset("b").await.unwrap().unwrap();
+    assert_eq!(
+        b.assigned_user_sourced_id.as_deref(),
+        Some("u-2"),
+        "the edit made after the preview stands"
+    );
+    let failed = items(&f, &set.id)
+        .await
+        .into_iter()
+        .find(|i| i.asset_id.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(failed.status, ChangeSetItemStatus::Failed);
+    assert!(failed.error.unwrap().contains("changed since preview"));
+    assert_eq!(
+        f.assets
+            .get_asset("a")
+            .await
+            .unwrap()
+            .unwrap()
+            .assigned_user_sourced_id
+            .as_deref(),
+        Some("u-1")
+    );
+}
+
+/// Every drift-checked column is one the commit can actually write. The CSV
+/// import planned `vendor` and `po_number`, which had no commit rule, so
+/// every such item failed with "no commit rule for field".
+#[test]
+fn every_drift_checked_column_has_a_commit_rule() {
+    use crate::models::asset::AssetType;
+    for column in crate::models::change_set::DRIFT_CHECKED_COLUMNS {
+        let (op, value) = match *column {
+            "assigned_user_sourced_id" => (ChangeSetOp::Assign, "u-1".to_string()),
+            "status" => (ChangeSetOp::ChangeStatus, AssetStatus::Active.as_str().to_string()),
+            "match_state" => (ChangeSetOp::UpdateField, MatchState::Manual.as_str().to_string()),
+            "asset_type" => (ChangeSetOp::UpdateField, AssetType::Laptop.as_str().to_string()),
+            "purchase_date" | "warranty_expires" => {
+                (ChangeSetOp::UpdateField, "2026-01-31".to_string())
+            }
+            _ => (ChangeSetOp::UpdateField, "value".to_string()),
+        };
+        let item = ChangeSetItem {
+            id: 1,
+            change_set_id: "cs".into(),
+            asset_id: Some("a".into()),
+            target_ref: None,
+            google_device_id: None,
+            op,
+            field: Some((*column).to_string()),
+            old_value: None,
+            new_value: Some(value),
+            remote_target: RemoteTarget::Local,
+            status: ChangeSetItemStatus::Pending,
+            error: None,
+            applied_at: None,
+        };
+        assert!(patch_for(&item).is_ok(), "no commit rule for {column}");
+    }
+}
+
+/// The regression for the gap above, end to end: a CSV vendor change lands.
+#[tokio::test]
+async fn a_vendor_change_commits() {
+    let f = fixture().await;
+    device(&f, "a", AssetStatus::Active, None).await;
+    let item = NewChangeSetItem::update_field("a", "vendor", None, Some("CDW".into()));
+    let set = ChangeSet::planned("cs-v", ChangeSetKind::CsvImport, "admin", "h", 1);
+    f.sets.create_change_set(&set, &[item]).await.unwrap();
+    let outcome = commit_change_set(&f.sets, "cs-v", "h", 1, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.applied, 1);
+    assert_eq!(
+        f.assets.get_asset("a").await.unwrap().unwrap().vendor.as_deref(),
+        Some("CDW")
+    );
 }

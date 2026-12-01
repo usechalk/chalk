@@ -51,6 +51,10 @@ roles = ["student", "teacher"]
 excluded_fields = ["demographics.birthDate"]
 ```
 
+`security_mode` may also be written `security`, and the four scoping keys may sit directly in the `[[webhooks]]` block instead of a `[webhooks.scoping]` table -- but not both in one block. Chalk refuses to start on a webhook block it cannot honour: an unknown key, an unknown entity type, a URL that is not `http://` or `https://`, an empty secret, or two blocks whose names reduce to the same id (`My LMS` and `my-lms!` both become `toml-my-lms`). A misspelt filter is an error rather than a silently wider feed.
+
+Removing a block from `chalk.toml` removes the endpoint the next time Chalk loads its configuration (at the next sync, or when `chalk serve` restarts), and deliveries to it stop.
+
 ### Marketplace Registration
 
 If you are integrating via the Chalk Marketplace, endpoint registration is handled through the partner onboarding flow. You will receive your shared secret during the registration process.
@@ -79,12 +83,18 @@ Every webhook delivery includes the following headers:
 | Header | Example | Description |
 |--------|---------|-------------|
 | `Content-Type` | `application/json` | Always JSON |
-| `User-Agent` | `Chalk/1.0.0` | Chalk version identifier |
-| `X-Chalk-Event-Id` | `evt-a1b2c3d4-e5f6-7890-abcd-ef1234567890` | Unique event identifier for idempotency |
-| `X-Chalk-Webhook-Id` | `wh-9876fedc-ba09-8765-4321-0fedcba98765` | The webhook endpoint configuration ID |
-| `X-Chalk-Timestamp` | `2025-09-15T14:30:00Z` | ISO 8601 timestamp of when the event was generated |
+| `User-Agent` | `Chalk-Webhook/1.0` | Identifies Chalk's webhook sender |
+| `X-Chalk-Event-Id` | `a1b2c3d4-e5f6-7890-abcd-ef1234567890` | Unique event identifier for idempotency; the same on every retry of the event |
+| `X-Chalk-Webhook-Id` | `9876fedc-ba09-8765-4321-0fedcba98765` | The webhook endpoint configuration ID (`toml-<name>` for endpoints defined in `chalk.toml`) |
+| `X-Chalk-Timestamp` | `2025-09-15T14:30:00Z` | ISO 8601 timestamp of when the event was generated. Retries carry the original value, not the time of the retry |
 | `X-Chalk-Security-Mode` | `sign_only` or `encrypted` | Which security mode is active |
-| `X-Chalk-Signature` | `sha256=a1b2c3...` | HMAC-SHA256 hex signature (present in both modes) |
+
+Some headers depend on the mode or the attempt:
+
+| Header | Sent when | Description |
+|--------|-----------|-------------|
+| `X-Chalk-Signature` | `sign_only` mode only | `sha256=<hex>`: HMAC-SHA256 of the raw body. Encrypted deliveries carry no signature -- the AES-GCM authentication tag does that job |
+| `X-Chalk-Retry-Attempt` | Retries only | The number of the attempt being made, `2` to `5`. Absent on the first attempt |
 
 ---
 
@@ -130,11 +140,12 @@ After decryption, the plaintext is the same `WebhookEvent` JSON as in `sign_only
 
 ## Event Types Reference
 
-Event types follow the pattern `<entity_type>.<action>`:
+A per-entity delivery's event type follows the pattern `<entity_type>.<action>`. A batched delivery is always `sync.completed`, carrying every change from one sync run that your scoping lets through. The console's **Test Endpoint** button sends `ping`, with an empty batch.
 
 | Event Type | Description |
 |-----------|-------------|
-| `sync.completed` | A full sync run has completed |
+| `sync.completed` | A sync run finished; the batch holds its changes (batched mode) |
+| `ping` | A test delivery from the admin console; no changes |
 | `org.created` | A new organization was created |
 | `org.updated` | An organization was updated |
 | `org.deleted` | An organization was deleted |
@@ -450,7 +461,7 @@ In `encrypted` mode, the request body is an `EncryptedPayload` JSON object. To d
 
 The decrypted plaintext is the same `WebhookEvent` JSON as in `sign_only` mode.
 
-**Important**: Even in encrypted mode, the `X-Chalk-Signature` header is still present and signs the encrypted payload JSON (not the plaintext). You should verify the signature first, then decrypt.
+**Important**: Encrypted deliveries carry no `X-Chalk-Signature` header. AES-256-GCM authenticates the ciphertext: a payload that decrypts with the key derived from your secret was sealed by Chalk with that secret and has not been altered. Treat a failed decryption exactly like a bad signature, and reject the request.
 
 ### Python
 
@@ -460,6 +471,7 @@ import hmac as hmac_mod
 import json
 from base64 import b64decode
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives import hashes
@@ -484,14 +496,12 @@ def decrypt_payload(secret: str, encrypted_json: dict) -> dict:
 # Usage:
 @app.route("/webhooks/chalk", methods=["POST"])
 def handle_encrypted_webhook():
-    # 1. Verify signature on encrypted body
-    signature = request.headers.get("X-Chalk-Signature", "")
-    if not verify_signature(WEBHOOK_SECRET, request.data, signature):
-        return "Invalid signature", 401
-    # 2. Decrypt
-    encrypted = request.get_json()
-    event = decrypt_payload(WEBHOOK_SECRET, encrypted)
-    # 3. Process event...
+    # 1. Decrypt -- this is also the authenticity check
+    try:
+        event = decrypt_payload(WEBHOOK_SECRET, request.get_json())
+    except (InvalidTag, KeyError, ValueError):
+        return "Invalid payload", 401
+    # 2. Deduplicate on event["event_id"], then process...
     return "OK", 200
 ```
 

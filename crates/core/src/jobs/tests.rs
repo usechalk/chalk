@@ -572,3 +572,37 @@ async fn a_job_stranded_just_before_a_restart_is_swept_once_its_lease_lapses() {
         "a lapsed lease must be swept after startup too"
     );
 }
+
+/// The regression: the claim re-checked only `status = 'queued'`. A worker
+/// whose selection went stale — the job ran, failed and was re-queued with a
+/// retry delay in the meantime — claimed it at once, skipping the delay.
+#[tokio::test]
+async fn a_stale_selection_cannot_claim_a_job_inside_its_retry_delay() {
+    let repo = repo().await;
+    let job = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    // Worker A selects it ...
+    let selected = repo.next_claimable(Utc::now()).await.unwrap().unwrap();
+    assert_eq!(selected.id, job.id);
+    // ... worker B claims, runs, fails, and re-queues it for later.
+    assert!(repo.claim(&job.id, Utc::now()).await.unwrap());
+    let later = Utc::now() + Duration::minutes(5);
+    assert!(repo.requeue(&job.id, Some(later), "transient").await.unwrap());
+
+    assert!(
+        !repo.claim(&selected.id, Utc::now()).await.unwrap(),
+        "worker A's stale selection must not skip the retry delay"
+    );
+    assert_eq!(
+        repo.get_job(&job.id).await.unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert!(
+        repo.claim(&job.id, later + Duration::seconds(1))
+            .await
+            .unwrap(),
+        "once the delay has passed it is claimable"
+    );
+}
