@@ -224,6 +224,7 @@
         "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
         "models": {"tags": ["tier:foundation"], "description": "Admin Directory API request/response structs."},
         "username": {"tags": ["tier:foundation"], "description": "Username generation."},
+        "adopt": {"tags": ["tier:foundation"], "description": "Chalk's identity marker and the rule for accounts that already hold a planned address."},
         "token": {"tags": ["tier:transport"], "description": "Service-account JWT to access-token provision."},
         "auth": {"tags": ["tier:transport"], "description": "OAuth2 access-token snapshot."},
         "backoff": {"tags": ["tier:transport"], "description": "Error classification, retry policy, rate limiting."},
@@ -249,10 +250,11 @@
     },
     "chalk-ad-sync": {
       "root": "crates/ad-sync",
-      "description": "Active Directory (LDAP) and Entra ID (Graph) user provisioning and OU management.",
+      "description": "Active Directory / OpenLDAP (LDAP) and Entra ID (Graph) user provisioning and OU management.",
       "tags": ["layer:integration"],
       "modules": {
         "crate": {"tags": ["tier:root"], "description": "lib.rs: module declarations only."},
+        "flavor": {"tags": ["tier:foundation"], "description": "Per-server schema tables (Active Directory, OpenLDAP) every LDAP request is built from."},
         "models": {"tags": ["tier:foundation"], "description": "LDAP operation DTOs."},
         "ou": {"tags": ["tier:foundation"], "description": "OU path resolution."},
         "password": {"tags": ["tier:foundation"], "description": "AD account password generation."},

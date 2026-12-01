@@ -36,6 +36,9 @@ NeedsCsvDir   == {"oneroster_csv"}
 UrlSchemes    == {"http://", "https://"}
 \* webhook_slug of each sample name ("" is no usable id).
 SlugOf == {<<"Vendor", "vendor">>, <<"vendor!", "vendor">>, <<"!!!", "">>, <<"LMS", "lms">>}
+\* [oneroster_api] (deny_unknown_fields): the keys it reads. The wire format
+\* itself is modelled in OneRosterApiQuery.
+OneRosterApiKeys == {"legacy_format"}
 
 CONSTANTS Procs
 
@@ -106,6 +109,22 @@ ASSUME \A f \in Files :
             /\ \A s \in Present(f) : f.hooks[s] \in {Block(n, "none") : n \in Names \ {"!!!"}}
             /\ Cardinality(Ids(f)) = Cardinality(Present(f)))
            => Accepted(f)
+\* [oneroster_api] loads exactly when every key in it is one the loader
+\* reads: a typo is refused rather than silently selecting the default
+\* (standard) wire format for every integrator.
+OneRosterApiAccepted(keys) == keys \subseteq OneRosterApiKeys
+ASSUME \A keys \in SUBSET (OneRosterApiKeys \cup {"legacy_fromat"}) :
+           OneRosterApiAccepted(keys) <=> "legacy_fromat" \notin keys
+
+\* [sis] max_deletion_fraction, in percent: validate accepts exactly this
+\* range (1.0 = 100 = no limit), so the mass-deletion guard a sync runs with
+\* (RosterAbsenceSweep) is always a fraction; the Rust test feeds validate
+\* every sample.
+MaxDeletionPercentRange == 0..100
+MaxDeletionPercentSamples == {0, 20, 100, 101, 150}
+SisFractionAccepted(p) == p \in MaxDeletionPercentRange
+GuardIsAFraction(p) == 0 <= p /\ p <= 100
+ASSUME \A p \in MaxDeletionPercentSamples : SisFractionAccepted(p) <=> GuardIsAFraction(p)
 
 \* ---- The protocol: edit, start, reconcile -----------------------------------
 \* The operator moves between a few representative files.

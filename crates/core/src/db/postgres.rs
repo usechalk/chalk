@@ -1697,6 +1697,7 @@ impl SyncRepository for PostgresRepository {
             courses_synced: 0,
             classes_synced: 0,
             enrollments_synced: 0,
+            warning: None,
         })
     }
 
@@ -1743,7 +1744,7 @@ impl SyncRepository for PostgresRepository {
 
     async fn get_sync_run(&self, id: i64) -> Result<Option<SyncRun>> {
         let row = sqlx::query(
-            "SELECT id, provider, status, started_at, completed_at, error_message, users_synced, orgs_synced, courses_synced, classes_synced, enrollments_synced FROM sync_runs WHERE id = $1"
+            "SELECT id, provider, status, started_at, completed_at, error_message, users_synced, orgs_synced, courses_synced, classes_synced, enrollments_synced, warning FROM sync_runs WHERE id = $1"
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1753,12 +1754,91 @@ impl SyncRepository for PostgresRepository {
 
     async fn get_latest_sync_run(&self, provider: &str) -> Result<Option<SyncRun>> {
         let row = sqlx::query(
-            "SELECT id, provider, status, started_at, completed_at, error_message, users_synced, orgs_synced, courses_synced, classes_synced, enrollments_synced FROM sync_runs WHERE provider = $1 ORDER BY id DESC LIMIT 1"
+            "SELECT id, provider, status, started_at, completed_at, error_message, users_synced, orgs_synced, courses_synced, classes_synced, enrollments_synced, warning FROM sync_runs WHERE provider = $1 ORDER BY id DESC LIMIT 1"
         )
         .bind(provider)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| sync_run_from_row(&r)))
+    }
+
+    async fn set_sync_warning(&self, id: i64, warning: &str) -> Result<()> {
+        sqlx::query("UPDATE sync_runs SET warning = $1 WHERE id = $2")
+            .bind(warning)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn claim_roster_records(
+        &self,
+        collection: &crate::webhooks::models::EntityType,
+        source: &str,
+        sourced_ids: &[&str],
+    ) -> Result<()> {
+        // One statement over the whole list; DISTINCT because ON CONFLICT
+        // DO UPDATE may not touch a row twice in one statement.
+        sqlx::query(
+            "INSERT INTO roster_record_sources (collection, sourced_id, source)
+             SELECT $1, ids.sourced_id, $2 FROM (SELECT DISTINCT UNNEST($3::text[]) AS sourced_id) ids
+             ON CONFLICT (collection, sourced_id) DO UPDATE SET source = EXCLUDED.source
+             WHERE roster_record_sources.source <> EXCLUDED.source",
+        )
+        .bind(collection.as_str())
+        .bind(source)
+        .bind(sourced_ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn mark_absent_records(
+        &self,
+        request: &crate::models::sync::AbsenceRequest<'_>,
+    ) -> Result<crate::models::sync::AbsenceSweep> {
+        let table = super::roster_table(&request.collection);
+        // The read locks the rows it returns (FOR UPDATE), so the guard
+        // judges exactly the rows the update then marks.
+        let mut tx = self.pool.begin().await?;
+        let read = format!(
+            "SELECT t.sourced_id FROM {table} t \
+             LEFT JOIN roster_record_sources s ON s.collection = $1 AND s.sourced_id = t.sourced_id \
+             WHERE t.status = $2 AND {owner} FOR UPDATE OF t",
+            owner = super::sweep_owner_condition("$3"),
+        );
+        let absent: Vec<String> = super::dyn_query(&read)
+            .bind(request.collection.as_str())
+            .bind(status_to_str(&Status::Active))
+            .bind(request.source)
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|r| r.get::<String, _>("sourced_id"))
+            .filter(|id| !request.listed.contains(id))
+            .collect();
+        let mut sweep = crate::models::sync::AbsenceSweep::plan(
+            request.collection.clone(),
+            absent.len() as u64,
+            request.kept_active,
+            request.max_deletion_fraction,
+        );
+        if request.apply && sweep.would_mark() > 0 {
+            let mark = format!(
+                "UPDATE {table} SET status = $1, date_last_modified = $2 \
+                 WHERE status = $3 AND sourced_id = ANY($4)"
+            );
+            sweep.marked = super::dyn_query(&mark)
+                .bind(status_to_str(&Status::ToBeDeleted))
+                .bind(request.now)
+                .bind(status_to_str(&Status::Active))
+                .bind(&absent)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(sweep)
     }
 }
 
@@ -1775,6 +1855,7 @@ fn sync_run_from_row(r: &sqlx::postgres::PgRow) -> SyncRun {
         courses_synced: r.get::<i32, _>("courses_synced") as i64,
         classes_synced: r.get::<i32, _>("classes_synced") as i64,
         enrollments_synced: r.get::<i32, _>("enrollments_synced") as i64,
+        warning: r.get("warning"),
     }
 }
 
@@ -2076,8 +2157,8 @@ fn auth_log_from_row(r: &sqlx::postgres::PgRow) -> AuthLogEntry {
 impl GoogleSyncStateRepository for PostgresRepository {
     async fn upsert_sync_state(&self, state: &GoogleSyncUserState) -> Result<()> {
         sqlx::query(
-            "INSERT INTO google_sync_state (user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, last_synced_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "INSERT INTO google_sync_state (user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, last_synced_at, created_at, updated_at, status_reason)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (user_sourced_id) DO UPDATE SET
                 google_id = EXCLUDED.google_id,
                 google_email = EXCLUDED.google_email,
@@ -2085,7 +2166,8 @@ impl GoogleSyncStateRepository for PostgresRepository {
                 field_hash = EXCLUDED.field_hash,
                 sync_status = EXCLUDED.sync_status,
                 last_synced_at = EXCLUDED.last_synced_at,
-                updated_at = EXCLUDED.updated_at"
+                updated_at = EXCLUDED.updated_at,
+                status_reason = EXCLUDED.status_reason"
         )
         .bind(&state.user_sourced_id)
         .bind(&state.google_id)
@@ -2096,6 +2178,7 @@ impl GoogleSyncStateRepository for PostgresRepository {
         .bind(state.last_synced_at)
         .bind(state.created_at)
         .bind(state.updated_at)
+        .bind(&state.status_reason)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2103,7 +2186,7 @@ impl GoogleSyncStateRepository for PostgresRepository {
 
     async fn get_sync_state(&self, user_sourced_id: &str) -> Result<Option<GoogleSyncUserState>> {
         let row = sqlx::query(
-            "SELECT user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, last_synced_at, created_at, updated_at FROM google_sync_state WHERE user_sourced_id = $1"
+            "SELECT user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, status_reason, last_synced_at, created_at, updated_at FROM google_sync_state WHERE user_sourced_id = $1"
         )
         .bind(user_sourced_id)
         .fetch_optional(&self.pool)
@@ -2113,7 +2196,7 @@ impl GoogleSyncStateRepository for PostgresRepository {
 
     async fn list_sync_states(&self) -> Result<Vec<GoogleSyncUserState>> {
         let rows = sqlx::query(
-            "SELECT user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, last_synced_at, created_at, updated_at FROM google_sync_state"
+            "SELECT user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, status_reason, last_synced_at, created_at, updated_at FROM google_sync_state"
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2137,6 +2220,7 @@ fn google_sync_state_from_row(r: &sqlx::postgres::PgRow) -> GoogleSyncUserState 
         google_ou: r.get("google_ou"),
         field_hash: r.get("field_hash"),
         sync_status: parse_google_sync_status(r.get("sync_status")),
+        status_reason: r.get("status_reason"),
         last_synced_at: r.get("last_synced_at"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),

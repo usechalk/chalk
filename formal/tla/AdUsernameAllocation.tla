@@ -1,12 +1,15 @@
 ------------------------------ MODULE AdUsernameAllocation ------------------------------
 (***************************************************************************)
-(* sAMAccountName and DN allocation for new Active Directory accounts.    *)
+(* Login-name and DN allocation for new directory accounts, on Active    *)
+(* Directory (sAMAccountName, CN=<display name>) and on OpenLDAP (uid,    *)
+(* uid=<login>).                                                           *)
 (*                                                                         *)
 (* Models: generate_sam_account_name and allocate_dn                       *)
-(* (crates/ad-sync/src/username.rs), and the create loop in               *)
-(* AdSyncEngine (crates/ad-sync/src/sync.rs) that retries a create the    *)
-(* directory refused as already taken (LDAP entryAlreadyExists), with the *)
-(* refused name added to the taken set.                                    *)
+(* (crates/ad-sync/src/username.rs), the naming tables of DirectoryFlavor *)
+(* (crates/ad-sync/src/flavor.rs), and the create loop in AdSyncEngine    *)
+(* (crates/ad-sync/src/sync.rs) that retries a create the directory       *)
+(* refused as already taken, with the refused name added to the taken     *)
+(* set.                                                                    *)
 (*                                                                         *)
 (* A name is the first initial plus the family name (lowercased, letters  *)
 (* and digits only), or FallbackBase when that is empty; it is truncated  *)
@@ -14,20 +17,26 @@
 (* whose candidate (base truncated to make room, then n) is free wins.    *)
 (* Collisions are checked case-insensitively against every name Chalk     *)
 (* manages; names of accounts Chalk did not create are invisible to it    *)
-(* until a create is refused. The CN is the display name unless that DN   *)
-(* is taken (or a create was refused), then "display (sam)".              *)
+(* until a create is refused. AD refuses a taken sAMAccountName anywhere  *)
+(* in the domain itself; OpenLDAP enforces no uid uniqueness, so the      *)
+(* client searches for the uid before the add and treats a hit as taken. *)
+(* Where the RDN is the display name (AD) it becomes "display (sam)" when *)
+(* that DN is taken (or a create was refused); where the RDN is the login *)
+(* (OpenLDAP) it is unique whenever the login is.                         *)
 (*                                                                         *)
 (* Abstractions: names are already lowercased; one run at a time          *)
-(* (DirectorySyncRun); the users are visited in any order.                *)
-(* Properties: no two accounts (Chalk's or anyone's) share a              *)
-(* sAMAccountName or a DN; every name is 1..MaxSamLen characters; a user  *)
-(* gives up after MaxCreateAttempts refusals; the allocator agrees with   *)
-(* the literal AllocationCases the Rust test also checks; every user is   *)
-(* eventually created when fewer than MaxCreateAttempts of their          *)
-(* candidates are hidden.                                                  *)
+(* (DirectorySyncRun); the users are visited in any order; the flavour is *)
+(* fixed for a behaviour and TLC explores both.                            *)
+(* Properties: no two accounts (Chalk's or anyone's) share a login name   *)
+(* or a DN; every name is 1..MaxSamLen characters; a user gives up after  *)
+(* MaxCreateAttempts refusals; the allocator agrees with the literal      *)
+(* AllocationCases the Rust test also checks; every user is eventually    *)
+(* created when fewer than MaxCreateAttempts of their candidates are      *)
+(* hidden.                                                                 *)
 (***************************************************************************)
 \* @covers crates/ad-sync/src/username.rs
 \* @covers crates/ad-sync/src/sync.rs
+\* @covers crates/ad-sync/src/flavor.rs
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------
@@ -46,6 +55,13 @@ AllocationCases ==
       <<"", "", {}, "user">>,
       <<"", "", {"user"}, "user2">>,
       <<"j", "doe", {"jdoe", "jdoe2", "jdoe3", "jdoe4", "jdoe5", "jdoe6", "jdoe7", "jdoe8", "jdoe9"}, "jdoe10">> }
+\* Naming, per directory flavour (DirectoryFlavor): the login attribute, the
+\* RDN attribute, whether the server itself refuses a login held anywhere,
+\* and whether the client searches for the login before an add.
+LoginAttr               == [active_directory |-> "sAMAccountName", openldap |-> "uid"]
+RdnAttr                 == [active_directory |-> "CN", openldap |-> "uid"]
+ServerRefusesTakenLogin == [active_directory |-> TRUE, openldap |-> FALSE]
+SearchesLoginFirst      == [active_directory |-> FALSE, openldap |-> TRUE]
 
 \* ---- The allocator --------------------------------------------------------
 Take(s, k) == IF Len(s) <= k THEN s ELSE SubSeq(s, 1, k)
@@ -72,23 +88,26 @@ Family  == [u \in Users |-> CASE u = "u1" -> "doe" [] u = "u2" -> "doe" [] u = "
 Display == [u \in Users |-> CASE u = "u1" -> "John Doe" [] u = "u2" -> "John Doe" [] u = "u3" -> "-" [] u = "u4" -> "Jane Smith"]
 OuOf    == [u \in Users |-> "o1"]
 HiddenSams == {"jdoe2"}
-HiddenDns  == {<<"o1", "Jane Smith">>}
+HiddenDns  == {<<"o1", "CN", "Jane Smith">>}
 
-VARIABLES sam,       \* user -> allocated sAMAccountName, or "" while not created
-          dn,        \* user -> allocated DN, or <<>> while not created
+VARIABLES kind,      \* the directory flavour: fixed for the behaviour
+          sam,       \* user -> allocated login name, or "" while not created
+          dn,        \* user -> allocated DN <<ou, rdn attribute, rdn value>>, or <<>> while not created
           refused,   \* user -> names the directory refused for this user (this run)
           attempts,  \* user -> create attempts so far
           gaveUp     \* users that hit MaxCreateAttempts
 
-vars == <<sam, dn, refused, attempts, gaveUp>>
+vars == <<kind, sam, dn, refused, attempts, gaveUp>>
 
 TypeOK ==
+    /\ kind \in DOMAIN RdnAttr
     /\ sam \in [Users -> STRING]
     /\ dn \in [Users -> Seq(STRING)]
     /\ attempts \in [Users -> 0..MaxCreateAttempts]
     /\ gaveUp \subseteq Users
 
 Init ==
+    /\ kind \in DOMAIN RdnAttr
     /\ sam = [u \in Users |-> ""]
     /\ dn = [u \in Users |-> <<>>]
     /\ refused = [u \in Users |-> {}]
@@ -99,20 +118,28 @@ Created == {u \in Users : sam[u] # ""}
 ManagedSams == {sam[u] : u \in Created}
 ManagedDns == {dn[u] : u \in Created}
 
-\* allocate_dn: the display name as CN unless that DN is already taken by a
-\* managed account or this user has had a create refused.
+\* allocate_dn: an RDN that is the login is unique with it. Otherwise the
+\* display name, unless that DN is already taken by a managed account or this
+\* user has had a create refused.
 AllocDn(u, s) ==
-    IF <<OuOf[u], Display[u]>> \notin ManagedDns /\ refused[u] = {}
-    THEN <<OuOf[u], Display[u]>>
-    ELSE <<OuOf[u], Display[u] \o " (" \o s \o ")">>
+    IF RdnAttr[kind] = LoginAttr[kind] THEN <<OuOf[u], RdnAttr[kind], s>>
+    ELSE IF <<OuOf[u], RdnAttr[kind], Display[u]>> \notin ManagedDns /\ refused[u] = {}
+    THEN <<OuOf[u], RdnAttr[kind], Display[u]>>
+    ELSE <<OuOf[u], RdnAttr[kind], Display[u] \o " (" \o s \o ")">>
+
+\* A login held by an account Chalk did not create is refused, by the server
+\* or by the client's search before the add.
+LoginRefused(s) ==
+    s \in HiddenSams /\ (ServerRefusesTakenLogin[kind] \/ SearchesLoginFirst[kind])
 
 TryCreate(u) ==
     /\ u \notin Created \cup gaveUp
+    /\ UNCHANGED kind
     /\ LET s == Allocate(Given[u], Family[u], ManagedSams \cup refused[u])
            d == AllocDn(u, s)
        IN /\ attempts' = [attempts EXCEPT ![u] = attempts[u] + 1]
-          /\ IF s \in HiddenSams \/ d \in HiddenDns \/ d \in ManagedDns
-             THEN \* entryAlreadyExists: remember the refusal and retry
+          /\ IF LoginRefused(s) \/ d \in HiddenDns \/ d \in ManagedDns
+             THEN \* taken: remember the refusal and retry
                   /\ refused' = [refused EXCEPT ![u] = refused[u] \cup {s}]
                   /\ gaveUp' = IF attempts[u] + 1 >= MaxCreateAttempts
                                THEN gaveUp \cup {u} ELSE gaveUp

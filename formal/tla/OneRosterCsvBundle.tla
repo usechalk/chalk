@@ -23,6 +23,11 @@
 (* read); every standard vendor bundle -- bulk with blank metadata, or     *)
 (* delta -- imports; a delta file missing its metadata, or a manifest mode *)
 (* that is not a mode, fails the import instead of being half-read.        *)
+(* A file vouches for its collection as complete -- so that records it     *)
+(* does not list are marked tobedeleted (RosterAbsenceSweep) -- only when *)
+(* the manifest declares it bulk: never a delta, never a bundle without a *)
+(* manifest, never a stale file; Chalk's own export vouches for exactly   *)
+(* the files it wrote.                                                     *)
 (*                                                                         *)
 (* History: before the fix TLC found NoStaleRead violated -- export an     *)
 (* empty payload over an earlier export: the manifest listed no files, the *)
@@ -55,6 +60,10 @@ WrittenHeaderForm == "oneroster"
 \* The mode Chalk's writer gives a file it writes / one it does not.
 WrittenMode == "bulk"
 UnwrittenMode == "absent"
+\* Modes whose file holds its collection completely (reader::file_scope),
+\* and whether a bundle with no manifest does.
+CompleteModes == {"bulk"}
+NoManifestComplete == FALSE
 
 CONSTANTS Files      \* the subset of BundleFiles the model tracks
 
@@ -71,9 +80,11 @@ VARIABLES
     writer,     \* who wrote the bundle being read
     written,    \* the files that write produced
     result,     \* "pending", "ok" or "error"
-    readSet     \* files the read returned records from
+    readSet,    \* files the read returned records from
+    complete    \* files the read vouches for as their whole collection
 
-vars == <<content, form, blankMeta, hasManifest, manifest, writer, written, result, readSet>>
+vars == <<content, form, blankMeta, hasManifest, manifest, writer, written, result, readSet,
+          complete>>
 
 ManifestValues == [Files -> Modes \cup {"bogus"}]
 
@@ -86,6 +97,7 @@ TypeOK ==
     /\ written \subseteq Files
     /\ result \in {"pending", "ok", "error"}
     /\ readSet \subseteq Files
+    /\ complete \subseteq Files
 
 \* Any directory: stale files from earlier writes, any old manifest.
 Init ==
@@ -94,7 +106,7 @@ Init ==
     /\ blankMeta \in [Files -> BOOLEAN]
     /\ hasManifest \in BOOLEAN /\ manifest \in [Files -> Modes]
     /\ writer = "none" /\ written = {}
-    /\ result = "pending" /\ readSet = {}
+    /\ result = "pending" /\ readSet = {} /\ complete = {}
 
 \* write_oneroster_csv: a file per non-empty collection, then the manifest.
 ChalkWrite ==
@@ -107,7 +119,7 @@ ChalkWrite ==
         /\ manifest' = [f \in Files |-> IF f \in p THEN WrittenMode ELSE UnwrittenMode]
     /\ hasManifest' = TRUE
     /\ writer' = "chalk"
-    /\ UNCHANGED <<result, readSet>>
+    /\ UNCHANGED <<result, readSet, complete>>
 
 \* A vendor's standard bundle into an empty drop directory, with standard
 \* headers and a manifest naming every file it carries.
@@ -121,7 +133,7 @@ VendorWrite(kind, mode, blank) ==
         /\ manifest' = [f \in Files |-> IF f \in p THEN mode ELSE "absent"]
     /\ hasManifest' = TRUE
     /\ writer' = kind
-    /\ UNCHANGED <<result, readSet>>
+    /\ UNCHANGED <<result, readSet, complete>>
 
 \* The mode a file is read in, or "skip".
 FileMode(f) ==
@@ -131,6 +143,9 @@ FileMode(f) ==
 
 RowsConvert(f) == ~(FileMode(f) \in MetaRequiredModes /\ blankMeta[f])
 
+\* Whether a read file holds its whole collection.
+Complete(f) == IF hasManifest THEN manifest[f] \in CompleteModes ELSE NoManifestComplete
+
 \* read_oneroster_csv.
 Read ==
     /\ writer # "none" /\ result = "pending"
@@ -139,8 +154,9 @@ Read ==
            ok == /\ ~badMode
                  /\ \A f \in toRead : content[f] # "none"   \* listed but missing
                  /\ \A f \in toRead : form[f] \in HeaderForms /\ RowsConvert(f)
-       IN IF ok THEN result' = "ok" /\ readSet' = toRead
-                ELSE result' = "error" /\ readSet' = {}
+       IN IF ok THEN /\ result' = "ok" /\ readSet' = toRead
+                     /\ complete' = {f \in toRead : Complete(f)}
+                ELSE result' = "error" /\ readSet' = {} /\ complete' = {}
     /\ UNCHANGED <<content, form, blankMeta, hasManifest, manifest, writer, written>>
 
 Done == result # "pending" /\ UNCHANGED vars
@@ -176,6 +192,21 @@ StandardBundlesImport ==
 BrokenBundlesRefused ==
     writer = "vendorTypo" \/ (writer = "vendorDeltaNoMeta" /\ written # {}) =>
         result # "ok"
+
+\* Only a file its manifest declares bulk, freshly written, vouches for its
+\* whole collection: a delta, a stale file, or a bundle with no manifest
+\* never marks a record absent.
+OnlyDeclaredBulkIsComplete ==
+    \A f \in complete :
+        /\ hasManifest /\ manifest[f] = "bulk"
+        /\ f \in readSet /\ content[f] = "fresh"
+
+\* Chalk's export re-imports complete for exactly the files it wrote; an
+\* empty collection is written `absent`, so it never wipes the other side.
+ChalkExportVouchesForWhatItWrote ==
+    writer = "chalk" /\ result = "ok" => complete = written
+
+DeltaNeverComplete == writer = "vendorDelta" => complete = {}
 
 ReadHappens == <>(result # "pending")
 =============================================================================

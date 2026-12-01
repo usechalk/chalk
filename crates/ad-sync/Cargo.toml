@@ -1,6 +1,6 @@
 [package]
 name = "chalk-ad-sync"
-version = "1.47.0"
+version = "1.48.0"
 edition = "2021"
 
 [dependencies]
@@ -15,6 +15,8 @@ uuid = { workspace = true }
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 sha2 = { workspace = true }
+sha1 = { workspace = true }
+base64 = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]

@@ -10,12 +10,22 @@
 (* username_base against); the candidates are the bare base, then base2,  *)
 (* base3, ... compared case-insensitively.                                 *)
 (*                                                                         *)
+(* A person whose last create was a conflict (GoogleUserSync) already      *)
+(* holds a stored address: UsernameAllocator::allocate_for lets it go for  *)
+(* them, so the retry plans the same address again (or a lower one that   *)
+(* came free, or a new base after a name change) and is never moved past  *)
+(* the address Google holds, to jdoe2@, by its own reservation. Once let   *)
+(* go it stays free for the rest of the run, unless another stored user   *)
+(* still holds it too (alsoHeld: Chalk has since adopted that account for *)
+(* someone else), when it stays taken.                                     *)
+(*                                                                         *)
 (* Abstractions: an address is <<base, suffix>> (suffix 1 = no number);    *)
 (* "case" stands for any capitalisation of the same address. Cross-run    *)
 (* uniqueness is GoogleUserSync's single-live-run guard, not this model.   *)
 (* Properties: allocations are unique and never collide with an existing  *)
-(* address; each is the least free candidate (so allocation is            *)
-(* deterministic); everyone is eventually allocated.                       *)
+(* address other than one a retrying person let go; each is the least     *)
+(* free candidate (so allocation is deterministic); a retry is never      *)
+(* moved past its own address; everyone is eventually allocated.          *)
 (***************************************************************************)
 \* @covers crates/google-sync/src/username.rs
 \* @covers crates/google-sync/src/sync.rs
@@ -49,14 +59,21 @@ Bases == {e[3] : e \in BaseExamples}
 Suffixes == {1} \cup (FirstCollisionSuffix..MaxSuffix)
 Cases == {"lower", "mixed"}
 Addr(b, n) == <<b, n>>
+\* No stored address: the person has never had a create planned.
+NoAddr == <<"", 0>>
 
-VARIABLES nameOf, existing, next, allocated
-vars == <<nameOf, existing, next, allocated>>
+VARIABLES nameOf, existing, own, alsoHeld, next, allocated
+vars == <<nameOf, existing, own, alsoHeld, next, allocated>>
 
-\* An address is taken if it, in any capitalisation, already exists or was
-\* already handed out in this run.
-Taken(a) == (\E c \in Cases : <<a[1], a[2], c>> \in existing)
-            \/ (\E p \in DOMAIN allocated : allocated[p] = a)
+\* Stored addresses let go so far: those of the people allocated up to and
+\* including person p that no other stored user also holds.
+Released(p) == ({own[q] : q \in 1..p} \ {NoAddr}) \ alsoHeld
+
+\* An address is taken for person p if it, in any capitalisation, already
+\* exists and has not been let go, or was already handed out in this run.
+TakenFor(p, a) == (\E c \in Cases : <<a[1], a[2], c>> \in existing /\ a \notin Released(p))
+                  \/ (\E q \in DOMAIN allocated : allocated[q] = a)
+Taken(a) == TakenFor(next, a)
 
 \* The candidate order: bare base, then increasing numbers.
 Before(n, m) == (n = 1 /\ m # 1) \/ (n # 1 /\ m # 1 /\ n < m)
@@ -72,6 +89,10 @@ Init ==
     \* to the colliding bases so the model stays small.
     /\ existing \in SUBSET ({<<"jdoe", n, c>> : n \in {1, FirstCollisionSuffix}, c \in Cases}
                             \cup {<<FallbackBase, 1, c>> : c \in Cases})
+    \* Some people retry a conflict: each holds a distinct stored address.
+    /\ own \in [People -> {NoAddr} \cup {<<e[1], e[2]>> : e \in existing}]
+    /\ \A p, q \in People : p # q /\ own[p] # NoAddr => own[p] # own[q]
+    /\ alsoHeld \in SUBSET ({own[p] : p \in People} \ {NoAddr})
     /\ next = 1
     /\ allocated = [p \in {} |-> <<>>]
 
@@ -83,13 +104,14 @@ Allocate ==
           /\ allocated' = [q \in DOMAIN allocated \cup {p} |->
                               IF q = p THEN Addr(b, LeastFree(b)) ELSE allocated[q]]
     /\ next' = next + 1
-    /\ UNCHANGED <<nameOf, existing>>
+    /\ UNCHANGED <<nameOf, existing, own, alsoHeld>>
 
 Next == Allocate
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 TypeOK ==
     /\ nameOf \in [People -> BaseExamples]
+    /\ own \in [People -> {NoAddr} \cup (Bases \X Suffixes)]
     /\ next \in 1..(NumPeople + 1)
     /\ DOMAIN allocated \subseteq People
     /\ \A p \in DOMAIN allocated : allocated[p][1] \in Bases /\ allocated[p][2] \in Suffixes
@@ -98,23 +120,39 @@ TypeOK ==
 Unique ==
     \A p, q \in DOMAIN allocated : p # q => allocated[p] # allocated[q]
 
-\* Nobody is handed an address that already existed.
+\* Nobody is handed an address that already existed, unless the person it
+\* was stored for (them, or someone before them) let it go.
 AvoidsExisting ==
     \A p \in DOMAIN allocated, c \in Cases :
-        <<allocated[p][1], allocated[p][2], c>> \notin existing
+        <<allocated[p][1], allocated[p][2], c>> \in existing => allocated[p] \in Released(p)
+
+\* An address another stored user holds is never handed out, even to the
+\* person whose conflict reserved it too.
+NeverTakesAnotherHoldersAddress ==
+    \A p \in DOMAIN allocated : allocated[p] \notin alsoHeld
 
 \* Each address uses the person's own base.
 UsesOwnBase ==
     \A p \in DOMAIN allocated : allocated[p][1] = nameOf[p][3]
 
 \* Determinism: every lower candidate for that base was taken when it was
-\* chosen (by an existing address or an earlier person in the run).
+\* chosen (by an existing address not let go, or another person).
 LeastCandidate ==
     \A p \in DOMAIN allocated :
         \A m \in Suffixes :
             Before(m, allocated[p][2]) =>
-                \/ \E c \in Cases : <<allocated[p][1], m, c>> \in existing
+                \/ \E c \in Cases : /\ <<allocated[p][1], m, c>> \in existing
+                                    /\ Addr(allocated[p][1], m) \notin Released(p)
                 \/ \E q \in DOMAIN allocated : q # p /\ allocated[q] = Addr(allocated[p][1], m)
+
+\* A retry with the same base is never moved past its own stored address
+\* (jdoe@ to jdoe2@): the address Google holds is retried, and recorded as
+\* a conflict again if it is still held. (An address another stored user
+\* also holds is Chalk's for them, and avoided like any other.)
+RetryKeepsItsAddress ==
+    \A p \in DOMAIN allocated :
+        (own[p] # NoAddr /\ own[p] \notin alsoHeld /\ own[p][1] = nameOf[p][3])
+            => ~Before(own[p][2], allocated[p][2])
 
 EveryoneAllocated == <>(DOMAIN allocated = People)
 =============================================================================

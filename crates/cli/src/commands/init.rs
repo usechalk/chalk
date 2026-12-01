@@ -224,6 +224,7 @@ fn fresh_config(
         agent: Default::default(),
         marketplace: Default::default(),
         helpdesk: Default::default(),
+        oneroster_api: Default::default(),
         mail: None,
         sso_partners: Vec::new(),
         webhooks: Vec::new(),

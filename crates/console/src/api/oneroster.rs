@@ -11,47 +11,75 @@
 //! `"prev"`, `"first"`, `"last"`). Defaults: `limit=100`, `offset=0`. Clever
 //! / ClassLink and most third-party importers paginate by default; without
 //! these headers they would silently re-ingest the full collection per page.
+//!
+//! ## Wire format
+//!
+//! By default every entity is written in the OneRoster 1.1 JSON binding:
+//! references as GUIDRef objects (`{"href", "sourcedId", "type"}`, the href
+//! being the URL that reads the referenced entity) and booleans as the
+//! strings `"true"`/`"false"`; with `chalk.public_url` set, hrefs and the
+//! Link header's URLs are absolute under it. `[oneroster_api] legacy_format
+//! = true` serves what Chalk served up to 1.47 instead, byte for byte:
+//! bare-id references, JSON booleans and root-relative Link URLs. Filters
+//! and sorts read the standard shape either way
+//! (formal/tla/OneRosterApiQuery.tla, QueryFormat), so a query selects the
+//! same rows whichever format answers it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::{
-    extract::{OriginalUri, Path, Query, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
+    extract::{FromRequestParts, OriginalUri, Path, Query, State},
+    http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, MethodRouter},
     Extension, Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use chalk_core::error::ChalkError;
+use chalk_core::models::common::wire::{self, Entity, Format};
 use chalk_core::models::sync::UserFilter;
 use chalk_core::models::token_scope::{OneRosterResource, TokenScope};
 use chalk_core::models::user::User;
 
+use crate::api::oneroster_query as query;
 use crate::auth::ScopeContext;
 use crate::AppState;
 
-/// Build the OneRoster API sub-router.
+/// Build the OneRoster API sub-router: a list and a single read per kind,
+/// at the collection its GUIDRef hrefs point into.
 ///
 /// All routes are mounted under `/api/oneroster/v1p1` by the parent router.
 pub fn oneroster_router() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/orgs", get(list_orgs))
-        .route("/orgs/{id}", get(get_org))
-        .route("/academicSessions", get(list_academic_sessions))
-        .route("/academicSessions/{id}", get(get_academic_session))
-        .route("/users", get(list_users))
-        .route("/users/{id}", get(get_user))
-        .route("/courses", get(list_courses))
-        .route("/courses/{id}", get(get_course))
-        .route("/classes", get(list_classes))
-        .route("/classes/{id}", get(get_class))
-        .route("/enrollments", get(list_enrollments))
-        .route("/enrollments/{id}", get(get_enrollment))
-        .route("/demographics", get(list_demographics))
-        .route("/demographics/{id}", get(get_demographics))
+    type Get = MethodRouter<Arc<AppState>>;
+    let routes: [(wire::Kind, Get, Get); 7] = [
+        (wire::ORG, get(list_orgs), get(get_org)),
+        (
+            wire::ACADEMIC_SESSION,
+            get(list_academic_sessions),
+            get(get_academic_session),
+        ),
+        (wire::USER, get(list_users), get(get_user)),
+        (wire::COURSE, get(list_courses), get(get_course)),
+        (wire::CLASS, get(list_classes), get(get_class)),
+        (wire::ENROLLMENT, get(list_enrollments), get(get_enrollment)),
+        (
+            wire::DEMOGRAPHICS,
+            get(list_demographics),
+            get(get_demographics),
+        ),
+    ];
+    routes
+        .into_iter()
+        .fold(Router::new(), |router, (kind, list, single)| {
+            let path = format!("/{}", kind.collection);
+            router
+                .route(&format!("{path}/{{id}}"), single)
+                .route(&path, list)
+        })
 }
 
 /// OneRoster 1.1 spec defaults — limit defaults to 100 with no documented
@@ -120,6 +148,118 @@ fn envelope(key: &str, value: Value) -> Value {
     json!({ key: value })
 }
 
+/// How this request's rows go on the wire: the configured format, and the
+/// URLs the response links to.
+struct Wire {
+    format: Format,
+    /// What every GUIDRef `href` starts with: `chalk.public_url` (when set)
+    /// plus the path this API is mounted at, so `{api_base}/orgs/s1` reads
+    /// org s1. Without a public URL it is the mount path alone,
+    /// root-relative like the Link header's URLs.
+    api_base: String,
+    /// What the Link header's URLs start with: see [`link_base`].
+    link_base: String,
+}
+
+/// Where the Link header's URLs start, given the path the client called
+/// (OneRosterApiQuery `LinkBase`). The standard format puts the hrefs'
+/// public base in front, so once `chalk.public_url` is set every URL a
+/// response carries is absolute, as in the OneRoster 1.1 examples. The
+/// legacy format sends the bare path, exactly as 1.47 did.
+fn link_base(format: Format, public: &str, path: &str) -> String {
+    match format {
+        Format::Standard => format!("{public}{path}"),
+        Format::Legacy => path.to_string(),
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for Wire {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        // This router is nested under /api/oneroster/v1p1 and sees the path
+        // with that prefix stripped; `OriginalUri` is what the client called.
+        // (Links built from the stripped path were all 404s.) The mount is
+        // the difference, so hrefs and Links agree on it wherever the router
+        // is nested.
+        let path = parts
+            .extensions
+            .get::<OriginalUri>()
+            .map_or(parts.uri.path(), |o| o.0.path())
+            .to_string();
+        let mount = path.strip_suffix(parts.uri.path()).unwrap_or_default();
+        let public = state.config.chalk.absolute_url_base().unwrap_or_default();
+        let format = state.config.oneroster_api.format();
+        Ok(Wire {
+            format,
+            api_base: format!("{public}{mount}"),
+            link_base: link_base(format, public, &path),
+        })
+    }
+}
+
+/// One row of a list response.
+struct Row {
+    /// The standard shape, which filters and sorts read whatever is served.
+    query: Value,
+    /// The legacy JSON when that is what is served; otherwise `query` is.
+    legacy: Option<Value>,
+}
+
+impl Row {
+    fn served(self) -> Value {
+        self.legacy.unwrap_or(self.query)
+    }
+}
+
+impl Wire {
+    /// `item` as this request serves it, redacted under `scope`.
+    fn value<E: Entity>(&self, item: &E, scope: Option<&TokenScope>) -> Value {
+        let mut value = wire::write(item, self.format, &self.api_base);
+        if let Some(s) = scope {
+            s.redact(&mut value);
+        }
+        value
+    }
+
+    /// The rows of a list response, each redacted under `scope` before any
+    /// filter sees it, so a filter cannot probe a redacted field.
+    fn rows<E: Entity>(&self, items: &[E], scope: Option<&TokenScope>) -> Vec<Row> {
+        items
+            .iter()
+            .map(|item| {
+                let served = self.value(item, scope);
+                match self.format {
+                    Format::Standard => Row {
+                        query: served,
+                        legacy: None,
+                    },
+                    Format::Legacy => {
+                        let mut query = served.clone();
+                        wire::standardize::<E>(&mut query, &self.api_base);
+                        Row {
+                            query,
+                            legacy: Some(served),
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// `200` with `{ "<kind>": { .. } }`.
+    fn single<E: Entity>(&self, item: &E, scope: Option<&TokenScope>) -> Response {
+        (
+            StatusCode::OK,
+            Json(envelope(E::KIND.name, self.value(item, scope))),
+        )
+            .into_response()
+    }
+}
+
 fn not_found(entity_type: &str, id: &str) -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
@@ -137,7 +277,7 @@ fn pagination_headers(
     total: usize,
     limit: usize,
     offset: usize,
-    uri: &Uri,
+    base: &str,
     kept: &[(&str, &str)],
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -146,14 +286,13 @@ fn pagination_headers(
         HeaderValue::from_str(&total.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
 
-    // `uri` must be the request's *original* URI: this router is nested
-    // under /api/oneroster/v1p1, and a plain `Uri` extractor sees the path
-    // with that prefix stripped, so every Link pointed at `/orgs?...`, a URL
-    // that does not exist.
+    // `base` must start with the request's *original* path (`link_base`): this
+    // router is nested under /api/oneroster/v1p1, and a plain `Uri`
+    // extractor sees the path with that prefix stripped, so every Link
+    // pointed at `/orgs?...`, a URL that does not exist.
     // Construct Link header relative to the path the client called. We
     // preserve their `?limit` if explicit; otherwise emit the default so
     // a client following Link headers gets stable URIs.
-    let base = uri.path();
     let mut links: Vec<String> = Vec::with_capacity(4);
     let push = |links: &mut Vec<String>, off: usize, rel: &str| {
         let (limit, off) = (limit.to_string(), off.to_string());
@@ -186,25 +325,25 @@ fn pagination_headers(
     headers
 }
 
-/// Slice a fully-materialized list by `(limit, offset)` and assemble the
-/// paginated OneRoster response: `(StatusCode, Headers, Json envelope)`.
-fn paginated<T: serde::Serialize>(
-    key: &'static str,
-    items: Vec<T>,
+/// Filter, sort and slice a fully-materialized list by `(limit, offset)` and
+/// assemble the paginated OneRoster response: `(StatusCode, Headers, Json
+/// envelope)`. `scope` redacts each row (the PII-bearing collections pass
+/// it; the rest pass `None`).
+fn paginated<E: Entity>(
+    items: &[E],
+    scope: Option<&TokenScope>,
     pagination: &Pagination,
-    uri: &Uri,
+    wire: &Wire,
 ) -> Response {
-    // Everything below works on the serialized camelCase shapes — the JSON
-    // the client will actually see is the JSON the filter runs against.
-    let mut values: Vec<Value> = items
-        .iter()
-        .filter_map(|i| serde_json::to_value(i).ok())
-        .collect();
-    crate::api::oneroster_query::sort_items(&mut values, DEFAULT_ORDER, false);
+    // Filters and sorts read the standard camelCase shape (`Row::query`),
+    // whatever format is served: `school='s1'`, `school.sourcedId='s1'` and
+    // `enabledUser='true'` mean the same under `legacy_format`.
+    let mut rows = wire.rows(items, scope);
+    query::sort_items(&mut rows, DEFAULT_ORDER, false, |r| &r.query);
 
     if let Some(raw) = pagination.filter.as_deref() {
-        match crate::api::oneroster_query::parse_filter(raw) {
-            Ok(filter) => values.retain(|v| crate::api::oneroster_query::matches(v, &filter)),
+        match query::parse_filter(raw) {
+            Ok(filter) => rows.retain(|r| query::matches(&r.query, &filter)),
             Err(reason) => {
                 // A refusal, not an empty page: an integrator typo'ing a
                 // filter must hear about it rather than sync zero rows.
@@ -221,23 +360,34 @@ fn paginated<T: serde::Serialize>(
             .order_by
             .as_deref()
             .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
-        crate::api::oneroster_query::sort_items(&mut values, sort, descending);
+        query::sort_items(&mut rows, sort, descending, |r| &r.query);
     }
 
     let (limit, offset) = pagination.resolved();
-    let total = values.len();
-    let mut page: Vec<Value> = values.into_iter().skip(offset).take(limit).collect();
+    let total = rows.len();
+    let mut page: Vec<Value> = rows
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(Row::served)
+        .collect();
     if let Some(raw) = pagination.fields.as_deref() {
-        let fields = crate::api::oneroster_query::parse_fields(raw);
+        let fields = query::parse_fields(raw);
         for item in &mut page {
-            crate::api::oneroster_query::select_fields(item, &fields);
+            query::select_fields(item, &fields);
         }
     }
-    let headers = pagination_headers(total, limit, offset, uri, &pagination.kept_params());
+    let headers = pagination_headers(
+        total,
+        limit,
+        offset,
+        &wire.link_base,
+        &pagination.kept_params(),
+    );
     (
         StatusCode::OK,
         headers,
-        Json(envelope(key, Value::Array(page))),
+        Json(envelope(E::KIND.collection, Value::Array(page))),
     )
         .into_response()
 }
@@ -277,21 +427,6 @@ fn server_error(e: impl std::fmt::Display) -> Response {
 /// `true` if the scope (when present) denies this resource.
 fn resource_denied(scope: &Option<TokenScope>, resource: OneRosterResource) -> bool {
     scope.as_ref().is_some_and(|s| !s.allows_resource(resource))
-}
-
-/// Serialize each item to JSON, applying field redaction when a scope is
-/// present. Used for the PII-bearing `users`/`demographics` collections.
-fn to_values_redacted<T: serde::Serialize>(items: &[T], scope: Option<&TokenScope>) -> Vec<Value> {
-    items
-        .iter()
-        .map(|item| {
-            let mut v = serde_json::to_value(item).unwrap_or(Value::Null);
-            if let Some(s) = scope {
-                s.redact(&mut v);
-            }
-            v
-        })
-        .collect()
 }
 
 /// Build the in-scope class id set plus a `user -> enrolled class ids` map.
@@ -368,7 +503,7 @@ async fn list_orgs(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Orgs) {
@@ -385,13 +520,14 @@ async fn list_orgs(
             .collect(),
         _ => orgs,
     };
-    paginated("orgs", orgs, &pg, &uri).into_response()
+    paginated(&orgs, None, &pg, &wire)
 }
 
 async fn get_org(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Orgs) {
@@ -403,13 +539,12 @@ async fn get_org(
             // the existence of orgs it can't see.
             if let Some(s) = &scope {
                 if s.restricts_rows() && !s.org_in_scope(&org.sourced_id) {
-                    return not_found("org", &id).into_response();
+                    return not_found(wire::ORG.name, &id).into_response();
                 }
             }
-            let value = serde_json::to_value(&org).unwrap_or(Value::Null);
-            (StatusCode::OK, Json(envelope("org", value))).into_response()
+            wire.single(&org, None)
         }
-        Ok(None) => not_found("org", &id).into_response(),
+        Ok(None) => not_found(wire::ORG.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -420,14 +555,14 @@ async fn list_academic_sessions(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::AcademicSessions) {
         return forbidden("academicSessions");
     }
     match state.repo.list_academic_sessions().await {
-        Ok(sessions) => paginated("academicSessions", sessions, &pg, &uri).into_response(),
+        Ok(sessions) => paginated(&sessions, None, &pg, &wire),
         Err(e) => server_error(e),
     }
 }
@@ -436,17 +571,15 @@ async fn get_academic_session(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::AcademicSessions) {
         return forbidden("academicSessions");
     }
     match state.repo.get_academic_session(&id).await {
-        Ok(Some(session)) => {
-            let value = serde_json::to_value(&session).unwrap_or(Value::Null);
-            (StatusCode::OK, Json(envelope("academicSession", value))).into_response()
-        }
-        Ok(None) => not_found("academicSession", &id).into_response(),
+        Ok(Some(session)) => wire.single(&session, None),
+        Ok(None) => not_found(wire::ACADEMIC_SESSION.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -457,7 +590,7 @@ async fn list_users(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Users) {
@@ -474,14 +607,14 @@ async fn list_users(
         },
         None => users,
     };
-    let values = to_values_redacted(&users, scope.as_ref());
-    paginated("users", values, &pg, &uri).into_response()
+    paginated(&users, scope.as_ref(), &pg, &wire)
 }
 
 async fn get_user(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Users) {
@@ -492,17 +625,13 @@ async fn get_user(
             if let Some(s) = &scope {
                 match user_is_in_scope(&state, s, &user).await {
                     Ok(true) => {}
-                    Ok(false) => return not_found("user", &id).into_response(),
+                    Ok(false) => return not_found(wire::USER.name, &id).into_response(),
                     Err(e) => return server_error(e),
                 }
             }
-            let mut value = serde_json::to_value(&user).unwrap_or(Value::Null);
-            if let Some(s) = &scope {
-                s.redact(&mut value);
-            }
-            (StatusCode::OK, Json(envelope("user", value))).into_response()
+            wire.single(&user, scope.as_ref())
         }
-        Ok(None) => not_found("user", &id).into_response(),
+        Ok(None) => not_found(wire::USER.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -516,14 +645,14 @@ async fn list_courses(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Courses) {
         return forbidden("courses");
     }
     match state.repo.list_courses().await {
-        Ok(courses) => paginated("courses", courses, &pg, &uri).into_response(),
+        Ok(courses) => paginated(&courses, None, &pg, &wire),
         Err(e) => server_error(e),
     }
 }
@@ -532,17 +661,15 @@ async fn get_course(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Courses) {
         return forbidden("courses");
     }
     match state.repo.get_course(&id).await {
-        Ok(Some(course)) => {
-            let value = serde_json::to_value(&course).unwrap_or(Value::Null);
-            (StatusCode::OK, Json(envelope("course", value))).into_response()
-        }
-        Ok(None) => not_found("course", &id).into_response(),
+        Ok(Some(course)) => wire.single(&course, None),
+        Ok(None) => not_found(wire::COURSE.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -553,7 +680,7 @@ async fn list_classes(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Classes) {
@@ -570,13 +697,14 @@ async fn list_classes(
             .collect(),
         _ => classes,
     };
-    paginated("classes", classes, &pg, &uri).into_response()
+    paginated(&classes, None, &pg, &wire)
 }
 
 async fn get_class(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Classes) {
@@ -586,13 +714,12 @@ async fn get_class(
         Ok(Some(class)) => {
             if let Some(s) = &scope {
                 if s.restricts_rows() && !s.class_in_scope(&class) {
-                    return not_found("class", &id).into_response();
+                    return not_found(wire::CLASS.name, &id).into_response();
                 }
             }
-            let value = serde_json::to_value(&class).unwrap_or(Value::Null);
-            (StatusCode::OK, Json(envelope("class", value))).into_response()
+            wire.single(&class, None)
         }
-        Ok(None) => not_found("class", &id).into_response(),
+        Ok(None) => not_found(wire::CLASS.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -603,7 +730,7 @@ async fn list_enrollments(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Enrollments) {
@@ -630,13 +757,14 @@ async fn list_enrollments(
         }
         _ => enrollments,
     };
-    paginated("enrollments", enrollments, &pg, &uri).into_response()
+    paginated(&enrollments, None, &pg, &wire)
 }
 
 async fn get_enrollment(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Enrollments) {
@@ -652,14 +780,13 @@ async fn get_enrollment(
                     };
                     if !(s.org_in_scope(&enrollment.school) && in_scope.contains(&enrollment.class))
                     {
-                        return not_found("enrollment", &id).into_response();
+                        return not_found(wire::ENROLLMENT.name, &id).into_response();
                     }
                 }
             }
-            let value = serde_json::to_value(&enrollment).unwrap_or(Value::Null);
-            (StatusCode::OK, Json(envelope("enrollment", value))).into_response()
+            wire.single(&enrollment, None)
         }
-        Ok(None) => not_found("enrollment", &id).into_response(),
+        Ok(None) => not_found(wire::ENROLLMENT.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -674,7 +801,7 @@ async fn list_demographics(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    OriginalUri(uri): OriginalUri,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Demographics) {
@@ -701,14 +828,14 @@ async fn list_demographics(
         }
         _ => demographics,
     };
-    let values = to_values_redacted(&demographics, scope.as_ref());
-    paginated("demographics", values, &pg, &uri).into_response()
+    paginated(&demographics, scope.as_ref(), &pg, &wire)
 }
 
 async fn get_demographics(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Path(id): Path<String>,
+    wire: Wire,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Demographics) {
@@ -722,22 +849,20 @@ async fn get_demographics(
                     match state.repo.get_user(&demo.sourced_id).await {
                         Ok(Some(user)) => match user_is_in_scope(&state, s, &user).await {
                             Ok(true) => {}
-                            Ok(false) => return not_found("demographics", &id).into_response(),
+                            Ok(false) => {
+                                return not_found(wire::DEMOGRAPHICS.name, &id).into_response()
+                            }
                             Err(e) => return server_error(e),
                         },
                         // No matching user -> can't prove it's in scope -> hide.
-                        Ok(None) => return not_found("demographics", &id).into_response(),
+                        Ok(None) => return not_found(wire::DEMOGRAPHICS.name, &id).into_response(),
                         Err(e) => return server_error(e),
                     }
                 }
             }
-            let mut value = serde_json::to_value(&demo).unwrap_or(Value::Null);
-            if let Some(s) = &scope {
-                s.redact(&mut value);
-            }
-            (StatusCode::OK, Json(envelope("demographics", value))).into_response()
+            wire.single(&demo, scope.as_ref())
         }
-        Ok(None) => not_found("demographics", &id).into_response(),
+        Ok(None) => not_found(wire::DEMOGRAPHICS.name, &id).into_response(),
         Err(e) => server_error(e),
     }
 }
@@ -750,6 +875,13 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_state() -> Arc<AppState> {
+        state_with(|_| {}).await
+    }
+
+    /// A test state whose config `configure` adjusts first.
+    async fn state_with(
+        configure: impl FnOnce(&mut chalk_core::config::ChalkConfig),
+    ) -> Arc<AppState> {
         let pool = chalk_core::db::DatabasePool::new_sqlite_memory()
             .await
             .unwrap();
@@ -762,9 +894,14 @@ mod tests {
                 unreachable!("test setup uses sqlite memory")
             }
         };
-        let config = chalk_core::config::ChalkConfig::generate_default();
+        let mut config = chalk_core::config::ChalkConfig::generate_default();
+        configure(&mut config);
         let repo: Arc<dyn chalk_core::db::repository::ChalkRepository> = Arc::new(repo);
         Arc::new(AppState::new(repo, config))
+    }
+
+    fn in_format(format: Format) -> impl FnOnce(&mut chalk_core::config::ChalkConfig) {
+        move |c| c.oneroster_api.legacy_format = format == Format::Legacy
     }
 
     async fn get_json(response: axum::http::Response<Body>) -> Value {
@@ -1114,7 +1251,7 @@ mod tests {
         let json = get_json(resp).await;
         let enrs = json["enrollments"].as_array().unwrap();
         assert_eq!(enrs.len(), 1);
-        assert_eq!(enrs[0]["class"], "c-math");
+        assert_eq!(enrs[0]["class"]["sourcedId"], "c-math");
     }
 
     #[tokio::test]
@@ -1814,6 +1951,642 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    // -- Wire format --
+
+    /// One of each kind with every reference and boolean set: a district and
+    /// its school, a school year and its term, a course, a class, a parent
+    /// and a student, the student's enrollment and demographics.
+    async fn seed_every_reference(state: &Arc<AppState>) {
+        use chalk_core::models::academic_session::AcademicSession;
+        use chalk_core::models::class::Class;
+        use chalk_core::models::common::{
+            ClassType, EnrollmentRole, OrgType, RoleType, SessionType, Sex, Status,
+        };
+        use chalk_core::models::course::Course;
+        use chalk_core::models::demographics::Demographics;
+        use chalk_core::models::enrollment::Enrollment;
+        use chalk_core::models::org::Org;
+        use chrono::{NaiveDate, TimeZone, Utc};
+
+        let now = Utc.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
+        let day = |m, d| NaiveDate::from_ymd_opt(2025, m, d).unwrap();
+        let repo = &state.repo;
+        for (id, org_type, parent) in [
+            ("d1", OrgType::District, None),
+            ("s1", OrgType::School, Some("d1")),
+        ] {
+            let org = Org {
+                sourced_id: id.into(),
+                status: Status::Active,
+                date_last_modified: now,
+                metadata: None,
+                name: format!("Org {id}"),
+                org_type,
+                identifier: Some(id.to_uppercase()),
+                parent: parent.map(str::to_string),
+                children: vec![],
+            };
+            repo.upsert_org(&org).await.unwrap();
+        }
+        for (id, parent) in [("y1", None), ("t1", Some("y1"))] {
+            let session = AcademicSession {
+                sourced_id: id.into(),
+                status: Status::Active,
+                date_last_modified: now,
+                metadata: None,
+                title: format!("Session {id}"),
+                start_date: day(8, 1),
+                end_date: day(12, 20),
+                session_type: SessionType::Term,
+                parent: parent.map(str::to_string),
+                school_year: "2025".into(),
+                children: vec![],
+            };
+            repo.upsert_academic_session(&session).await.unwrap();
+        }
+        repo.upsert_course(&Course {
+            sourced_id: "k1".into(),
+            status: Status::Active,
+            date_last_modified: now,
+            metadata: None,
+            title: "Algebra".into(),
+            school_year: Some("y1".into()),
+            course_code: Some("ALG".into()),
+            grades: vec!["09".into()],
+            subjects: vec!["Mathematics".into()],
+            org: "s1".into(),
+        })
+        .await
+        .unwrap();
+        repo.upsert_class(&Class {
+            sourced_id: "c1".into(),
+            status: Status::Active,
+            date_last_modified: now,
+            metadata: None,
+            title: "Algebra P1".into(),
+            class_code: Some("ALG-1".into()),
+            class_type: ClassType::Scheduled,
+            location: Some("101".into()),
+            grades: vec!["09".into()],
+            subjects: vec!["Mathematics".into()],
+            course: "k1".into(),
+            school: "s1".into(),
+            terms: vec!["t1".into()],
+            periods: vec!["1".into()],
+        })
+        .await
+        .unwrap();
+        for (id, role, enabled, agents) in [
+            ("p1", RoleType::Parent, false, vec![]),
+            ("u1", RoleType::Student, true, vec!["p1".to_string()]),
+        ] {
+            let user = User {
+                sourced_id: id.into(),
+                status: Status::Active,
+                date_last_modified: now,
+                metadata: None,
+                username: id.into(),
+                user_ids: vec![],
+                enabled_user: enabled,
+                given_name: "G".into(),
+                family_name: "F".into(),
+                middle_name: None,
+                role,
+                identifier: Some(format!("{id}-ident")),
+                email: Some(format!("{id}@example.com")),
+                sms: None,
+                phone: None,
+                agents,
+                orgs: vec!["s1".into()],
+                grades: vec!["09".into()],
+            };
+            repo.upsert_user(&user).await.unwrap();
+        }
+        repo.upsert_enrollment(&Enrollment {
+            sourced_id: "e1".into(),
+            status: Status::Active,
+            date_last_modified: now,
+            metadata: None,
+            user: "u1".into(),
+            class: "c1".into(),
+            school: "s1".into(),
+            role: EnrollmentRole::Student,
+            primary: Some(true),
+            begin_date: Some(day(8, 1)),
+            end_date: None,
+        })
+        .await
+        .unwrap();
+        repo.upsert_demographics(&Demographics {
+            sourced_id: "u1".into(),
+            status: Status::Active,
+            date_last_modified: now,
+            metadata: None,
+            birth_date: Some(NaiveDate::from_ymd_opt(2010, 5, 1).unwrap()),
+            sex: Some(Sex::Female),
+            american_indian_or_alaska_native: Some(false),
+            asian: Some(true),
+            black_or_african_american: Some(false),
+            native_hawaiian_or_other_pacific_islander: Some(false),
+            white: Some(true),
+            demographic_race_two_or_more_races: Some(true),
+            hispanic_or_latino_ethnicity: Some(false),
+            country_of_birth_code: Some("US".into()),
+            state_of_birth_abbreviation: Some("IL".into()),
+            city_of_birth: None,
+            public_school_residence_status: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Every collection the API serves, as `(kind, items)`.
+    async fn every_collection(state: &Arc<AppState>) -> Vec<(wire::Kind, Vec<Value>)> {
+        let mut out = Vec::new();
+        for kind in wire::KINDS {
+            let uri = format!("/api/oneroster/v1p1/{}", kind.collection);
+            let response = get(api_router(state.clone()), &uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let json = get_json(response).await;
+            out.push((kind, json[kind.collection].as_array().unwrap().clone()));
+        }
+        out
+    }
+
+    /// The GUIDRefs a served value holds: itself, or each element of a list.
+    fn guid_refs(value: &Value) -> Vec<&Value> {
+        let is_ref = |v: &&Value| v.get("href").is_some() && v.get("sourcedId").is_some();
+        match value {
+            Value::Array(items) => items.iter().filter(is_ref).collect(),
+            v => Some(v).filter(is_ref).into_iter().collect(),
+        }
+    }
+
+    async fn body_text(response: axum::http::Response<Body>) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// OutputReadsBack, end to end: every collection served in the standard
+    /// format, parsed with the models' own readers, is exactly what the
+    /// repository holds -- and so is the legacy format.
+    #[tokio::test]
+    async fn served_output_reads_back_as_the_stored_records() {
+        use chalk_core::models::{
+            academic_session::AcademicSession, class::Class, course::Course,
+            demographics::Demographics, enrollment::Enrollment, org::Org,
+        };
+        use serde::de::DeserializeOwned;
+
+        async fn check<E: Entity + DeserializeOwned + PartialEq + std::fmt::Debug>(
+            state: &Arc<AppState>,
+            mut stored: Vec<E>,
+        ) {
+            let id = |e: &E| serde_json::to_value(e).unwrap()["sourcedId"].to_string();
+            stored.sort_by_key(id);
+            assert!(!stored.is_empty(), "{}: nothing seeded", E::KIND.name);
+            let uri = format!("/api/oneroster/v1p1/{}", E::KIND.collection);
+            let json = get_json(get(api_router(state.clone()), &uri).await).await;
+            let served: Vec<E> = serde_json::from_value(json[E::KIND.collection].clone())
+                .unwrap_or_else(|e| panic!("{uri} does not read back: {e}\n{json}"));
+            assert_eq!(served, stored, "{uri}");
+            // And each single read.
+            for item in &stored {
+                let uri = format!(
+                    "{uri}/{}",
+                    serde_json::to_value(item).unwrap()["sourcedId"]
+                        .as_str()
+                        .unwrap()
+                );
+                let json = get_json(get(api_router(state.clone()), &uri).await).await;
+                let one: E = serde_json::from_value(json[E::KIND.name].clone()).unwrap();
+                assert_eq!(&one, item, "{uri}");
+            }
+        }
+
+        for format in Format::ALL {
+            let state = state_with(in_format(format)).await;
+            seed_every_reference(&state).await;
+            let repo = &state.repo;
+            check::<Org>(&state, repo.list_orgs().await.unwrap()).await;
+            check::<AcademicSession>(&state, repo.list_academic_sessions().await.unwrap()).await;
+            check::<Course>(&state, repo.list_courses().await.unwrap()).await;
+            check::<Class>(&state, repo.list_classes().await.unwrap()).await;
+            let users = repo.list_users(&UserFilter::default()).await.unwrap();
+            check::<User>(&state, users).await;
+            check::<Enrollment>(&state, repo.list_enrollments().await.unwrap()).await;
+            check::<Demographics>(&state, repo.list_demographics().await.unwrap()).await;
+        }
+    }
+
+    /// The standard format is the OneRoster 1.1 binding, pinned on one
+    /// enrollment: GUIDRef objects and a string boolean.
+    #[tokio::test]
+    async fn the_default_format_is_the_oneroster_1_1_binding() {
+        let state = test_state().await;
+        seed_every_reference(&state).await;
+        let response = get(api_router(state), "/api/oneroster/v1p1/enrollments/e1").await;
+        assert_eq!(
+            body_text(response).await,
+            concat!(
+                r#"{"enrollment":{"beginDate":"2025-08-01","#,
+                r#""class":{"href":"/api/oneroster/v1p1/classes/c1","sourcedId":"c1","type":"class"},"#,
+                r#""dateLastModified":"2025-01-15T12:00:00Z","primary":"true","role":"student","#,
+                r#""school":{"href":"/api/oneroster/v1p1/orgs/s1","sourcedId":"s1","type":"org"},"#,
+                r#""sourcedId":"e1","status":"active","#,
+                r#""user":{"href":"/api/oneroster/v1p1/users/u1","sourcedId":"u1","type":"user"}}}"#
+            )
+        );
+    }
+
+    /// LegacyUnchanged: `legacy_format = true` serves exactly the bytes
+    /// Chalk 1.47 served -- pinned on one enrollment, and for every
+    /// collection compared with 1.47's own computation (each model's serde
+    /// JSON, in sourcedId order).
+    #[tokio::test]
+    async fn legacy_format_serves_the_1_47_bytes() {
+        let state = state_with(in_format(Format::Legacy)).await;
+        seed_every_reference(&state).await;
+        let response = get(
+            api_router(state.clone()),
+            "/api/oneroster/v1p1/enrollments/e1",
+        )
+        .await;
+        assert_eq!(
+            body_text(response).await,
+            concat!(
+                r#"{"enrollment":{"beginDate":"2025-08-01","class":"c1","#,
+                r#""dateLastModified":"2025-01-15T12:00:00Z","primary":true,"role":"student","#,
+                r#""school":"s1","sourcedId":"e1","status":"active","user":"u1"}}"#
+            )
+        );
+
+        fn as_147<T: serde::Serialize>(key: &str, items: Vec<T>) -> String {
+            let mut values: Vec<Value> = items
+                .iter()
+                .map(|i| serde_json::to_value(i).unwrap())
+                .collect();
+            values.sort_by_key(|v| v["sourcedId"].as_str().unwrap().to_string());
+            serde_json::to_string(&json!({ key: values })).unwrap()
+        }
+        let repo = &state.repo;
+        let users = repo.list_users(&UserFilter::default()).await.unwrap();
+        let expected = [
+            as_147("orgs", repo.list_orgs().await.unwrap()),
+            as_147(
+                "academicSessions",
+                repo.list_academic_sessions().await.unwrap(),
+            ),
+            as_147("users", users),
+            as_147("courses", repo.list_courses().await.unwrap()),
+            as_147("classes", repo.list_classes().await.unwrap()),
+            as_147("enrollments", repo.list_enrollments().await.unwrap()),
+            as_147("demographics", repo.list_demographics().await.unwrap()),
+        ];
+        for (kind, expected) in wire::KINDS.iter().zip(expected) {
+            let uri = format!("/api/oneroster/v1p1/{}", kind.collection);
+            let response = get(api_router(state.clone()), &uri).await;
+            assert_eq!(body_text(response).await, expected, "{uri}");
+        }
+    }
+
+    /// Every GUIDRef href the API writes reads the entity it names, and its
+    /// `type` is that entity's kind.
+    #[tokio::test]
+    async fn every_href_reads_the_entity_it_names() {
+        let state = test_state().await;
+        seed_every_reference(&state).await;
+        let mut followed = 0;
+        for (kind, items) in every_collection(&state).await {
+            for item in items {
+                for (field, value) in item.as_object().unwrap() {
+                    for r in guid_refs(value) {
+                        let href = r["href"].as_str().unwrap();
+                        let response = get(api_router(state.clone()), href).await;
+                        assert_eq!(
+                            response.status(),
+                            StatusCode::OK,
+                            "{}.{field} -> {href}",
+                            kind.name
+                        );
+                        let json = get_json(response).await;
+                        let target = r["type"].as_str().unwrap();
+                        assert_eq!(json[target]["sourcedId"], r["sourcedId"], "{href}");
+                        followed += 1;
+                    }
+                }
+            }
+        }
+        assert!(followed >= 14, "every reference field was followed");
+    }
+
+    fn with_public_url(format: Format) -> impl FnOnce(&mut chalk_core::config::ChalkConfig) {
+        move |c| {
+            in_format(format)(c);
+            c.chalk.public_url = Some(" https://chalk.example/ ".into());
+        }
+    }
+
+    /// Standard format with `chalk.public_url` set: hrefs and Link URLs are
+    /// absolute under the same base, and following one works.
+    #[tokio::test]
+    async fn standard_links_and_hrefs_share_the_public_url() {
+        let state = state_with(with_public_url(Format::Standard)).await;
+        seed_two_schools(&state).await;
+        let response = get(
+            api_router(state.clone()),
+            "/api/oneroster/v1p1/enrollments?limit=1",
+        )
+        .await;
+        let next = link_url(&response, "next").unwrap();
+        assert_eq!(
+            next,
+            "https://chalk.example/api/oneroster/v1p1/enrollments?limit=1&offset=1"
+        );
+        for rel in ["first", "last"] {
+            let url = link_url(&response, rel).unwrap();
+            assert!(
+                url.starts_with("https://chalk.example/api/"),
+                "{rel}: {url}"
+            );
+        }
+        let json = get_json(response).await;
+        assert_eq!(
+            json["enrollments"][0]["school"]["href"],
+            "https://chalk.example/api/oneroster/v1p1/orgs/school-a"
+        );
+        // The link names the next page on this server.
+        let path = next.strip_prefix("https://chalk.example").unwrap();
+        let json = get_json(get(api_router(state), path).await).await;
+        assert_eq!(ids_of(&json, "enrollments"), vec!["e-b"]);
+    }
+
+    /// Legacy format with `chalk.public_url` set: the Link header is 1.47's,
+    /// byte for byte -- root-relative -- and so is the body.
+    #[tokio::test]
+    async fn legacy_links_stay_root_relative_under_a_public_url() {
+        let state = state_with(with_public_url(Format::Legacy)).await;
+        seed_two_schools(&state).await;
+        let response = get(
+            api_router(state.clone()),
+            "/api/oneroster/v1p1/enrollments?limit=1",
+        )
+        .await;
+        assert_eq!(
+            response.headers().get("link").unwrap(),
+            concat!(
+                r#"</api/oneroster/v1p1/enrollments?limit=1&offset=0>; rel="first", "#,
+                r#"</api/oneroster/v1p1/enrollments?limit=1&offset=1>; rel="next", "#,
+                r#"</api/oneroster/v1p1/enrollments?limit=1&offset=1>; rel="last""#
+            )
+        );
+        let json = get_json(response).await;
+        assert_eq!(json["enrollments"][0]["school"], "school-a");
+    }
+
+    /// Filters, sorts and field selection select the same rows in both
+    /// formats: on a string boolean, on a reference (bare or by
+    /// `.sourcedId`) and on a list of references.
+    #[tokio::test]
+    async fn queries_select_the_same_rows_in_both_formats() {
+        use chalk_core::models::common::RoleType;
+        for format in Format::ALL {
+            let state = state_with(in_format(format)).await;
+            seed_two_schools(&state).await;
+            let mut off = state.repo.get_user("tea-a").await.unwrap().unwrap();
+            off.enabled_user = false;
+            off.role = RoleType::Teacher;
+            state.repo.upsert_user(&off).await.unwrap();
+
+            for (path, key, want) in [
+                (
+                    "users?filter=enabledUser%3D%27true%27",
+                    "users",
+                    vec!["stu-a", "stu-b"],
+                ),
+                ("users?filter=enabledUser%3Dfalse", "users", vec!["tea-a"]),
+                (
+                    "enrollments?filter=school%3D%27school-a%27",
+                    "enrollments",
+                    vec!["e-a"],
+                ),
+                (
+                    "enrollments?filter=school.sourcedId%3D%27school-b%27",
+                    "enrollments",
+                    vec!["e-b"],
+                ),
+                (
+                    "users?filter=orgs.sourcedId%3D%27school-a%27",
+                    "users",
+                    vec!["stu-a", "tea-a"],
+                ),
+                ("users?filter=orgs%3D%27school-b%27", "users", vec!["stu-b"]),
+                (
+                    "users?filter=orgs%21%3D%27school-a%27",
+                    "users",
+                    vec!["stu-b"],
+                ),
+                (
+                    "enrollments?sort=class&orderBy=desc",
+                    "enrollments",
+                    vec!["e-b", "e-a"],
+                ),
+                (
+                    "classes?sort=course.sourcedId&orderBy=desc",
+                    "classes",
+                    vec!["c-sci", "c-math"],
+                ),
+            ] {
+                let uri = format!("/api/oneroster/v1p1/{path}");
+                let response = get(api_router(state.clone()), &uri).await;
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                let json = get_json(response).await;
+                assert_eq!(ids_of(&json, key), want, "{format:?} {uri}");
+            }
+
+            // Field selection keeps the field in the format served.
+            let uri = "/api/oneroster/v1p1/enrollments?fields=school&filter=sourcedId%3D%27e-a%27";
+            let json = get_json(get(api_router(state.clone()), uri).await).await;
+            let row = &json["enrollments"][0];
+            let mut keys: Vec<_> = row.as_object().unwrap().keys().collect();
+            keys.sort();
+            assert_eq!(keys, vec!["school", "sourcedId"]);
+            let school = match format {
+                Format::Standard => json!({
+                    "href": "/api/oneroster/v1p1/orgs/school-a",
+                    "sourcedId": "school-a",
+                    "type": "org",
+                }),
+                Format::Legacy => json!("school-a"),
+            };
+            assert_eq!(row["school"], school, "{format:?}");
+        }
+    }
+
+    /// The shape a served reference or boolean is in, by the spec's names.
+    fn ref_form(v: &Value) -> &'static str {
+        match v {
+            Value::String(_) => "id",
+            Value::Object(o) if o.contains_key("sourcedId") => "guidRef",
+            other => panic!("not a reference: {other}"),
+        }
+    }
+
+    fn bool_form(v: &Value) -> &'static str {
+        match v {
+            Value::Bool(_) => "bool",
+            Value::String(_) => "string",
+            other => panic!("not a boolean: {other}"),
+        }
+    }
+
+    /// The wire-format half of the spec, read off what the API serves.
+    async fn conforms_wire_format(spec: &chalk_formal::Spec) {
+        spec.assert_strings("Formats", Format::ALL.map(Format::as_str));
+        spec.assert_value(
+            "DefaultFormat",
+            chalk_core::config::ChalkConfig::generate_default()
+                .oneroster_api
+                .format()
+                .as_str(),
+        );
+        spec.assert_mapping("Collections", wire::KINDS, |k| k.name, |k| k.collection);
+
+        // Every collection, served in each format.
+        let mut served = BTreeMap::new();
+        for format in Format::ALL {
+            let state = state_with(in_format(format)).await;
+            seed_every_reference(&state).await;
+            served.insert(format.as_str(), every_collection(&state).await);
+        }
+        let mut ref_types = BTreeMap::new();
+        let mut list_refs = BTreeSet::new();
+        let mut bools = BTreeSet::new();
+        let mut writes_ref = BTreeMap::new();
+        let mut writes_bool = BTreeMap::new();
+        let standard = &served["standard"];
+        for ((kind, items), (_, legacy_items)) in standard.iter().zip(&served["legacy"]) {
+            for (item, legacy) in items.iter().zip(legacy_items) {
+                assert_eq!(item["sourcedId"], legacy["sourcedId"]);
+                for (field, value) in item.as_object().unwrap() {
+                    let key = format!("{}.{field}", kind.name);
+                    let refs = guid_refs(value);
+                    if let Some(first) = refs.first() {
+                        ref_types.insert(key.clone(), first["type"].as_str().unwrap().to_string());
+                        if value.is_array() {
+                            list_refs.insert(key.clone());
+                        }
+                        let legacy_first = if value.is_array() {
+                            &legacy[field][0]
+                        } else {
+                            &legacy[field]
+                        };
+                        writes_ref.insert("standard", ref_form(first));
+                        writes_ref.insert("legacy", ref_form(legacy_first));
+                    }
+                    if legacy[field].is_boolean() {
+                        bools.insert(key);
+                        writes_bool.insert("standard", bool_form(value));
+                        writes_bool.insert("legacy", bool_form(&legacy[field]));
+                    }
+                }
+            }
+        }
+        spec.assert_mapping(
+            "RefFieldTypes",
+            &ref_types,
+            |(k, _)| k.to_string(),
+            |(_, t)| t.to_string(),
+        );
+        spec.assert_strings("ListRefFields", list_refs);
+        spec.assert_strings("BoolFields", bools);
+        spec.assert_mapping("WritesRefForm", &writes_ref, |(f, _)| **f, |(_, v)| **v);
+        spec.assert_mapping("WritesBoolForm", &writes_bool, |(f, _)| **f, |(_, v)| **v);
+
+        // The shapes the readers accept, fed to the User reader.
+        let user = |enabled: Value, org: Value| {
+            serde_json::from_value::<User>(json!({
+                "sourcedId": "u1", "status": "active",
+                "dateLastModified": "2025-01-15T12:00:00Z", "username": "u",
+                "enabledUser": enabled, "givenName": "G", "familyName": "F",
+                "role": "student", "orgs": [org]
+            }))
+        };
+        let guid = serde_json::to_value(wire::guid_ref(wire::ORG, "s1", "")).unwrap();
+        let ref_samples = [("id", json!("s1")), ("guidRef", guid)];
+        spec.assert_strings(
+            "ReadsRefForms",
+            ref_samples
+                .iter()
+                .filter(|(_, v)| user(json!(true), v.clone()).is_ok_and(|u| u.orgs == ["s1"]))
+                .map(|(n, _)| *n),
+        );
+        let bool_samples = [("bool", json!(true)), ("string", json!("true"))];
+        spec.assert_strings(
+            "ReadsBoolForms",
+            bool_samples
+                .iter()
+                .filter(|(_, v)| user(v.clone(), json!("s1")).is_ok_and(|u| u.enabled_user))
+                .map(|(n, _)| *n),
+        );
+
+        // Which shape a filter reads: under legacy, `.sourcedId` (only a
+        // GUIDRef has one) still selects the row.
+        let ids_for = |format: Format, filter: &'static str| async move {
+            let state = state_with(in_format(format)).await;
+            seed_every_reference(&state).await;
+            let uri = format!("/api/oneroster/v1p1/enrollments?filter={filter}");
+            ids_of(
+                &get_json(get(api_router(state), &uri).await).await,
+                "enrollments",
+            )
+        };
+        let by_sourced_id = ids_for(Format::Legacy, "school.sourcedId%3D%27s1%27").await;
+        spec.assert_value(
+            "QueryFormat",
+            if by_sourced_id == ["e1"] {
+                "standard"
+            } else {
+                "legacy"
+            },
+        );
+        let bare = ids_for(Format::Standard, "school%3D%27s1%27").await;
+        spec.assert_value("RefComparesAsSourcedId", bare == ["e1"]);
+
+        // Where Link URLs and hrefs start, with `chalk.public_url` set:
+        // "public" when under it, "path" when the bare request path.
+        let base_of = |url: &str| {
+            if url.starts_with("https://chalk.example/") {
+                "public"
+            } else {
+                assert!(url.starts_with("/api/oneroster/v1p1/"), "{url}");
+                "path"
+            }
+        };
+        let mut link_bases = BTreeMap::new();
+        for format in Format::ALL {
+            let state = state_with(with_public_url(format)).await;
+            seed_two_schools(&state).await;
+            let response = get(
+                api_router(state.clone()),
+                "/api/oneroster/v1p1/enrollments?limit=1",
+            )
+            .await;
+            link_bases.insert(
+                format.as_str(),
+                base_of(&link_url(&response, "next").unwrap()),
+            );
+            if format == Format::Standard {
+                let json = get_json(response).await;
+                let href = json["enrollments"][0]["school"]["href"].as_str().unwrap();
+                spec.assert_value("HrefBase", base_of(href));
+            }
+        }
+        spec.assert_mapping("LinkBase", &link_bases, |(f, _)| **f, |(_, b)| **b);
+    }
+
     #[tokio::test]
     async fn conforms_to_tla_oneroster_api_query() {
         let spec = chalk_formal::Spec::load("OneRosterApiQuery");
@@ -1847,5 +2620,7 @@ mod tests {
         spec.assert_int("OutOfScopeReadStatus", response.status().as_u16());
         let response = get(api_router(state), "/api/oneroster/v1p1/orgs?filter=type%3D").await;
         spec.assert_int("BadFilterStatus", response.status().as_u16());
+
+        conforms_wire_format(&spec).await;
     }
 }

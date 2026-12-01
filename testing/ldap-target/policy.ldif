@@ -1,0 +1,13 @@
+# The default password policy overlays.ldif points at. pwdLockout: TRUE is
+# what makes OpenLDAP refuse a sign-in to an account Chalk locked.
+dn: ou=Policies,dc=test,dc=local
+objectClass: organizationalUnit
+ou: Policies
+
+dn: cn=default,ou=Policies,dc=test,dc=local
+objectClass: top
+objectClass: device
+objectClass: pwdPolicy
+cn: default
+pwdAttribute: userPassword
+pwdLockout: TRUE

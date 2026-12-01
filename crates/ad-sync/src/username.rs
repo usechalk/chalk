@@ -1,7 +1,7 @@
-//! Username generation for Active Directory accounts.
+//! Login-name and DN allocation for new directory accounts.
 
-use crate::ou::{dn_eq, escape_dn_value, user_dn_for};
-use chalk_core::config::AdSchemaFlavor;
+use crate::flavor::DirectoryFlavor;
+use crate::ou::dn_eq;
 
 /// The sAMAccountName length limit AD enforces.
 pub const MAX_SAM_LEN: usize = 20;
@@ -83,27 +83,24 @@ fn truncate_sam(s: &str, max_len: usize) -> String {
     s.chars().take(max_len).collect()
 }
 
-/// The DN for a new account. On Active Directory the RDN is the display
-/// name, which two people can share (two "Maria Garcia"s in one grade): when
-/// that DN is already taken by an account Chalk manages, or a create of this
-/// user was already refused as taken, the CN becomes `display (sam)`, which
-/// is unique because the sAMAccountName is. OpenLDAP's RDN is the uid, so it
-/// is unique whenever the sAMAccountName is.
+/// The DN for a new account. Where the RDN is the display name (Active
+/// Directory), two people can share it (two "Maria Garcia"s in one grade):
+/// when that DN is already taken by an account Chalk manages, or a create of
+/// this user was already refused as taken, the CN becomes `display (sam)`,
+/// which is unique because the login is. Where the RDN is the login
+/// (OpenLDAP's uid), it is unique whenever the login is.
 pub fn allocate_dn(
-    schema: AdSchemaFlavor,
+    flavor: &DirectoryFlavor,
     sam: &str,
     display_name: &str,
     ou_dn: &str,
     taken_dns: &[String],
     refused_before: bool,
 ) -> String {
-    let plain = user_dn_for(schema, sam, display_name, ou_dn);
+    let plain = flavor.user_dn(sam, display_name, ou_dn);
     let taken = taken_dns.iter().any(|t| dn_eq(t, &plain));
-    if schema == AdSchemaFlavor::ActiveDirectory && (taken || refused_before) {
-        format!(
-            "CN={},{ou_dn}",
-            escape_dn_value(&format!("{display_name} ({sam})"))
-        )
+    if !flavor.rdn_is_login() && (taken || refused_before) {
+        flavor.disambiguated_dn(sam, display_name, ou_dn)
     } else {
         plain
     }
@@ -217,18 +214,12 @@ mod tests {
 
     #[test]
     fn a_shared_display_name_gets_a_disambiguated_cn() {
+        use crate::flavor::{ACTIVE_DIRECTORY, OPENLDAP};
         let ou = "OU=09,DC=x";
-        let first = allocate_dn(
-            AdSchemaFlavor::ActiveDirectory,
-            "mgarcia",
-            "Maria Garcia",
-            ou,
-            &[],
-            false,
-        );
+        let first = allocate_dn(&ACTIVE_DIRECTORY, "mgarcia", "Maria Garcia", ou, &[], false);
         assert_eq!(first, "CN=Maria Garcia,OU=09,DC=x");
         let second = allocate_dn(
-            AdSchemaFlavor::ActiveDirectory,
+            &ACTIVE_DIRECTORY,
             "mgarcia2",
             "Maria Garcia",
             ou,
@@ -236,23 +227,9 @@ mod tests {
             false,
         );
         assert_eq!(second, "CN=Maria Garcia (mgarcia2),OU=09,DC=x");
-        let refused = allocate_dn(
-            AdSchemaFlavor::ActiveDirectory,
-            "jsmith2",
-            "Jane Smith",
-            ou,
-            &[],
-            true,
-        );
+        let refused = allocate_dn(&ACTIVE_DIRECTORY, "jsmith2", "Jane Smith", ou, &[], true);
         assert_eq!(refused, "CN=Jane Smith (jsmith2),OU=09,DC=x");
-        let ldap = allocate_dn(
-            AdSchemaFlavor::OpenLdap,
-            "mgarcia2",
-            "Maria Garcia",
-            ou,
-            &[first],
-            true,
-        );
+        let ldap = allocate_dn(&OPENLDAP, "mgarcia2", "Maria Garcia", ou, &[first], true);
         assert_eq!(ldap, "uid=mgarcia2,OU=09,DC=x");
     }
 

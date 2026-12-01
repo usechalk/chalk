@@ -549,9 +549,10 @@ dependencies = [
 
 [[package]]
 name = "chalk-ad-sync"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chalk-core",
  "chalk-formal",
  "chrono",
@@ -560,6 +561,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.3",
  "tokio",
  "tracing",
@@ -569,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "chalk-agent"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "chalk-core",
  "chalk-formal",
@@ -577,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "chalk-cli"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -607,11 +609,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
 name = "chalk-console"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -646,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "chalk-core"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -681,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "chalk-devices"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "async-trait",
  "chalk-core",
@@ -699,11 +702,11 @@ dependencies = [
 
 [[package]]
 name = "chalk-formal"
-version = "1.47.0"
+version = "1.48.0"
 
 [[package]]
 name = "chalk-google-sync"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "async-trait",
  "chalk-core",
@@ -724,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "chalk-idp"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "askama",
  "askama_web",
@@ -757,14 +760,14 @@ dependencies = [
 
 [[package]]
 name = "chalk-marketplace"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "chalk-formal",
 ]
 
 [[package]]
 name = "chalk-telemetry"
-version = "1.47.0"
+version = "1.48.0"
 dependencies = [
  "chalk-formal",
  "chrono",

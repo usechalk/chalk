@@ -1,3 +1,7 @@
+//! Google Workspace user-sync records: per-user state, run rows, and the
+//! `adopt_existing` setting. `formal/tla/GoogleUserSync.tla` models the
+//! per-user statuses and adoption modes; `GoogleSyncRunGuard.tla` the runs.
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -9,11 +13,20 @@ pub enum GoogleSyncStatus {
     Synced,
     Error,
     Suspended,
+    /// The address Chalk planned for this user is held in Google by an
+    /// account it may not adopt. Chalk holds no account for the user;
+    /// `status_reason` says why, and the next run tries again.
+    Conflict,
 }
 
 impl GoogleSyncStatus {
-    pub const ALL: [GoogleSyncStatus; 4] =
-        [Self::Pending, Self::Synced, Self::Error, Self::Suspended];
+    pub const ALL: [GoogleSyncStatus; 5] = [
+        Self::Pending,
+        Self::Synced,
+        Self::Error,
+        Self::Suspended,
+        Self::Conflict,
+    ];
 
     /// The stored (and serialized) form.
     pub fn as_str(&self) -> &'static str {
@@ -22,6 +35,18 @@ impl GoogleSyncStatus {
             Self::Synced => "synced",
             Self::Error => "error",
             Self::Suspended => "suspended",
+            Self::Conflict => "conflict",
+        }
+    }
+
+    /// The form shown to an operator.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Synced => "Synced",
+            Self::Error => "Error",
+            Self::Suspended => "Suspended",
+            Self::Conflict => "Conflict",
         }
     }
 
@@ -41,13 +66,45 @@ impl GoogleSyncStatus {
 pub struct GoogleSyncUserState {
     pub user_sourced_id: String,
     pub google_id: Option<String>,
+    /// The account's address, or for a conflict the address Chalk planned
+    /// (kept so the retry uses the same one and no one else is given it).
     pub google_email: Option<String>,
     pub google_ou: Option<String>,
     pub field_hash: String,
     pub sync_status: GoogleSyncStatus,
+    /// Why the status is what it is, for an operator: set for a conflict,
+    /// `None` otherwise.
+    #[serde(default)]
+    pub status_reason: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// `[google_sync] adopt_existing`: which Google accounts that already hold
+/// a planned address a sync may take over instead of recording a conflict.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptExisting {
+    /// Only an account carrying Chalk's identity marker for this roster
+    /// user: one Chalk created itself whose local record was lost.
+    #[default]
+    Marker,
+    /// Also an account whose primary address is the planned one and that
+    /// carries no marker (made before Chalk); Chalk then writes its marker.
+    Email,
+}
+
+impl AdoptExisting {
+    pub const ALL: [AdoptExisting; 2] = [Self::Marker, Self::Email];
+
+    /// The configured (and serialized) form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Marker => "marker",
+            Self::Email => "email",
+        }
+    }
 }
 
 /// A Google Workspace sync run record.
@@ -195,6 +252,7 @@ mod tests {
             google_ou: Some("/Students/HS/09".to_string()),
             field_hash: "abc123".to_string(),
             sync_status: GoogleSyncStatus::Synced,
+            status_reason: None,
             last_synced_at: Some(Utc.with_ymd_and_hms(2025, 6, 1, 12, 0, 0).unwrap()),
             created_at: Utc.with_ymd_and_hms(2025, 5, 1, 12, 0, 0).unwrap(),
             updated_at: Utc.with_ymd_and_hms(2025, 6, 1, 12, 0, 0).unwrap(),
@@ -260,11 +318,58 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_round_trips_with_its_reason() {
+        let mut state: GoogleSyncUserState = serde_json::from_value(serde_json::json!({
+            "user_sourced_id": "u1",
+            "google_id": null,
+            "google_email": "jdoe@school.edu",
+            "google_ou": null,
+            "field_hash": "h",
+            "sync_status": "conflict",
+            "last_synced_at": null,
+            "created_at": "2025-06-01T12:00:00Z",
+            "updated_at": "2025-06-01T12:00:00Z"
+        }))
+        .unwrap();
+        // A record written before the reason existed reads as having none.
+        assert_eq!(state.status_reason, None);
+        assert_eq!(state.sync_status, GoogleSyncStatus::Conflict);
+        state.status_reason = Some("held by another account".into());
+        let back: GoogleSyncUserState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back, state);
+    }
+
+    #[test]
+    fn every_status_has_a_distinct_label() {
+        let labels: std::collections::HashSet<_> = GoogleSyncStatus::ALL
+            .iter()
+            .map(GoogleSyncStatus::label)
+            .collect();
+        assert_eq!(labels.len(), GoogleSyncStatus::ALL.len());
+        assert_eq!(GoogleSyncStatus::Conflict.label(), "Conflict");
+    }
+
+    #[test]
+    fn adopt_existing_defaults_to_marker_and_reads_its_names() {
+        assert_eq!(AdoptExisting::default(), AdoptExisting::Marker);
+        for mode in AdoptExisting::ALL {
+            assert_eq!(
+                serde_json::to_string(&mode).unwrap(),
+                format!("\"{}\"", mode.as_str())
+            );
+        }
+        assert!(serde_json::from_str::<AdoptExisting>("\"emial\"").is_err());
+    }
+
+    #[test]
     fn conforms_to_tla_google_user_sync_statuses() {
         let spec = chalk_formal::Spec::load("GoogleUserSync");
         spec.assert_strings(
             "SyncStatuses",
             GoogleSyncStatus::ALL.iter().map(GoogleSyncStatus::as_str),
         );
+        spec.assert_strings("AdoptModes", AdoptExisting::ALL.map(AdoptExisting::as_str));
+        spec.assert_value("DefaultAdoptMode", AdoptExisting::default().as_str());
     }
 }

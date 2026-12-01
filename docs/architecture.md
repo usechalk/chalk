@@ -69,7 +69,17 @@ Implementations: PowerSchool, Infinite Campus, Skyward.
 `SyncEngine<R: ChalkRepository>` orchestrates full data syncs:
 1. Fetches `SyncPayload` from connector
 2. Persists entities in dependency order (orgs → sessions → users → courses → classes → enrollments → demographics)
-3. Records sync run metadata
+3. Sweeps for absences (`sweep_absences`): claims every listed record for the
+   run's source (`roster_record_sources`), then, for each collection the
+   payload's `SnapshotScope` marks complete (a full REST fetch; a CSV file the
+   manifest declares `bulk`), marks the active records of that source missing
+   from it `tobedeleted` in one locked transaction per collection
+   (`mark_absent_records`), unless that exceeds `[sis] max_deletion_fraction`
+4. Records sync run metadata: counts, and the guard's warning if it refused
+
+The console's "Sync now" calls the same `sweep_absences`, and `--dry-run`
+plans it without writing (`SyncEngine::preview`). Modelled in
+`formal/tla/RosterAbsenceSweep.tla` and `SisSyncRun.tla`.
 
 ### OneRoster CSV (`oneroster_csv/`)
 

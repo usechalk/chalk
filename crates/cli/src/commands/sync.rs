@@ -9,7 +9,7 @@ use chalk_core::connectors::skyward::SkywardConnector;
 use chalk_core::connectors::SisConnector;
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
-use chalk_core::models::sync::{SyncRun, SyncStatus};
+use chalk_core::models::sync::{AbsenceSweep, SyncRun, SyncStatus};
 use chalk_core::sync::{PasswordGenConfig, SyncEngine};
 use chalk_core::webhooks::delivery::{load_all_endpoints, WebhookDeliveryEngine};
 use chalk_idp::auth::hash_password;
@@ -60,20 +60,28 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
         SisProvider::OneRosterCsv => Box::new(OneRosterCsvConnector::new(&config.sis)?),
     };
 
+    let repo = SqliteRepository::new(common::unwrap_sqlite_pool(pool)?);
+    let engine = SyncEngine::new(repo).with_max_deletion_fraction(config.sis.max_deletion_fraction);
+
     if dry_run {
-        println!("Dry run mode - testing connection only");
+        println!("Dry run mode - nothing is written");
         println!("Provider: {}", connector.provider_name());
         println!("Base URL: {}", config.sis.base_url);
 
-        return dry_run_verdict(connector.test_connection().await);
+        dry_run_verdict(connector.test_connection().await)?;
+        // Fetch the roster and plan the absence sweep against the database
+        // as it is: what the sync would mark tobedeleted, per collection.
+        let preview = engine.preview(connector.as_ref()).await.map_err(|e| {
+            println!("Fetching the roster: FAILED - {e}");
+            anyhow::anyhow!("dry run could not fetch the roster: {e}")
+        })?;
+        print_absence_preview(&preview, config.sis.max_deletion_fraction);
+        return Ok(());
     }
 
     // Full sync
     println!("Starting sync with {}...", connector.provider_name());
     let start = Instant::now();
-
-    let repo = SqliteRepository::new(common::unwrap_sqlite_pool(pool)?);
-    let engine = SyncEngine::new(repo);
 
     // Build password generation config if pattern is set
     let pw_config = config
@@ -113,6 +121,7 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
             println!("  Classes:     {}", sync_run.classes_synced);
             println!("  Enrollments: {}", sync_run.enrollments_synced);
             println!("  Changes:     {}", changeset.changes.len());
+            print_run_warning(&sync_run);
 
             // Deliver webhooks if any endpoints are configured
             if !changeset.changes.is_empty() {
@@ -147,6 +156,41 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// What a dry run reports about absences: per collection the snapshot holds
+/// completely, how many records a sync would mark `tobedeleted`, and
+/// whether the mass-deletion guard would refuse.
+pub fn print_absence_preview(preview: &[AbsenceSweep], max_fraction: f64) {
+    for line in absence_preview_lines(preview, max_fraction) {
+        println!("{line}");
+    }
+}
+
+fn absence_preview_lines(preview: &[AbsenceSweep], max_fraction: f64) -> Vec<String> {
+    if preview.is_empty() {
+        return vec![
+            "Absences: the snapshot holds no collection completely, so nothing would be \
+             marked tobedeleted."
+                .to_string(),
+        ];
+    }
+    std::iter::once("Absences (records a sync would mark tobedeleted):".to_string())
+        .chain(
+            preview
+                .iter()
+                .map(|s| format!("  {}", s.preview_line(max_fraction))),
+        )
+        .collect()
+}
+
+/// A completed run that held something back says so, on stdout and in the
+/// log, so a cron job's mail shows it.
+pub fn print_run_warning(run: &SyncRun) {
+    if let Some(warning) = &run.warning {
+        warn!(run_id = run.id, "{warning}");
+        println!("  Warning:     {warning}");
+    }
 }
 
 /// The dry run's verdict. A failed connection test exits non-zero, like a
@@ -196,6 +240,7 @@ mod tests {
             courses_synced: 0,
             classes_synced: 0,
             enrollments_synced: 0,
+            warning: None,
         }
     }
 
@@ -220,6 +265,24 @@ mod tests {
         )))
         .unwrap_err();
         assert!(err.to_string().contains("401 from PowerSchool"));
+    }
+
+    #[test]
+    fn the_dry_run_lists_each_collection_or_says_none_is_complete() {
+        use chalk_core::webhooks::models::EntityType;
+        let none = absence_preview_lines(&[], 0.2);
+        assert_eq!(none.len(), 1);
+        assert!(none[0].contains("nothing would be marked"));
+        let lines = absence_preview_lines(
+            &[
+                AbsenceSweep::plan(EntityType::User, 1, 9, 0.2),
+                AbsenceSweep::plan(EntityType::Enrollment, 5, 5, 0.2),
+            ],
+            0.2,
+        );
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("would mark 1"), "{}", lines[1]);
+        assert!(lines[2].contains("REFUSED"), "{}", lines[2]);
     }
 
     /// The spec this command's exit status is modelled in.

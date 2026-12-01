@@ -610,5 +610,14 @@ mod tests {
         );
         let enrolled: Vec<&str> = out.enrollments.iter().map(|e| e.user.as_str()).collect();
         assert_eq!(enrolled, vec!["kid-1"]);
+
+        // Withheld, not gone (RosterMapping NothingSentLooksAbsent): the
+        // dropped user and its enrollment still count as listed, so the
+        // absence sweep never marks them tobedeleted.
+        use crate::webhooks::models::EntityType;
+        let withheld = out.listed(&EntityType::User).contains("ghost")
+            && out.listed(&EntityType::Enrollment).contains("e-ghost");
+        chalk_formal::Spec::load("RosterMapping").assert_value("WithheldCountAsListed", withheld);
+        assert!(out.listed(&EntityType::User).contains("kid-1"));
     }
 }

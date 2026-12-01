@@ -21,8 +21,12 @@ path = "/var/lib/chalk/chalk.db"
 # url = "postgres://chalk:chalk@localhost:5432/chalk"
 # schema = "chalk"
 
+# Anonymous usage report, opt-in: with `enabled = true`, `chalk serve` sends
+# one 10 minutes after startup and one a day after that. What it contains, and
+# how to see each one before it is sent: docs/configuration.md.
 [chalk.telemetry]
 enabled = false
+# endpoint = "https://telemetry.district.example/v1/report"   # your own collector
 
 [sis]
 enabled = true
@@ -32,6 +36,9 @@ base_url = "https://your-sis.example.com"
 client_id = "your-client-id"
 client_secret = "your-client-secret"
 sync_schedule = "0 2 * * *"     # Daily at 2:00 AM
+# Records missing from a full snapshot are marked tobedeleted, but never more
+# than this fraction of a collection's active records in one run (1.0 = no limit).
+# max_deletion_fraction = 0.2
 
 # Identity Provider — SAML SSO, QR badges, picture passwords
 [idp]
@@ -59,6 +66,9 @@ enabled = false
 # service_account_key_path = "/var/lib/chalk/google-sa.json"
 # admin_email = "admin@yourdomain.com"
 # workspace_domain = "yourdomain.com"
+# Accounts that already hold a planned address: "marker" adopts only ones
+# Chalk created; "email" also adopts pre-Chalk accounts at that address.
+# adopt_existing = "marker"
 
 # [google_sync.ou_mapping]
 # students = "/Students/{school}/{grade}"
@@ -106,6 +116,7 @@ enabled = false
 [ad_sync]
 enabled = false
 # sync_schedule = "0 2 * * *"
+# directory = "active_directory"   # or "openldap": see docs/ad-sync.md#openldap
 
 # [ad_sync.connection]
 # server = "ldaps://dc01.example.com:636"
@@ -226,3 +237,13 @@ attach_requester_device = true
 # this binary -- turning this on in a self-hosted install adds a sidebar link
 # that leads nowhere. Leave it false.
 enabled = false
+
+# Chalk's OneRoster 1.1 REST API (/api/oneroster/v1p1). From 1.48.0 it serves
+# the OneRoster 1.1 JSON binding: references as GUIDRef objects, booleans as
+# "true"/"false". An integration built against Chalk 1.47 or earlier (bare-id
+# references, JSON booleans) sets legacy_format = true until it is updated.
+# Read at startup; any other key here refuses to load. See
+# docs/oneroster-api.md.
+#
+# [oneroster_api]
+# legacy_format = false

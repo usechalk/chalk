@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A Google Workspace user account.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleUser {
     pub primary_email: String,
@@ -18,10 +18,34 @@ pub struct GoogleUser {
     pub password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_password_at_next_login: Option<bool>,
+    /// The account's external ids. Google replaces the whole list on a
+    /// write, so a request carries it only to add Chalk's marker, merged
+    /// with what the account already had (see `crate::adopt`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_ids: Option<Vec<GoogleExternalId>>,
+    /// Other addresses of this account: read only, never sent.
+    #[serde(default, skip_serializing)]
+    pub aliases: Vec<String>,
+    /// Addresses of this account in other domains: read only, never sent.
+    #[serde(default, skip_serializing)]
+    pub non_editable_aliases: Vec<String>,
+}
+
+/// One entry of a user's `externalIds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleExternalId {
+    pub value: String,
+    /// Google's `type`: `organization`, `custom`, ...
+    #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// The label of a `custom` entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_type: Option<String>,
 }
 
 /// Name fields for a Google Workspace user.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleUserName {
     pub given_name: String,
@@ -75,6 +99,7 @@ mod tests {
             id: Some("112233".to_string()),
             password: None,
             change_password_at_next_login: Some(true),
+            ..Default::default()
         };
         let json = serde_json::to_string(&user).unwrap();
         assert!(json.contains("\"primaryEmail\""));
@@ -98,6 +123,7 @@ mod tests {
             id: Some("abc".to_string()),
             password: Some("secret123".to_string()),
             change_password_at_next_login: Some(true),
+            ..Default::default()
         };
         let json = serde_json::to_string(&user).unwrap();
         let back: GoogleUser = serde_json::from_str(&json).unwrap();
@@ -185,5 +211,42 @@ mod tests {
         assert_eq!(user.org_unit_path.as_deref(), Some("/Students/MS"));
         assert_eq!(user.id.as_deref(), Some("user-id-456"));
         assert!(user.password.is_none());
+        assert!(user.external_ids.is_none());
+        assert!(user.aliases.is_empty());
+    }
+
+    #[test]
+    fn external_ids_and_aliases_are_read_and_only_ids_are_sent() {
+        let user: GoogleUser = serde_json::from_value(serde_json::json!({
+            "primaryEmail": "jdoe@school.edu",
+            "name": {"givenName": "J", "familyName": "Doe"},
+            "externalIds": [
+                {"value": "E-17", "type": "organization"},
+                {"value": "u1", "type": "custom", "customType": "chalk_sourced_id"},
+                {"value": "no-type"}
+            ],
+            "aliases": ["john.doe@school.edu"],
+            "nonEditableAliases": ["jdoe@school.test-google-a.com"]
+        }))
+        .unwrap();
+        let ids = user.external_ids.as_deref().unwrap();
+        assert_eq!(ids[0].kind, "organization");
+        assert_eq!(ids[1].custom_type.as_deref(), Some("chalk_sourced_id"));
+        assert_eq!(ids[2].kind, "");
+        assert_eq!(user.aliases, ["john.doe@school.edu"]);
+        assert_eq!(user.non_editable_aliases.len(), 1);
+
+        let sent = serde_json::to_value(&user).unwrap();
+        assert!(sent.get("aliases").is_none());
+        assert!(sent.get("nonEditableAliases").is_none());
+        assert_eq!(
+            sent["externalIds"][1],
+            serde_json::json!({"value": "u1", "type": "custom", "customType": "chalk_sourced_id"})
+        );
+        // An entry read without a type is written back without one.
+        assert_eq!(
+            sent["externalIds"][2],
+            serde_json::json!({"value": "no-type"})
+        );
     }
 }

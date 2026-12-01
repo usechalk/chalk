@@ -13,6 +13,35 @@ pub const DIRECTORY_SYNC_STALE_AFTER_HOURS: i64 = 6;
 pub const ABANDONED_RUN_DETAILS: &str =
     "abandoned: the run stopped reporting (its process exited or its final write failed)";
 
+/// Which directory server the AD sync provisions: `[ad_sync] directory`.
+///
+/// Active Directory is the default, so a config without the key behaves
+/// exactly as before it existed. OpenLDAP has none of AD's account schema
+/// (`user`, `sAMAccountName`, `userAccountControl`, `unicodePwd`, `group`),
+/// so it gets its own; `chalk_ad_sync::flavor::DirectoryFlavor` holds both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectoryKind {
+    #[default]
+    #[serde(rename = "active_directory")]
+    ActiveDirectory,
+    /// A stock OpenLDAP with the ppolicy and refint overlays. `open_ldap` is
+    /// how the older `[ad_sync.options] schema` key spelled it.
+    #[serde(rename = "openldap", alias = "open_ldap")]
+    OpenLdap,
+}
+
+impl DirectoryKind {
+    pub const ALL: [DirectoryKind; 2] = [DirectoryKind::ActiveDirectory, DirectoryKind::OpenLdap];
+
+    /// The config value, which is also the spec's name for the flavour.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DirectoryKind::ActiveDirectory => "active_directory",
+            DirectoryKind::OpenLdap => "openldap",
+        }
+    }
+}
+
 /// Status of a user's AD sync state.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -243,6 +272,23 @@ mod tests {
         assert_eq!(AdSyncRunStatus::parse("garbage"), AdSyncRunStatus::Running);
     }
 
+    /// The config value is the spec's name; `open_ldap` (the older
+    /// `options.schema` spelling) still reads, and anything else is refused.
+    #[test]
+    fn directory_kinds_round_trip_and_accept_the_old_spelling() {
+        for k in DirectoryKind::ALL {
+            let json = serde_json::to_string(&k).unwrap();
+            assert_eq!(json, format!("\"{}\"", k.as_str()));
+            assert_eq!(serde_json::from_str::<DirectoryKind>(&json).unwrap(), k);
+        }
+        assert_eq!(
+            serde_json::from_str::<DirectoryKind>("\"open_ldap\"").unwrap(),
+            DirectoryKind::OpenLdap
+        );
+        assert!(serde_json::from_str::<DirectoryKind>("\"ldap\"").is_err());
+        assert_eq!(DirectoryKind::default(), DirectoryKind::ActiveDirectory);
+    }
+
     #[test]
     fn a_finished_run_never_changes() {
         for from in AdSyncRunStatus::ALL {
@@ -276,6 +322,7 @@ mod tests {
         run.assert_int("StaleAfterHours", DIRECTORY_SYNC_STALE_AFTER_HOURS);
 
         let lifecycle = chalk_formal::Spec::load("AdAccountLifecycle");
+        lifecycle.assert_strings("Directories", DirectoryKind::ALL.map(|k| k.as_str()));
         lifecycle.assert_strings("UserStatuses", AdSyncStatus::ALL.map(|s| s.as_str()));
         lifecycle.assert_predicate(
             "WrittenStatuses",

@@ -97,10 +97,10 @@ fn sorting_orders_and_parks_missing_values_last_both_ways() {
         json!({"sourcedId": "x"}),
         json!({"sourcedId": "a", "familyName": "Abel"}),
     ];
-    sort_items(&mut items, "familyName", false);
+    sort_items(&mut items, "familyName", false, |v| v);
     let ids: Vec<_> = items.iter().map(|v| v["sourcedId"].clone()).collect();
     assert_eq!(ids, vec![json!("a"), json!("b"), json!("x")]);
-    sort_items(&mut items, "familyName", true);
+    sort_items(&mut items, "familyName", true, |v| v);
     let ids: Vec<_> = items.iter().map(|v| v["sourcedId"].clone()).collect();
     assert_eq!(ids, vec![json!("b"), json!("a"), json!("x")]);
 }
@@ -145,7 +145,7 @@ fn sorting_mixed_types_is_a_total_order() {
         json!({"sourcedId": "t", "metadata": {"k": true}}),
         json!({"sourcedId": "n1", "metadata": {"k": 1}}),
     ];
-    sort_items(&mut items, "metadata.k", false);
+    sort_items(&mut items, "metadata.k", false, |v| v);
     let ids: Vec<_> = items.iter().map(|v| v["sourcedId"].clone()).collect();
     assert_eq!(
         ids,
@@ -157,4 +157,107 @@ fn sorting_mixed_types_is_a_total_order() {
             json!("s2")
         ]
     );
+}
+
+fn guid(kind: &str, id: &str) -> Value {
+    json!({"href": format!("/api/oneroster/v1p1/{kind}s/{id}"), "sourcedId": id, "type": kind})
+}
+
+/// The standard shape: a GUIDRef compares as its sourcedId, and its own
+/// fields are reachable by a dotted path.
+#[test]
+fn a_guid_ref_filters_as_its_sourced_id() {
+    let e = json!({"sourcedId": "e1", "school": guid("org", "s1"), "primary": "false"});
+    for (filter, expect) in [
+        ("school='s1'", true),
+        ("school='s2'", false),
+        ("school!='s2'", true),
+        ("school.sourcedId='s1'", true),
+        ("school.type='org'", true),
+        ("school~'S'", true),
+        ("school>'s0'", true),
+        ("primary='false'", true),
+        ("primary=false", true),
+        ("primary='true'", false),
+    ] {
+        assert_eq!(
+            matches(&e, &parse_filter(filter).unwrap()),
+            expect,
+            "{filter}"
+        );
+    }
+}
+
+/// A path through a list asks about each element: "is s1 one of this
+/// user's orgs?", and `!=` asks that none is.
+#[test]
+fn a_list_matches_when_any_element_does_and_ne_when_none_does() {
+    let u = json!({
+        "sourcedId": "u1",
+        "orgs": [guid("org", "s1"), guid("org", "s2")],
+        "grades": ["09", "10"],
+        "agents": [],
+    });
+    for (filter, expect) in [
+        ("orgs='s1'", true),
+        ("orgs.sourcedId='s2'", true),
+        ("orgs='s3'", false),
+        ("orgs!='s1'", false),
+        ("orgs!='s3'", true),
+        ("grades='10'", true),
+        ("grades>'09'", true),
+        ("grades<'09'", false),
+        // An empty list holds no element equal to anything.
+        ("agents='p1'", false),
+        ("agents!='p1'", true),
+        ("agents.sourcedId!='p1'", true),
+        // A path the elements do not have is no field at all.
+        ("grades.sourcedId!='x'", false),
+    ] {
+        assert_eq!(
+            matches(&u, &parse_filter(filter).unwrap()),
+            expect,
+            "{filter}"
+        );
+    }
+}
+
+/// The legacy shape still filters as it always did: bare ids and JSON
+/// booleans.
+#[test]
+fn the_legacy_shape_filters_as_before() {
+    let e = json!({"sourcedId": "e1", "school": "s1", "primary": false, "orgs": ["s1"]});
+    for (filter, expect) in [
+        ("school='s1'", true),
+        ("primary='false'", true),
+        ("primary=true", false),
+        ("orgs='s1'", true),
+        // A bare id has no fields.
+        ("school.sourcedId='s1'", false),
+    ] {
+        assert_eq!(
+            matches(&e, &parse_filter(filter).unwrap()),
+            expect,
+            "{filter}"
+        );
+    }
+}
+
+#[test]
+fn guid_refs_sort_by_sourced_id_in_any_container() {
+    struct Row {
+        json: Value,
+    }
+    let mut rows: Vec<Row> = ["c", "a", "b"]
+        .iter()
+        .map(|id| Row {
+            json: json!({"sourcedId": format!("e-{id}"), "class": guid("class", id)}),
+        })
+        .collect();
+    sort_items(&mut rows, "class", false, |r| &r.json);
+    let ids: Vec<_> = rows.iter().map(|r| r.json["sourcedId"].clone()).collect();
+    assert_eq!(ids, vec![json!("e-a"), json!("e-b"), json!("e-c")]);
+    sort_items(&mut rows, "class.sourcedId", true, |r| &r.json);
+    let ids: Vec<_> = rows.iter().map(|r| r.json["sourcedId"].clone()).collect();
+    assert_eq!(ids, vec![json!("e-c"), json!("e-b"), json!("e-a")]);
 }

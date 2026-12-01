@@ -7,9 +7,15 @@
 //! unsorted data: a consumer asking for students and receiving everyone will
 //! import everyone.
 //!
-//! Applied to the serialized JSON of each item (the camelCase shapes the API
-//! actually returns), after scope redaction and before pagination, so
-//! `X-Total-Count` counts what the filter matched. The grammar is the spec's:
+//! Applied to each item's JSON in the OneRoster 1.1 standard shape (the
+//! camelCase field names the API returns, references as GUIDRefs, booleans
+//! as `"true"`/`"false"`), whichever format `[oneroster_api]` serves, after
+//! scope redaction and before pagination, so `X-Total-Count` counts what the
+//! filter matched and a filter selects the same rows in either format. A
+//! GUIDRef compares and sorts as its sourcedId, so `school='s1'` and
+//! `school.sourcedId='s1'` mean the same; a path through a list
+//! (`orgs='s1'`, `orgs.sourcedId='s1'`, `grades='09'`) asks whether any
+//! element matches, and `!=` whether none equals. The grammar is the spec's:
 //! predicates joined by a single `AND` or `OR` (no mixed precedence in
 //! OneRoster 1.1), values single-quoted, operators `= != > >= < <= ~`.
 //! A filter that does not parse is a 400, not an empty result — an integrator
@@ -176,13 +182,64 @@ fn find_outside_quotes(input: &str, symbol: &str) -> Option<usize> {
     None
 }
 
-/// Look up a possibly-dotted field in the item's JSON (`metadata.grade`).
+/// A GUIDRef (`{"href", "sourcedId", "type"}`) stands for the entity it
+/// names: a filter or a sort reads its sourcedId.
+fn as_ref_id(v: &Value) -> &Value {
+    match v.get("sourcedId") {
+        Some(id @ Value::String(_)) if v.get("type").is_some() => id,
+        _ => v,
+    }
+}
+
+/// Look up a possibly-dotted field in the item's JSON (`metadata.grade`),
+/// for sorting: the value itself, a GUIDRef read as its sourcedId.
 fn lookup<'a>(item: &'a Value, field: &str) -> Option<&'a Value> {
     let mut current = item;
     for part in field.split('.') {
         current = current.get(part)?;
     }
-    Some(current)
+    Some(as_ref_id(current))
+}
+
+/// What a dotted field names in an item, for a filter.
+enum Found<'a> {
+    /// A path through objects: one value.
+    One(&'a Value),
+    /// A path that crosses a list: each element's value.
+    Each(Vec<&'a Value>),
+}
+
+/// `None` when the item does not carry `field` at all. A list met on the
+/// way, or at the end, stands for its elements, so `orgs` and
+/// `orgs.sourcedId` both name each of a user's orgs; a GUIDRef reads as its
+/// sourcedId.
+fn find<'a>(item: &'a Value, field: &str) -> Option<Found<'a>> {
+    let mut crossed_list = false;
+    let mut spread = |values: Vec<&'a Value>| -> Vec<&'a Value> {
+        let mut out = Vec::with_capacity(values.len());
+        for v in values {
+            match v {
+                Value::Array(items) => {
+                    crossed_list = true;
+                    out.extend(items.iter());
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    let mut values = vec![item];
+    for part in field.split('.') {
+        values = spread(values)
+            .into_iter()
+            .map(|v| v.get(part))
+            .collect::<Option<Vec<_>>>()?;
+    }
+    let values: Vec<&Value> = spread(values).into_iter().map(as_ref_id).collect();
+    Some(match (crossed_list, values.as_slice()) {
+        (false, [one]) => Found::One(one),
+        _ => Found::Each(values),
+    })
 }
 
 /// Compare a JSON value against a filter string: numerically when both sides
@@ -204,22 +261,32 @@ fn compare(actual: &Value, expected: &str) -> Option<Ordering> {
 }
 
 fn predicate_matches(item: &Value, p: &Predicate) -> bool {
-    let Some(actual) = lookup(item, &p.field) else {
+    match find(item, &p.field) {
         // A field the entity does not carry matches nothing — `!=` included,
         // because "every org, since none of them has a familyName" is never
         // what an integrator meant.
-        return false;
-    };
-    if p.op == FilterOp::Contains {
+        None => false,
+        Some(Found::One(actual)) => value_matches(actual, p.op, &p.value),
+        // A list: `!=` asks that no element equals the value (a user in no
+        // org is in none of them); every other operator, that one satisfies it.
+        Some(Found::Each(values)) if p.op == FilterOp::Ne => !values
+            .iter()
+            .any(|v| value_matches(v, FilterOp::Eq, &p.value)),
+        Some(Found::Each(values)) => values.iter().any(|v| value_matches(v, p.op, &p.value)),
+    }
+}
+
+fn value_matches(actual: &Value, op: FilterOp, expected: &str) -> bool {
+    if op == FilterOp::Contains {
         return match actual {
-            Value::String(s) => s.to_lowercase().contains(&p.value.to_lowercase()),
+            Value::String(s) => s.to_lowercase().contains(&expected.to_lowercase()),
             _ => false,
         };
     }
-    let Some(ordering) = compare(actual, &p.value) else {
+    let Some(ordering) = compare(actual, expected) else {
         return false;
     };
-    match p.op {
+    match op {
         FilterOp::Eq => ordering == Ordering::Equal,
         FilterOp::Ne => ordering != Ordering::Equal,
         FilterOp::Gt => ordering == Ordering::Greater,
@@ -237,11 +304,12 @@ pub fn matches(item: &Value, filter: &Filter) -> bool {
     }
 }
 
-/// Sort by one field. Items missing the field sort last either way — a
-/// vendor paging through sorted output must meet every row exactly once, so
-/// absent values need a stable home.
-pub fn sort_items(items: &mut [Value], field: &str, descending: bool) {
+/// Sort by one field of the JSON `json` reads from each item. Items missing
+/// the field sort last either way — a vendor paging through sorted output
+/// must meet every row exactly once, so absent values need a stable home.
+pub fn sort_items<T>(items: &mut [T], field: &str, descending: bool, json: impl Fn(&T) -> &Value) {
     items.sort_by(|a, b| {
+        let (a, b) = (json(a), json(b));
         let ordering = match (lookup(a, field), lookup(b, field)) {
             (Some(x), Some(y)) => json_cmp(x, y),
             (Some(_), None) => Ordering::Less,

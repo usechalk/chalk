@@ -7,6 +7,7 @@
 //! written, and deriving it from the text is what keeps a hand-maintained
 //! table in `repository.rs` honest when someone edits a method body.
 
+mod absence;
 mod atomicity;
 mod parity;
 mod upserts;

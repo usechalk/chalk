@@ -1113,6 +1113,9 @@ struct SyncRunView {
     courses_synced: i64,
     classes_synced: i64,
     enrollments_synced: i64,
+    /// What a completed run held back (the mass-deletion guard); empty
+    /// when nothing.
+    warning: String,
 }
 
 impl SyncRunView {
@@ -1142,6 +1145,7 @@ impl SyncRunView {
             courses_synced: run.courses_synced,
             classes_synced: run.classes_synced,
             enrollments_synced: run.enrollments_synced,
+            warning: run.warning.clone().unwrap_or_default(),
         }
     }
 }
@@ -1259,22 +1263,19 @@ struct GoogleSyncUserView {
     google_email: String,
     google_ou: String,
     sync_status: String,
+    /// Why, for a conflict; empty otherwise.
+    status_reason: String,
     last_synced_at: String,
 }
 
 impl GoogleSyncUserView {
     fn from_model(state: &chalk_core::models::google_sync::GoogleSyncUserState) -> Self {
-        let sync_status = match state.sync_status {
-            chalk_core::models::google_sync::GoogleSyncStatus::Pending => "Pending",
-            chalk_core::models::google_sync::GoogleSyncStatus::Synced => "Synced",
-            chalk_core::models::google_sync::GoogleSyncStatus::Error => "Error",
-            chalk_core::models::google_sync::GoogleSyncStatus::Suspended => "Suspended",
-        };
         Self {
             user_sourced_id: state.user_sourced_id.clone(),
             google_email: state.google_email.clone().unwrap_or_default(),
             google_ou: state.google_ou.clone().unwrap_or_default(),
-            sync_status: sync_status.to_string(),
+            sync_status: state.sync_status.label().to_string(),
+            status_reason: state.status_reason.clone().unwrap_or_default(),
             last_synced_at: state
                 .last_synced_at
                 .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
@@ -1972,6 +1973,21 @@ pub async fn run_admin_console_sync(
         for demographics in &payload.demographics {
             repo.upsert_demographics(demographics).await?;
         }
+        // Absences, exactly as `chalk sync` sweeps them: only once the whole
+        // payload is written, only for collections the snapshot holds
+        // completely, behind the mass-deletion guard.
+        let max_fraction = config.sis.max_deletion_fraction;
+        let sweeps = chalk_core::sync::sweep_absences(
+            repo,
+            provider_label,
+            &payload,
+            max_fraction,
+            chalk_core::sync::SweepMode::Apply,
+        )
+        .await?;
+        if let Some(warning) = chalk_core::models::sync::sweep_warning(&sweeps, max_fraction) {
+            repo.set_sync_warning(sync_run.id, &warning).await?;
+        }
         Ok::<_, ChalkError>(payload)
     }
     .await;
@@ -2179,8 +2195,7 @@ pub async fn run_ad_sync_for_tenant(
 ) -> Result<(), chalk_core::error::ChalkError> {
     use chalk_core::error::ChalkError;
 
-    let client = chalk_ad_sync::client::AdClient::new(&config.ad_sync.connection)
-        .with_schema(config.ad_sync.options.schema);
+    let client = chalk_ad_sync::client::AdClient::for_sync(&config.ad_sync);
     let engine = chalk_ad_sync::sync::AdSyncEngine::new(repo, client, config.ad_sync.clone());
     engine
         .run_sync(config.ad_sync.options.dry_run, false)
@@ -5051,28 +5066,46 @@ pub(crate) mod tests {
             google_ou: Some("/Students/HS/09".to_string()),
             field_hash: "abc123".to_string(),
             sync_status: GoogleSyncStatus::Synced,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
         state.repo.upsert_sync_state(&sync_state).await.unwrap();
 
-        let app = router(state);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/google-sync/users")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = get_body(response).await;
+        let page = |state: Arc<AppState>| async move {
+            let response = router(state)
+                .oneshot(
+                    Request::builder()
+                        .uri("/google-sync/users")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            get_body(response).await
+        };
+        let html = page(state.clone()).await;
         assert!(html.contains("user-001"));
         assert!(html.contains("jdoe@school.edu"));
         assert!(html.contains("/Students/HS/09"));
         assert!(html.contains("Synced"));
+
+        // A conflict shows as such, with the reason an operator acts on.
+        state
+            .repo
+            .upsert_sync_state(&GoogleSyncUserState {
+                google_id: None,
+                sync_status: GoogleSyncStatus::Conflict,
+                status_reason: Some("held by an unmarked account".to_string()),
+                ..sync_state
+            })
+            .await
+            .unwrap();
+        let html = page(state).await;
+        assert!(html.contains("Conflict"));
+        assert!(html.contains("held by an unmarked account"));
     }
 
     #[tokio::test]
@@ -6614,6 +6647,105 @@ pub(crate) mod tests {
         assert_eq!(run.id, 1, "one row, not a Running one plus a Failed one");
     }
 
+    /// The console's "sync now" sweeps absences exactly as `chalk sync`
+    /// does: a bulk snapshot marks the missing user, one that would mark too
+    /// many trips the mass-deletion guard and puts its warning on the run
+    /// the dashboard shows, and a collection the bundle leaves out is not
+    /// swept at all.
+    #[tokio::test]
+    async fn a_console_sync_marks_absences_behind_the_guard() {
+        use chalk_core::config::SisProvider;
+        use chalk_core::connectors::SyncPayload;
+        use chalk_core::models::common::{OrgType, RoleType, Status};
+        use chalk_core::models::org::Org;
+        use chalk_core::models::sync::SyncStatus;
+        use chalk_core::models::user::User;
+        use chalk_core::oneroster_csv::write_oneroster_csv;
+        let user = |id: &str| User {
+            sourced_id: id.into(),
+            status: Status::Active,
+            date_last_modified: chrono::Utc::now(),
+            metadata: None,
+            username: id.into(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "A".into(),
+            family_name: "B".into(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec!["org-1".into()],
+            grades: vec![],
+        };
+        // Chalk's writer declares every file it writes `bulk`.
+        let bundle = |dir: &std::path::Path, users: &[&str]| {
+            let payload = SyncPayload {
+                orgs: vec![Org {
+                    sourced_id: "org-1".into(),
+                    status: Status::Active,
+                    date_last_modified: chrono::Utc::now(),
+                    metadata: None,
+                    name: "District".into(),
+                    org_type: OrgType::District,
+                    identifier: None,
+                    parent: None,
+                    children: vec![],
+                }],
+                users: users.iter().map(|id| user(id)).collect(),
+                ..Default::default()
+            };
+            write_oneroster_csv(&payload, dir).unwrap();
+        };
+        let state = test_state().await;
+        let mut config = state.config.clone();
+        config.sis.provider = Some(SisProvider::OneRosterCsv);
+        config.sis.max_deletion_fraction = 0.4;
+        let sync = |users: &'static [&'static str]| {
+            let (repo, mut config) = (state.repo.clone(), config.clone());
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                bundle(dir.path(), users);
+                config.sis.csv_dir = Some(dir.path().display().to_string());
+                run_admin_console_sync(repo.as_ref(), &config, "oneroster_csv")
+                    .await
+                    .unwrap();
+                repo.get_latest_sync_run("oneroster_csv")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let status = |id: &'static str| {
+            let repo = state.repo.clone();
+            async move { repo.get_user(id).await.unwrap().unwrap().status }
+        };
+
+        sync(&["u1", "u2", "u3"]).await;
+        let run = sync(&["u1", "u2"]).await;
+        assert_eq!((run.status, run.warning), (SyncStatus::Completed, None));
+        assert_eq!(status("u3").await, Status::ToBeDeleted);
+
+        // One of the two active users left: 50%, more than the 40% allowed,
+        // so nobody is marked and the run says why.
+        let run = sync(&["u1"]).await;
+        assert_eq!(run.status, SyncStatus::Completed);
+        let warning = run
+            .warning
+            .clone()
+            .expect("the guard's refusal is on the run");
+        assert!(warning.contains("mass-deletion guard"), "{warning}");
+        assert_eq!(status("u2").await, Status::Active);
+        assert_eq!(SyncRunView::from_model(&run).warning, warning);
+        // A bundle with no users writes users.csv `absent`: not swept.
+        let run = sync(&[]).await;
+        assert_eq!(run.warning, None);
+        assert_eq!(status("u1").await, Status::Active);
+    }
+
     /// Regression (GoogleSyncRunGuard `RefusedOnlyByAnotherRun`): the
     /// console runner opened its row, then the engine opened a second one
     /// and refused because of the first, so every "Sync to Google" click
@@ -6867,6 +6999,7 @@ pub(crate) mod tests {
                 city_of_birth: None,
                 public_school_residence_status: None,
             }],
+            snapshot: Default::default(),
         };
         let changeset = full_sync_changeset(&payload, 7).unwrap();
         assert_eq!(changeset.sync_run_id, 7);

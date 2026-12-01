@@ -33,6 +33,9 @@ pub struct ChalkConfig {
     pub marketplace: MarketplaceConfig,
     #[serde(default)]
     pub helpdesk: HelpdeskConfig,
+    /// Chalk's own OneRoster 1.1 REST API (`/api/oneroster/v1p1`).
+    #[serde(default)]
+    pub oneroster_api: OneRosterApiConfig,
     /// Outbound mail. Absent means Chalk sends none — see [`crate::mail`].
     #[serde(default)]
     pub mail: Option<crate::mail::SmtpConfig>,
@@ -251,6 +254,29 @@ pub struct SisConfig {
     /// manifest.csv selecting which files to load.
     #[serde(default)]
     pub csv_dir: Option<String>,
+    /// The mass-deletion guard: the largest fraction of a collection's
+    /// active records one complete snapshot may mark `tobedeleted` because
+    /// they are missing from it. More than that and the run marks none of
+    /// that collection and carries a warning instead, so an SIS outage that
+    /// returns an empty roster never deprovisions the district. `1.0` is no
+    /// limit, `0.0` never marks anything. Applies to `chalk import` too.
+    #[serde(default = "default_max_deletion_fraction")]
+    pub max_deletion_fraction: f64,
+}
+
+fn default_max_deletion_fraction() -> f64 {
+    crate::models::sync::DEFAULT_MAX_DELETION_FRACTION
+}
+
+/// `sis.max_deletion_fraction` must be a fraction: between 0.0 and 1.0.
+pub fn validate_max_deletion_fraction(fraction: f64) -> Result<()> {
+    if (0.0..=1.0).contains(&fraction) {
+        Ok(())
+    } else {
+        Err(ChalkError::Config(format!(
+            "sis.max_deletion_fraction must be between 0.0 and 1.0 (1.0 = no limit), got {fraction}"
+        )))
+    }
 }
 
 /// Custom deserializer for `SisConfig::provider` that accepts a bare string
@@ -280,6 +306,7 @@ impl Default for SisConfig {
             client_secret: String::new(),
             sync_schedule: default_sync_schedule(),
             csv_dir: None,
+            max_deletion_fraction: default_max_deletion_fraction(),
         }
     }
 }
@@ -430,6 +457,10 @@ pub struct GoogleSyncConfig {
     pub workspace_domain: Option<String>,
     #[serde(default)]
     pub ou_mapping: Option<OuMappingConfig>,
+    /// Which Google accounts already holding a planned address a sync may
+    /// adopt: `"marker"` (default) or `"email"`. See docs/google-sync.md.
+    #[serde(default)]
+    pub adopt_existing: crate::models::google_sync::AdoptExisting,
 }
 
 /// ChromeOS device sync configuration.
@@ -568,11 +599,52 @@ pub struct AgentConfig {
     pub enabled: bool,
 }
 
-/// Anonymous telemetry configuration.
+/// Anonymous telemetry: off unless the operator turns it on
+/// (formal/tla/Telemetry.tla). `chalk serve` then sends one report a few
+/// minutes after startup and one a day after that.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelemetryConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Where reports go instead of the Chalk project's endpoint, e.g. a
+    /// collector of the district's own. Unset: the default endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+/// The only hosts a telemetry `endpoint` may reach over plain `http://`:
+/// this machine, for testing a collector locally (Telemetry.tla's
+/// PlainHttpHosts).
+pub const TELEMETRY_PLAIN_HTTP_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
+
+impl TelemetryConfig {
+    /// A set `endpoint` must be an absolute URL with a host, and `https://`
+    /// unless that host is this machine. Checked whether or not telemetry is
+    /// enabled: a set-but-wrong value is a typo, and catching it at startup
+    /// beats a warning logged once a day once someone turns telemetry on.
+    pub fn validate(&self) -> Result<()> {
+        let Some(endpoint) = self.endpoint.as_deref() else {
+            return Ok(());
+        };
+        let rejected = |why: &str| {
+            Err(ChalkError::Config(format!(
+                "chalk.telemetry.endpoint \"{endpoint}\" {why}"
+            )))
+        };
+        let host = url_host(endpoint).filter(|h| !h.is_empty());
+        let Some(host) = host.filter(|_| is_http_url(endpoint)) else {
+            return rejected(
+                "is not an absolute URL with a host; write one like \
+                 \"https://telemetry.example.org/v1/report\", or remove the key to use the default",
+            );
+        };
+        if endpoint.starts_with("http://") && !TELEMETRY_PLAIN_HTTP_HOSTS.contains(&host) {
+            return rejected(
+                "must use https://; plain http:// is accepted only for localhost or 127.0.0.1",
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Helpdesk behaviour: how long a district gives itself to answer.
@@ -761,6 +833,29 @@ pub struct MarketplaceConfig {
     pub enabled: bool,
 }
 
+/// `[oneroster_api]`: how Chalk's OneRoster REST API writes its responses
+/// (docs/oneroster-api.md, formal/tla/OneRosterApiQuery.tla).
+///
+/// Unknown keys are refused: `legacy_fromat = true` loading as "standard"
+/// would change the shape every integrator receives with nothing in the
+/// logs to say why.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OneRosterApiConfig {
+    /// Serve the shape Chalk served up to 1.47 (bare-id references, JSON
+    /// booleans) instead of the OneRoster 1.1 binding (GUIDRef objects,
+    /// `"true"`/`"false"`). Off by default.
+    #[serde(default)]
+    pub legacy_format: bool,
+}
+
+impl OneRosterApiConfig {
+    /// The wire format this configuration selects.
+    pub fn format(&self) -> crate::models::common::wire::Format {
+        crate::models::common::wire::Format::from_legacy_flag(self.legacy_format)
+    }
+}
+
 /// Active Directory sync configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AdSyncConfig {
@@ -778,6 +873,19 @@ pub struct AdSyncConfig {
     pub passwords: Option<AdPasswordConfig>,
     #[serde(default)]
     pub options: AdSyncOptions,
+    /// The directory server: `"active_directory"` (the default) or
+    /// `"openldap"`. Unset, the older `options.schema` decides, so a config
+    /// written before this key existed reads exactly as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<DirectoryKind>,
+}
+
+impl AdSyncConfig {
+    /// The directory server this config provisions: `directory`, else the
+    /// deprecated `options.schema`, else Active Directory.
+    pub fn directory(&self) -> DirectoryKind {
+        self.directory.unwrap_or(self.options.schema)
+    }
 }
 
 /// AD LDAP connection settings.
@@ -843,24 +951,12 @@ fn default_min_password_length() -> usize {
     12
 }
 
-/// AD sync behavior options.
-/// Directory schema flavor. Defaults to Active Directory; switch to
-/// `OpenLdap` for stock OpenLDAP servers (the integration test target,
-/// or a self-hosted directory using the standard `inetOrgPerson` schema).
-///
-/// Why this exists: AD's user schema is Microsoft-specific
-/// (`objectClass=user`, `sAMAccountName`, `userAccountControl`,
-/// `unicodePwd`). None of those exist in the stock OpenLDAP schema, so
-/// adds against an OpenLDAP server return `rc=21 invalidAttributeSyntax`
-/// without this flag.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdSchemaFlavor {
-    #[default]
-    ActiveDirectory,
-    OpenLdap,
-}
+pub use crate::models::ad_sync::DirectoryKind;
 
+/// The former name of [`DirectoryKind`], kept for code written against it.
+pub type AdSchemaFlavor = DirectoryKind;
+
+/// AD sync behavior options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdSyncOptions {
     /// Whether to create new AD accounts for roster users.
@@ -884,11 +980,11 @@ pub struct AdSyncOptions {
     /// Preview mode — log changes without applying.
     #[serde(default)]
     pub dry_run: bool,
-    /// Directory schema flavor. Set to `open_ldap` when targeting a stock
-    /// OpenLDAP server (e.g. for testing or a self-hosted directory).
-    /// Defaults to `active_directory` for backwards compatibility.
+    /// Deprecated: use `[ad_sync] directory`. Still read when `directory`
+    /// is unset (`open_ldap` and `openldap` both mean OpenLDAP); read it
+    /// through [`AdSyncConfig::directory`].
     #[serde(default)]
-    pub schema: AdSchemaFlavor,
+    pub schema: DirectoryKind,
 }
 
 impl Default for AdSyncOptions {
@@ -901,7 +997,7 @@ impl Default for AdSyncOptions {
             manage_groups: false,
             sync_passwords: false,
             dry_run: false,
-            schema: AdSchemaFlavor::default(),
+            schema: DirectoryKind::default(),
         }
     }
 }
@@ -1101,6 +1197,20 @@ pub fn is_http_url(s: &str) -> bool {
     })
 }
 
+/// The host of an `http://` or `https://` URL, without user info or port
+/// (`[::1]` keeps its brackets). `None` for any other scheme.
+fn url_host(s: &str) -> Option<&str> {
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    Some(match host_port.find(']') {
+        Some(end) if host_port.starts_with('[') => &host_port[..=end],
+        _ => host_port.split(':').next().unwrap_or(""),
+    })
+}
+
 fn default_webhook_security() -> WebhookSecurityMode {
     WebhookSecurityMode::SignOnly
 }
@@ -1179,6 +1289,10 @@ impl ChalkConfig {
                 }
             }
         }
+
+        self.chalk.telemetry.validate()?;
+
+        validate_max_deletion_fraction(self.sis.max_deletion_fraction)?;
 
         // SIS validation. base_url is required for the network connectors;
         // the CSV connector uses csv_dir instead and has no remote endpoint.
@@ -1344,6 +1458,17 @@ impl ChalkConfig {
                     "ad_sync.connection.base_dn is required when AD Sync is enabled".into(),
                 ));
             }
+            // The deprecated key only ever named OpenLDAP on purpose (its
+            // default is AD), so only that can contradict the new one.
+            if self.ad_sync.directory == Some(DirectoryKind::ActiveDirectory)
+                && self.ad_sync.options.schema == DirectoryKind::OpenLdap
+            {
+                return Err(ChalkError::Config(
+                    "ad_sync.directory = \"active_directory\" contradicts the deprecated \
+                     ad_sync.options.schema = \"open_ldap\"; remove options.schema"
+                        .into(),
+                ));
+            }
         }
 
         Ok(())
@@ -1373,6 +1498,7 @@ impl ChalkConfig {
             agent: AgentConfig::default(),
             marketplace: MarketplaceConfig::default(),
             helpdesk: HelpdeskConfig::default(),
+            oneroster_api: OneRosterApiConfig::default(),
             mail: None,
             sso_partners: Vec::new(),
             webhooks: Vec::new(),
@@ -1470,6 +1596,70 @@ enabled = false
 [marketplace]
 enabled = false
 "#;
+
+    /// An enabled `[ad_sync]` with the given extra lines, parsed.
+    fn ad_sync_config(extra: &str) -> std::result::Result<ChalkConfig, toml::de::Error> {
+        toml::from_str(&format!(
+            r#"
+[chalk]
+instance_name = "Test"
+data_dir = "/tmp/chalk"
+
+[ad_sync]
+enabled = true
+{extra}
+
+[ad_sync.connection]
+server = "ldaps://dc.example.com"
+bind_dn = "cn=chalk,dc=example,dc=com"
+base_dn = "dc=example,dc=com"
+"#
+        ))
+    }
+
+    /// `[ad_sync] directory`: Active Directory unless set, OpenLDAP when
+    /// asked, and the older `options.schema` still honoured when it is not.
+    #[test]
+    fn the_ad_sync_directory_defaults_to_active_directory() {
+        let cfg = ad_sync_config("").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.ad_sync.directory(), DirectoryKind::ActiveDirectory);
+        let written: toml::Value = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(
+            written["ad_sync"].get("directory").is_none(),
+            "an unset key is not written back out"
+        );
+
+        let cfg = ad_sync_config("directory = \"openldap\"").unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.ad_sync.directory(), DirectoryKind::OpenLdap);
+        let cfg = ad_sync_config("directory = \"active_directory\"").unwrap();
+        assert_eq!(cfg.ad_sync.directory(), DirectoryKind::ActiveDirectory);
+
+        let legacy = ad_sync_config("[ad_sync.options]\nschema = \"open_ldap\"").unwrap();
+        legacy.validate().unwrap();
+        assert_eq!(legacy.ad_sync.directory(), DirectoryKind::OpenLdap);
+    }
+
+    #[test]
+    fn an_unknown_or_contradicted_ad_sync_directory_is_refused() {
+        let err = ad_sync_config("directory = \"novell\"").unwrap_err();
+        assert!(err.to_string().contains("novell"), "{err}");
+
+        let both = ad_sync_config(
+            "directory = \"active_directory\"\n[ad_sync.options]\nschema = \"open_ldap\"",
+        )
+        .unwrap();
+        let err = both.validate().unwrap_err();
+        assert!(err.to_string().contains("options.schema"), "{err}");
+
+        // The new key agreeing with (or overriding a default) old one is fine.
+        let agree =
+            ad_sync_config("directory = \"openldap\"\n[ad_sync.options]\nschema = \"open_ldap\"")
+                .unwrap();
+        agree.validate().unwrap();
+        assert_eq!(agree.ad_sync.directory(), DirectoryKind::OpenLdap);
+    }
 
     fn parse_sample() -> ChalkConfig {
         toml::from_str(SAMPLE_TOML).expect("sample TOML should parse")
@@ -1832,6 +2022,106 @@ data_dir = "/tmp/chalk"
         assert_eq!(cfg.chalk.instance_name, "Test");
         assert!(!cfg.sis.enabled);
         assert!(!cfg.idp.enabled);
+        // Telemetry is opt-in: a config that never mentions it sends nothing.
+        assert!(!cfg.chalk.telemetry.enabled);
+        assert!(cfg.chalk.telemetry.endpoint.is_none());
+    }
+
+    /// A self-hosted operator can point reports at a collector of their own,
+    /// and an unset endpoint is not written back out as an empty one.
+    #[test]
+    fn telemetry_endpoint_parses_and_stays_optional() {
+        let cfg: ChalkConfig = toml::from_str(
+            r#"
+[chalk]
+instance_name = "Test"
+data_dir = "/tmp/chalk"
+
+[chalk.telemetry]
+enabled = true
+endpoint = "https://telemetry.district.example/v1/report"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.chalk.telemetry.enabled);
+        assert_eq!(
+            cfg.chalk.telemetry.endpoint.as_deref(),
+            Some("https://telemetry.district.example/v1/report")
+        );
+        let written = toml::Value::try_from(ChalkConfig::generate_default()).unwrap();
+        assert!(written["chalk"]["telemetry"].get("endpoint").is_none());
+    }
+
+    /// The default config with telemetry `endpoint` set to `endpoint`.
+    fn with_telemetry_endpoint(endpoint: Option<&str>) -> ChalkConfig {
+        let mut cfg = ChalkConfig::generate_default();
+        cfg.chalk.telemetry.endpoint = endpoint.map(str::to_string);
+        cfg
+    }
+
+    /// A malformed or clear-text-to-elsewhere endpoint stops startup with an
+    /// error naming the key, whether or not telemetry is on; an unset one, an
+    /// https URL, and http to this machine pass.
+    #[test]
+    fn telemetry_endpoint_must_be_an_https_url_unless_local() {
+        for ok in [
+            None,
+            Some("https://telemetry.district.example/v1/report"),
+            Some("https://user@telemetry.district.example:8443/r?x=1"),
+            Some("http://localhost:8080/report"),
+            Some("http://127.0.0.1:9000"),
+        ] {
+            let cfg = with_telemetry_endpoint(ok);
+            assert!(cfg.validate().is_ok(), "{ok:?} should be accepted");
+        }
+        for (bad, says) in [
+            ("telemetry.district.example/v1/report", "absolute URL"),
+            ("https://", "absolute URL"),
+            ("https://:443/report", "absolute URL"),
+            ("", "absolute URL"),
+            ("ftp://telemetry.district.example/r", "absolute URL"),
+            ("https://telemetry district.example/r", "absolute URL"),
+            ("http://telemetry.district.example/v1/report", "https://"),
+            ("http://localhost.district.example/r", "https://"),
+            ("http://user@10.0.0.5:8080/r", "https://"),
+        ] {
+            let mut cfg = with_telemetry_endpoint(Some(bad));
+            for enabled in [true, false] {
+                cfg.chalk.telemetry.enabled = enabled;
+                let err = cfg.validate().unwrap_err().to_string();
+                assert!(
+                    err.contains("chalk.telemetry.endpoint") && err.contains(says),
+                    "{bad:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn url_host_drops_user_info_and_port() {
+        assert_eq!(url_host("https://a@b.example:8443/x"), Some("b.example"));
+        assert_eq!(url_host("http://127.0.0.1:80"), Some("127.0.0.1"));
+        assert_eq!(url_host("http://[::1]:8080/x"), Some("[::1]"));
+        assert_eq!(url_host("https://:443/x"), Some(""));
+        assert_eq!(url_host("ftp://b.example"), None);
+    }
+
+    /// The endpoint rule is Telemetry.tla's: plain http only to
+    /// PlainHttpHosts, and a config breaking it is rejected at validation.
+    #[test]
+    fn conforms_to_tla_telemetry_endpoint() {
+        let spec = chalk_formal::Spec::load("Telemetry");
+        spec.assert_strings("PlainHttpHosts", TELEMETRY_PLAIN_HTTP_HOSTS);
+        for host in spec.strings("PlainHttpHosts") {
+            let local = format!("http://{host}:8080/report");
+            assert!(with_telemetry_endpoint(Some(&local)).validate().is_ok());
+            let secure = format!("https://{host}/report");
+            assert!(with_telemetry_endpoint(Some(&secure)).validate().is_ok());
+        }
+        let rejected = with_telemetry_endpoint(Some("http://telemetry.district.example/r"))
+            .validate()
+            .is_err();
+        spec.assert_value("ValidatesEndpoint", rejected);
     }
 
     #[test]
@@ -2171,6 +2461,22 @@ org_unit_filter = "/Students"
     }
 
     #[test]
+    fn google_sync_adopt_existing_parses_and_defaults_to_marker() {
+        use crate::models::google_sync::AdoptExisting;
+        let with = |line: &str| {
+            toml::from_str::<ChalkConfig>(&format!(
+                "[chalk]\ninstance_name = \"T\"\ndata_dir = \"/tmp\"\n[google_sync]\n{line}\n"
+            ))
+        };
+        let unset = with("enabled = false").unwrap();
+        assert_eq!(unset.google_sync.adopt_existing, AdoptExisting::Marker);
+        let email = with("adopt_existing = \"email\"").unwrap();
+        assert_eq!(email.google_sync.adopt_existing, AdoptExisting::Email);
+        // A misspelt mode is refused at load, never read as the default.
+        assert!(with("adopt_existing = \"emails\"").is_err());
+    }
+
+    #[test]
     fn validate_google_sync_key_file_must_exist() {
         let mut cfg = ChalkConfig::generate_default();
         cfg.google_sync.enabled = true;
@@ -2292,6 +2598,50 @@ data_dir = "/tmp"
             toml::from_str(&src).map_err(|e| ChalkError::Config(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// `[sis] max_deletion_fraction`: 0.2 unless set, and only a fraction
+    /// loads -- a typo'd 20 (meaning percent) is refused, not read as "no
+    /// limit".
+    #[test]
+    fn max_deletion_fraction_defaults_to_a_fifth_and_must_be_a_fraction() {
+        let unset = with_webhooks("").unwrap();
+        assert_eq!(
+            unset.sis.max_deletion_fraction,
+            crate::models::sync::DEFAULT_MAX_DELETION_FRACTION
+        );
+        assert_eq!(unset.sis.max_deletion_fraction, 0.2);
+        let set = with_webhooks("[sis]\nmax_deletion_fraction = 1.0\n").unwrap();
+        assert_eq!(set.sis.max_deletion_fraction, 1.0);
+        for bad in ["20", "-0.1", "1.5", "nan"] {
+            let err = with_webhooks(&format!("[sis]\nmax_deletion_fraction = {bad}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("max_deletion_fraction"), "{bad}: {err}");
+        }
+        assert!(validate_max_deletion_fraction(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn conforms_to_tla_chalk_config_deletion_fraction() {
+        let spec = chalk_formal::Spec::load("ChalkConfig");
+        let range = spec.value("MaxDeletionPercentRange");
+        let chalk_formal::Value::Set(samples) = spec.value("MaxDeletionPercentSamples") else {
+            panic!("MaxDeletionPercentSamples is a set");
+        };
+        let chalk_formal::Value::Set(accepted) = range else {
+            panic!("MaxDeletionPercentRange is a set");
+        };
+        for sample in samples {
+            let chalk_formal::Value::Int(percent) = sample else {
+                panic!("{sample} is not an integer");
+            };
+            assert_eq!(
+                validate_max_deletion_fraction(percent as f64 / 100.0).is_ok(),
+                accepted.contains(&chalk_formal::Value::Int(percent)),
+                "{percent}%"
+            );
+        }
     }
 
     /// The partner docs' own example: `security_mode` and a nested
@@ -2470,6 +2820,35 @@ excluded_fields = ["demographics.birthDate"]
                 "scoping.{key}x should be refused"
             );
         }
+        // [oneroster_api]: each key the spec lists loads, a near miss does not.
+        for key in spec.strings("OneRosterApiKeys") {
+            let table = format!("[oneroster_api]\n{key} = true\n");
+            assert!(with_webhooks(&table).is_ok(), "{key} should be accepted");
+            let typo = format!("[oneroster_api]\n{key}x = true\n");
+            assert!(with_webhooks(&typo).is_err(), "{key}x should be refused");
+        }
+    }
+
+    /// `[oneroster_api] legacy_format` selects the wire format; absent, the
+    /// OneRoster 1.1 binding is served.
+    #[test]
+    fn oneroster_api_legacy_format_selects_the_wire_format() {
+        use crate::models::common::wire::Format;
+        let cfg = with_webhooks("").unwrap();
+        assert_eq!(cfg.oneroster_api, OneRosterApiConfig::default());
+        assert_eq!(cfg.oneroster_api.format(), Format::Standard);
+        let cfg = with_webhooks("[oneroster_api]\nlegacy_format = true\n").unwrap();
+        assert_eq!(cfg.oneroster_api.format(), Format::Legacy);
+        let cfg = with_webhooks("[oneroster_api]\nlegacy_format = false\n").unwrap();
+        assert_eq!(cfg.oneroster_api.format(), Format::Standard);
+        // Not a boolean: refused, not read as either format.
+        assert!(with_webhooks("[oneroster_api]\nlegacy_format = \"yes\"\n").is_err());
+        // The generated default writes the switch out, off.
+        let written = toml::to_string(&ChalkConfig::generate_default()).unwrap();
+        assert!(
+            written.contains("[oneroster_api]\nlegacy_format = false"),
+            "{written}"
+        );
     }
 
     #[test]

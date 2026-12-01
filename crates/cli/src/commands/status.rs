@@ -58,6 +58,9 @@ pub async fn run(config_path: &str) -> anyhow::Result<()> {
             if let Some(ref err) = run.error_message {
                 println!("Error:    {}", err);
             }
+            if let Some(ref warning) = run.warning {
+                println!("Warning:  {}", warning);
+            }
             println!();
         }
         None => {

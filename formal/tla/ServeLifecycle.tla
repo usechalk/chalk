@@ -33,7 +33,8 @@
 (* be cancelled where it stood, so a job mid-run kept its lease and the   *)
 (* next start's sweep failed it. The other workers are still cancelled at *)
 (* exit: a webhook mid-attempt is retried when its lease lapses           *)
-(* (WebhookDelivery), and a missed digest is one email. A SIGKILL from the *)
+(* (WebhookDelivery), a missed digest is one email, and an opt-in          *)
+(* telemetry report in flight is dropped (Telemetry). A SIGKILL from the   *)
 (* runtime's stop timeout is outside the process; then the sweep applies. *)
 (*                                                                         *)
 (* Properties: no request is served before migrations, wiring and the      *)
@@ -58,7 +59,7 @@ StartupSteps == <<"install_signals", "resolve_config", "load_config", "auth_guar
 \* console, the database down, the port taken); each exits non-zero.
 FallibleSteps == {"resolve_config", "load_config", "auth_guard", "migrate", "bind"}
 \* Every long-running task serve spawns, by its supervisor name.
-BackgroundTasks == {"job_worker", "webhook_retry", "fleet_digest"}
+BackgroundTasks == {"job_worker", "webhook_retry", "fleet_digest", "telemetry"}
 \* Started on every install; the others depend on the config.
 AlwaysStarted == {"webhook_retry"}
 \* TRUE: every background task runs under a supervisor that restarts it.

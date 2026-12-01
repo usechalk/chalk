@@ -2,8 +2,9 @@
 //!
 //! Two TLA+ specs model this module. `formal/tla/GoogleUserSync.tla` covers
 //! what a run plans and does per user ([`plan_user`], [`gate_action`], the
-//! payloads) and what it records. `formal/tla/GoogleSyncRunGuard.tla` covers
-//! the run row and the single-live-run guard (`claim_live_run`).
+//! payloads, and what a create does when its address is already taken; see
+//! [`crate::adopt`]) and what it records. `formal/tla/GoogleSyncRunGuard.tla`
+//! covers the run row and the single-live-run guard (`claim_live_run`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,8 +21,12 @@ use chalk_core::models::google_sync::{GoogleSyncRunStatus, GoogleSyncStatus, Goo
 use chalk_core::models::sync::UserFilter;
 use chalk_core::models::user::User;
 
-use crate::client::GoogleAdminClient;
-use crate::models::{GoogleUser, GoogleUserName};
+use crate::adopt::{
+    external_ids_with_marker, identity_marker, marker_of, settle_taken, AdoptedBy, ConflictReason,
+    Directory, Marker, Outcome, Taken,
+};
+use crate::client::{CreateOutcome, GoogleAdminClient};
+use crate::models::{GoogleExternalId, GoogleUser, GoogleUserName};
 use crate::ou::{ensure_ou_path, resolve_ou_path};
 use crate::username::UsernameAllocator;
 
@@ -33,14 +38,47 @@ pub const STALE_RUN_AFTER_HOURS: i64 = 12;
 /// How many recent run rows the single-live-run guard examines.
 const RUN_GUARD_LOOKBACK: i64 = 50;
 
+/// An existing Google account a run took over for a roster user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAdoption {
+    pub user_sourced_id: String,
+    /// The adopted account's primary address.
+    pub address: String,
+    pub by: AdoptedBy,
+}
+
+/// A roster user left without an account because the address planned for
+/// them is held by one the run may not adopt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncConflict {
+    pub user_sourced_id: String,
+    /// The planned address.
+    pub address: String,
+    pub reason: ConflictReason,
+}
+
+impl SyncConflict {
+    /// What an operator reads, and what is stored as the user's reason.
+    pub fn message(&self) -> String {
+        self.reason.message(&self.address)
+    }
+}
+
 /// Summary of a sync run.
 #[derive(Debug, Clone)]
 pub struct SyncSummary {
     pub users_created: i64,
+    /// Accounts updated, adopted ones included.
     pub users_updated: i64,
     pub users_suspended: i64,
     pub ous_created: i64,
     pub dry_run: bool,
+    /// Existing accounts taken over (each also counted in `users_updated`).
+    pub adoptions: Vec<SyncAdoption>,
+    /// Users whose create could not go ahead. Each is recorded on the user
+    /// and the run carries on: one taken address used to stop the run, on
+    /// every run, for everyone after it.
+    pub conflicts: Vec<SyncConflict>,
 }
 
 impl SyncSummary {
@@ -51,6 +89,30 @@ impl SyncSummary {
             users_suspended: 0,
             ous_created: 0,
             dry_run,
+            adoptions: Vec::new(),
+            conflicts: Vec::new(),
+        }
+    }
+
+    fn adopted(&mut self, user: &User, account: &GoogleUser, by: AdoptedBy) {
+        self.users_updated += 1;
+        self.adoptions.push(SyncAdoption {
+            user_sourced_id: user.sourced_id.clone(),
+            address: account.primary_email.clone(),
+            by,
+        });
+    }
+
+    /// Count what a create would do, for a dry run.
+    fn tally_create(&mut self, user: &User, address: String, outcome: Outcome) {
+        match outcome {
+            Outcome::Create => self.users_created += 1,
+            Outcome::Taken(Taken::Adopt { account, by }) => self.adopted(user, &account, by),
+            Outcome::Taken(Taken::Conflict(reason)) => self.conflicts.push(SyncConflict {
+                user_sourced_id: user.sourced_id.clone(),
+                address,
+                reason,
+            }),
         }
     }
 }
@@ -58,7 +120,8 @@ impl SyncSummary {
 /// What a sync does for one roster user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
-    /// No account yet: create one.
+    /// No account yet: create one (or adopt the one that holds the address,
+    /// or record a conflict; see [`crate::adopt`]).
     Create,
     /// Synced fields changed: update the account.
     Update,
@@ -107,11 +170,13 @@ impl UserAction {
 /// A returning user whose account Chalk suspended is always reactivated.
 /// That case used to fall through to "nothing" (fields unchanged) or to a
 /// plain update that never lifted the suspension (fields changed), so a
-/// re-enrolled student's account stayed suspended for good.
+/// re-enrolled student's account stayed suspended for good. A user whose
+/// last create was a conflict holds no account: the create is retried while
+/// they are active, and there is nothing to suspend once they leave.
 pub fn plan_user(stored: Option<&GoogleSyncStatus>, active: bool, changed: bool) -> UserAction {
     match (stored, active) {
-        (None, true) => UserAction::Create,
-        (None, false) => UserAction::Nothing,
+        (None | Some(GoogleSyncStatus::Conflict), true) => UserAction::Create,
+        (None | Some(GoogleSyncStatus::Conflict), false) => UserAction::Nothing,
         (Some(GoogleSyncStatus::Suspended), true) => UserAction::Reactivate,
         (Some(GoogleSyncStatus::Suspended), false) => UserAction::Nothing,
         (Some(_), true) if changed => UserAction::Update,
@@ -121,13 +186,25 @@ pub fn plan_user(stored: Option<&GoogleSyncStatus>, active: bool, changed: bool)
 }
 
 /// Apply the configuration switches to a planned action: `provision_users =
-/// false` creates no accounts (it used to be ignored), and
-/// `suspend_inactive = false` suspends none.
+/// false` creates no accounts (it used to be ignored) and so adopts none
+/// either, and `suspend_inactive = false` suspends none.
 pub fn gate_action(action: UserAction, config: &GoogleSyncConfig) -> UserAction {
     match action {
         UserAction::Create if !config.provision_users => UserAction::Nothing,
         UserAction::Suspend if !config.suspend_inactive => UserAction::Nothing,
         other => other,
+    }
+}
+
+/// Whether an action needs the run to list the directory first. A create
+/// must know what already holds its address, a dry one included; a live
+/// update or reactivation adds Chalk's marker to an account that lacks it,
+/// which needs the account's own external ids (Google replaces the list).
+pub fn reads_directory(action: UserAction, dry_run: bool) -> bool {
+    match action {
+        UserAction::Create => true,
+        UserAction::Update | UserAction::Reactivate => !dry_run,
+        UserAction::Suspend | UserAction::Nothing => false,
     }
 }
 
@@ -137,44 +214,74 @@ pub fn is_guarded(dry_run: bool) -> bool {
     !dry_run
 }
 
-/// The request that creates an account: a random initial password that must
-/// be changed at first sign-in, and explicitly not suspended.
-pub fn create_payload(email: &str, user: &User, ou_path: Option<String>) -> GoogleUser {
-    GoogleUser {
-        primary_email: email.to_string(),
-        name: GoogleUserName {
-            given_name: user.given_name.clone(),
-            family_name: user.family_name.clone(),
-        },
-        suspended: Some(false),
-        org_unit_path: ou_path,
-        id: None,
-        password: Some(uuid::Uuid::new_v4().to_string()),
-        change_password_at_next_login: Some(true),
+fn user_name(user: &User) -> GoogleUserName {
+    GoogleUserName {
+        given_name: user.given_name.clone(),
+        family_name: user.family_name.clone(),
     }
 }
 
-/// The request that updates an account's name and OU. A plain update never
-/// mentions suspension (an administrator's own suspension is left alone); a
-/// reactivation carries `suspended: false`.
+/// The request that creates an account: a random initial password that must
+/// be changed at first sign-in, explicitly not suspended, and carrying
+/// Chalk's identity marker so the account can be recognised as this user's
+/// even if Chalk loses its own record of it.
+pub fn create_payload(email: &str, user: &User, ou_path: Option<String>) -> GoogleUser {
+    GoogleUser {
+        primary_email: email.to_string(),
+        name: user_name(user),
+        suspended: Some(false),
+        org_unit_path: ou_path,
+        password: Some(uuid::Uuid::new_v4().to_string()),
+        change_password_at_next_login: Some(true),
+        external_ids: Some(vec![identity_marker(&user.sourced_id)]),
+        ..Default::default()
+    }
+}
+
+/// The request that updates (or adopts) an account: name and OU. A plain
+/// update never mentions suspension (an administrator's own suspension is
+/// left alone); a reactivation carries `suspended: false`. `external_ids`
+/// is sent only to add Chalk's marker to an account that lacks it.
 pub fn update_payload(
     email: &str,
     user: &User,
     ou_path: Option<String>,
     reactivate: bool,
+    external_ids: Option<Vec<GoogleExternalId>>,
 ) -> GoogleUser {
     GoogleUser {
         primary_email: email.to_string(),
-        name: GoogleUserName {
-            given_name: user.given_name.clone(),
-            family_name: user.family_name.clone(),
-        },
+        name: user_name(user),
         suspended: reactivate.then_some(false),
         org_unit_path: ou_path,
-        id: None,
-        password: None,
-        change_password_at_next_login: None,
+        external_ids,
+        ..Default::default()
     }
+}
+
+/// The address a conflicted create planned. The retry keeps it, so a user
+/// is never moved on to another address because one they cannot have is
+/// taken.
+fn retry_address(stored: Option<&GoogleSyncUserState>) -> Option<&str> {
+    stored
+        .filter(|s| s.sync_status == GoogleSyncStatus::Conflict)
+        .and_then(|s| s.google_email.as_deref())
+}
+
+/// One active roster user and what the run will do for them.
+struct Planned<'a> {
+    user: &'a User,
+    stored: Option<&'a GoogleSyncUserState>,
+    field_hash: String,
+    action: UserAction,
+}
+
+/// Where users go in the OU tree, and which OUs exist so far.
+struct OuPlacement {
+    /// Whether Chalk creates missing OUs (live runs with `manage_ous`).
+    manage: bool,
+    known: HashSet<String>,
+    school_names: HashMap<String, String>,
 }
 
 /// Delta sync engine that provisions Google Workspace accounts from roster data.
@@ -194,11 +301,13 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
         }
     }
 
-    /// Run a delta sync. If `dry_run` is true, no API calls are made.
+    /// Run a delta sync. A dry run writes nothing, to Google or to Chalk;
+    /// one that would create accounts reads the directory to report what
+    /// it would adopt and which users have a conflict.
     ///
     /// The run row always ends `completed` or `failed`, and a failed run
     /// records the work it did before failing: it used to record zeros even
-    /// after creating or suspending accounts.
+    /// after creating or suspending accounts. A conflict is not a failure.
     pub async fn run_sync(&self, dry_run: bool) -> Result<SyncSummary> {
         let run = self.repo.create_google_sync_run(dry_run).await?;
         self.run_sync_in(run.id, dry_run).await
@@ -244,8 +353,10 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
                     run_id,
                     users_created = summary.users_created,
                     users_updated = summary.users_updated,
+                    users_adopted = summary.adoptions.len(),
                     users_suspended = summary.users_suspended,
                     ous_created = summary.ous_created,
+                    conflicts = summary.conflicts.len(),
                     dry_run,
                     "Google Workspace sync completed"
                 );
@@ -363,7 +474,8 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
         let active_ids: HashSet<&str> =
             active_users.iter().map(|u| u.sourced_id.as_str()).collect();
 
-        // Usernames avoid every address Chalk already holds.
+        // Usernames avoid every address Chalk already holds, a conflicted
+        // user's planned one included (it stays theirs for the retry).
         let mut usernames = UsernameAllocator::new(
             domain,
             sync_states.iter().filter_map(|s| s.google_email.as_deref()),
@@ -387,7 +499,7 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
         // is an error: it used to be swallowed, after which every OU looked
         // missing and the run died on a confusing create error instead.
         let manage_ous = !dry_run && self.config.manage_ous && self.config.ou_mapping.is_some();
-        let mut known_ous: HashSet<String> = if manage_ous {
+        let known_ous: HashSet<String> = if manage_ous {
             self.client
                 .list_org_units()
                 .await?
@@ -397,96 +509,75 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
         } else {
             HashSet::new()
         };
+        let mut ous = OuPlacement {
+            manage: manage_ous,
+            known: known_ous,
+            school_names,
+        };
 
-        for user in &active_users {
-            let field_hash = compute_field_hash(user);
-            let stored = state_map.get(user.sourced_id.as_str()).copied();
-            let planned = plan_user(
-                stored.map(|s| &s.sync_status),
-                true,
-                stored.is_some_and(|s| s.field_hash != field_hash),
-            );
-            let action = gate_action(planned, &self.config);
-            if action != planned {
-                debug!(
-                    user = %user.sourced_id,
-                    planned = planned.name(),
-                    "skipped: switched off in configuration"
+        // Plan everyone first: whether the run reads the directory depends
+        // on what it will do.
+        let plans: Vec<Planned> = active_users
+            .iter()
+            .map(|user| {
+                let field_hash = compute_field_hash(user);
+                let stored = state_map.get(user.sourced_id.as_str()).copied();
+                let planned = plan_user(
+                    stored.map(|s| &s.sync_status),
+                    true,
+                    stored.is_some_and(|s| s.field_hash != field_hash),
                 );
-            }
-            let Some(status_after) = action.status_after() else {
-                continue;
-            };
-            if dry_run {
-                match action {
-                    UserAction::Create => summary.users_created += 1,
-                    _ => summary.users_updated += 1,
-                }
-                continue;
-            }
-
-            let ou_path = self.resolve_user_ou(user, &school_names);
-            if manage_ous {
-                if let Some(ou) = ou_path.as_deref() {
-                    summary.ous_created += ensure_ou_path(&self.client, ou, &mut known_ous).await?;
-                }
-            }
-
-            let now = Utc::now();
-            let state = match (action, stored) {
-                (UserAction::Create, _) => {
-                    let email = usernames.allocate(&user.given_name, &user.family_name);
-                    let created = self
-                        .client
-                        .create_user(&create_payload(&email, user, ou_path.clone()))
-                        .await?;
-                    // Counted as soon as Google has the account, so a later
-                    // failure still records it.
-                    summary.users_created += 1;
-                    GoogleSyncUserState {
-                        user_sourced_id: user.sourced_id.clone(),
-                        google_id: created.id,
-                        google_email: Some(email),
-                        google_ou: ou_path,
-                        field_hash,
-                        sync_status: status_after,
-                        last_synced_at: Some(now),
-                        created_at: now,
-                        updated_at: now,
-                    }
-                }
-                (UserAction::Update | UserAction::Reactivate, Some(existing)) => {
-                    let email = existing.google_email.as_deref().ok_or_else(|| {
-                        ChalkError::GoogleSync(format!(
-                            "no google_email for user {}",
-                            user.sourced_id
-                        ))
-                    })?;
-                    let payload = update_payload(
-                        email,
-                        user,
-                        ou_path.clone(),
-                        action == UserAction::Reactivate,
+                let action = gate_action(planned, &self.config);
+                if action != planned {
+                    debug!(
+                        user = %user.sourced_id,
+                        planned = planned.name(),
+                        "skipped: switched off in configuration"
                     );
-                    self.client.update_user(email, &payload).await?;
-                    summary.users_updated += 1;
-                    GoogleSyncUserState {
-                        user_sourced_id: user.sourced_id.clone(),
-                        google_id: existing.google_id.clone(),
-                        google_email: existing.google_email.clone(),
-                        google_ou: ou_path,
-                        field_hash,
-                        sync_status: status_after,
-                        last_synced_at: Some(now),
-                        created_at: existing.created_at,
-                        updated_at: now,
+                }
+                Planned {
+                    user,
+                    stored,
+                    field_hash,
+                    action,
+                }
+            })
+            .collect();
+
+        let directory = if plans.iter().any(|p| reads_directory(p.action, dry_run)) {
+            Some(Directory::new(self.client.list_all_users().await?))
+        } else {
+            None
+        };
+
+        for p in &plans {
+            match p.action {
+                UserAction::Create => {
+                    let address = usernames.allocate_for(
+                        &p.user.given_name,
+                        &p.user.family_name,
+                        retry_address(p.stored),
+                    );
+                    let outcome = directory.as_ref().map_or(Outcome::Create, |d| {
+                        d.resolve(&p.user.sourced_id, &address, self.config.adopt_existing)
+                    });
+                    if dry_run {
+                        summary.tally_create(p.user, address, outcome);
+                    } else {
+                        self.provision(p, address, outcome, &mut ous, summary)
+                            .await?;
                     }
                 }
-                // plan_user never suspends an active user, and never updates
-                // one it holds no state for.
-                _ => continue,
-            };
-            self.repo.upsert_sync_state(&state).await?;
+                UserAction::Update | UserAction::Reactivate if dry_run => {
+                    summary.users_updated += 1;
+                }
+                UserAction::Update | UserAction::Reactivate => {
+                    self.update(p, directory.as_ref(), &mut ous, summary)
+                        .await?;
+                }
+                // plan_user never suspends an active user.
+                UserAction::Suspend | UserAction::Nothing => {}
+            }
         }
 
         // Departed users: a sync state whose user is no longer active.
@@ -528,6 +619,196 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
         }
 
         Ok(())
+    }
+
+    /// A live create: make the account, or adopt the one that holds the
+    /// address, or record the conflict and move on.
+    async fn provision(
+        &self,
+        p: &Planned<'_>,
+        address: String,
+        outcome: Outcome,
+        ous: &mut OuPlacement,
+        summary: &mut SyncSummary,
+    ) -> Result<()> {
+        let (account, by, ou_path) = match outcome {
+            Outcome::Taken(Taken::Conflict(reason)) => {
+                return self.record_conflict(p, address, reason, summary).await;
+            }
+            Outcome::Taken(Taken::Adopt { account, by }) => {
+                (account, by, self.place(p.user, ous, summary).await?)
+            }
+            Outcome::Create => {
+                let ou_path = self.place(p.user, ous, summary).await?;
+                let payload = create_payload(&address, p.user, ou_path.clone());
+                let holder = match self.client.create_user(&payload).await? {
+                    CreateOutcome::Created(created) => {
+                        // Counted as soon as Google has the account, so a
+                        // later failure still records it.
+                        summary.users_created += 1;
+                        return self.link(p, created.id, address, ou_path).await;
+                    }
+                    // Taken since the directory was read, or by a group,
+                    // which the listing does not show: read the address
+                    // back and settle it the same way.
+                    CreateOutcome::AddressTaken => self.client.get_user(&address).await?,
+                };
+                match settle_taken(
+                    holder.as_ref(),
+                    &p.user.sourced_id,
+                    &address,
+                    self.config.adopt_existing,
+                ) {
+                    Taken::Conflict(reason) => {
+                        return self.record_conflict(p, address, reason, summary).await;
+                    }
+                    Taken::Adopt { account, by } => (account, by, ou_path),
+                }
+            }
+        };
+
+        // An adoption is an update: name, OU, and the marker if the account
+        // lacks it. It never mentions suspension, so an administrator's own
+        // suspension of the account stands.
+        let email = account.primary_email.clone();
+        let external_ids = external_ids_with_marker(&account, &p.user.sourced_id);
+        self.client
+            .update_user(
+                &email,
+                &update_payload(&email, p.user, ou_path.clone(), false, external_ids),
+            )
+            .await?;
+        info!(
+            user = %p.user.sourced_id,
+            address = %email,
+            by = by.name(),
+            "adopted an existing Google account"
+        );
+        summary.adopted(p.user, &account, by);
+        self.link(p, account.id, email, ou_path).await
+    }
+
+    /// A live update or reactivation of the account Chalk holds for the user.
+    async fn update(
+        &self,
+        p: &Planned<'_>,
+        directory: Option<&Directory>,
+        ous: &mut OuPlacement,
+        summary: &mut SyncSummary,
+    ) -> Result<()> {
+        // plan_user never updates a user it holds no state for.
+        let Some(existing) = p.stored else {
+            return Ok(());
+        };
+        let ou_path = self.place(p.user, ous, summary).await?;
+        let email = existing.google_email.clone().ok_or_else(|| {
+            ChalkError::GoogleSync(format!("no google_email for user {}", p.user.sourced_id))
+        })?;
+        // An account Chalk created before it wrote markers gets one now,
+        // alongside the ids it already has.
+        let account = directory.and_then(|d| d.account_at(&email));
+        if let Some(Marker::Foreign(other)) = account.map(|a| marker_of(a, &p.user.sourced_id)) {
+            warn!(
+                user = %p.user.sourced_id,
+                address = %email,
+                other,
+                "the account Chalk holds for this user carries another user's marker; \
+                 leaving its external ids alone"
+            );
+        }
+        let external_ids = account.and_then(|a| external_ids_with_marker(a, &p.user.sourced_id));
+        let payload = update_payload(
+            &email,
+            p.user,
+            ou_path.clone(),
+            p.action == UserAction::Reactivate,
+            external_ids,
+        );
+        self.client.update_user(&email, &payload).await?;
+        summary.users_updated += 1;
+        self.link(p, existing.google_id.clone(), email, ou_path)
+            .await
+    }
+
+    /// Store that the user is linked to the account `email`, synced.
+    async fn link(
+        &self,
+        p: &Planned<'_>,
+        google_id: Option<String>,
+        email: String,
+        ou_path: Option<String>,
+    ) -> Result<()> {
+        let now = Utc::now();
+        self.repo
+            .upsert_sync_state(&GoogleSyncUserState {
+                user_sourced_id: p.user.sourced_id.clone(),
+                google_id,
+                google_email: Some(email),
+                google_ou: ou_path,
+                field_hash: p.field_hash.clone(),
+                sync_status: GoogleSyncStatus::Synced,
+                status_reason: None,
+                last_synced_at: Some(now),
+                created_at: p.stored.map_or(now, |s| s.created_at),
+                updated_at: now,
+            })
+            .await
+    }
+
+    /// Record that the user's create could not go ahead, and why. Google is
+    /// not touched; the planned address stays reserved for the retry.
+    async fn record_conflict(
+        &self,
+        p: &Planned<'_>,
+        address: String,
+        reason: ConflictReason,
+        summary: &mut SyncSummary,
+    ) -> Result<()> {
+        let conflict = SyncConflict {
+            user_sourced_id: p.user.sourced_id.clone(),
+            address,
+            reason,
+        };
+        warn!(
+            user = %conflict.user_sourced_id,
+            address = %conflict.address,
+            reason = conflict.reason.code(),
+            "Google account conflict: this user was skipped"
+        );
+        let now = Utc::now();
+        self.repo
+            .upsert_sync_state(&GoogleSyncUserState {
+                user_sourced_id: p.user.sourced_id.clone(),
+                google_id: None,
+                google_email: Some(conflict.address.clone()),
+                google_ou: None,
+                field_hash: p.field_hash.clone(),
+                sync_status: GoogleSyncStatus::Conflict,
+                status_reason: Some(conflict.message()),
+                last_synced_at: p.stored.and_then(|s| s.last_synced_at),
+                created_at: p.stored.map_or(now, |s| s.created_at),
+                updated_at: now,
+            })
+            .await?;
+        summary.conflicts.push(conflict);
+        Ok(())
+    }
+
+    /// The user's OU, created first (with its ancestors) when Chalk manages
+    /// OUs and it does not exist yet.
+    async fn place(
+        &self,
+        user: &User,
+        ous: &mut OuPlacement,
+        summary: &mut SyncSummary,
+    ) -> Result<Option<String>> {
+        let ou_path = self.resolve_user_ou(user, &ous.school_names);
+        if ous.manage {
+            if let Some(ou) = ou_path.as_deref() {
+                summary.ous_created += ensure_ou_path(&self.client, ou, &mut ous.known).await?;
+            }
+        }
+        Ok(ou_path)
     }
 
     /// The OU a user belongs in, from the role's template. `{school}` is the
@@ -589,6 +870,7 @@ pub fn compute_field_hash(user: &User) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adopt::{decide, Holder, Resolution};
     use async_trait::async_trait;
     use chalk_core::db::repository::{
         AcademicSessionRepository, ChalkRepository, ClassRepository, CourseRepository,
@@ -604,14 +886,16 @@ mod tests {
     use chalk_core::models::course::Course;
     use chalk_core::models::demographics::Demographics;
     use chalk_core::models::enrollment::Enrollment;
+    use chalk_core::models::google_sync::AdoptExisting;
     use chalk_core::models::google_sync::{GoogleSyncRun, GoogleSyncRunStatus};
     use chalk_core::models::idp::{AuthLogEntry, IdpSession, PicturePassword, QrBadge};
     use chalk_core::models::org::Org;
     use chalk_core::models::sync::{SyncRun, SyncStatus, UserCounts};
     use chalk_core::webhooks::models::{DeliveryStatus, WebhookDelivery, WebhookEndpoint};
     use chrono::TimeZone;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     // A minimal mock repository for sync tests
@@ -809,6 +1093,7 @@ mod tests {
                 courses_synced: 0,
                 classes_synced: 0,
                 enrollments_synced: 0,
+                warning: None,
             })
         }
         async fn update_sync_status(
@@ -1490,6 +1775,7 @@ mod tests {
                 teachers: "/Teachers/{school}".to_string(),
                 staff: "/Staff/{school}".to_string(),
             }),
+            adopt_existing: AdoptExisting::Marker,
         }
     }
 
@@ -1525,25 +1811,27 @@ mod tests {
         assert_ne!(compute_field_hash(&user1), compute_field_hash(&user2));
     }
 
+    /// A dry run that would create accounts reads the directory, to know
+    /// what holds each address, and writes nothing anywhere.
     #[tokio::test]
-    async fn dry_run_counts_without_api_calls() {
+    async fn dry_run_counts_and_reads_but_never_writes() {
+        let server = MockServer::start().await;
+        mount_directory(&server, serde_json::json!([])).await;
         let users = vec![
             make_test_user("u1", "John", "Doe", RoleType::Student),
             make_test_user("u2", "Jane", "Smith", RoleType::Student),
         ];
         let repo = Arc::new(MockRepo::new(users, vec![]));
-        let config = make_config();
 
-        // No wiremock server needed — dry_run should NOT make API calls
-        let client = GoogleAdminClient::new("token", "C123").with_base_url("http://localhost:1"); // unreachable
-
-        let engine = GoogleSyncEngine::new(repo, client, config);
+        let engine = GoogleSyncEngine::new(repo.clone(), fast_client(&server), make_config());
         let summary = engine.run_sync(true).await.unwrap();
 
         assert!(summary.dry_run);
         assert_eq!(summary.users_created, 2);
         assert_eq!(summary.users_updated, 0);
         assert_eq!(summary.users_suspended, 0);
+        assert_only_reads(&server).await;
+        assert!(repo.sync_states.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1558,6 +1846,7 @@ mod tests {
             google_ou: Some("/Students/Lincoln HS/09".to_string()),
             field_hash: old_hash,
             sync_status: GoogleSyncStatus::Synced,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1584,6 +1873,7 @@ mod tests {
             google_ou: Some("/Students".to_string()),
             field_hash: "hash".to_string(),
             sync_status: GoogleSyncStatus::Synced,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1608,6 +1898,7 @@ mod tests {
             google_ou: Some("/Students".to_string()),
             field_hash: "hash".to_string(),
             sync_status: GoogleSyncStatus::Suspended,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1635,6 +1926,7 @@ mod tests {
             google_ou: Some("/Students/Lincoln HS/09".to_string()),
             field_hash: hash,
             sync_status: GoogleSyncStatus::Synced,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1690,12 +1982,19 @@ mod tests {
             })))
             .mount(&server)
             .await;
+        mount_directory(&server, serde_json::json!([])).await;
 
         let engine = GoogleSyncEngine::new(repo.clone(), client, config);
         let summary = engine.run_sync(false).await.unwrap();
 
         assert!(!summary.dry_run);
         assert_eq!(summary.users_created, 1);
+        // The new account carries Chalk's marker for this roster user.
+        let created = bodies(&server, "POST", "/admin/directory/v1/users").await;
+        assert_eq!(
+            created[0]["externalIds"],
+            serde_json::json!([{"value": "u1", "type": "custom", "customType": "chalk_sourced_id"}])
+        );
         // /Students, /Students/Lincoln HS and /Students/Lincoln HS/09: the
         // ancestors are created before the OU itself.
         assert_eq!(summary.ous_created, 3);
@@ -1719,6 +2018,7 @@ mod tests {
             google_ou: Some("/Students".to_string()),
             field_hash: "hash".to_string(),
             sync_status: GoogleSyncStatus::Synced,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1787,6 +2087,7 @@ mod tests {
             google_ou: None,
             field_hash: hash.to_string(),
             sync_status: status,
+            status_reason: None,
             last_synced_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1834,12 +2135,59 @@ mod tests {
             .collect()
     }
 
+    /// The bodies of the `verb` requests sent to `url_path`.
+    async fn bodies(server: &MockServer, verb: &str, url_path: &str) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == verb && r.url.path() == url_path)
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect()
+    }
+
+    /// The directory listing: `users` is the JSON array of accounts.
+    async fn mount_directory(server: &MockServer, users: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/admin/directory/v1/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "users": users
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// An existing account as the directory lists it.
+    fn existing_account(email: &str, external_ids: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "primaryEmail": email,
+            "id": format!("g-{email}"),
+            "name": {"givenName": "Old", "familyName": "Name"},
+            "externalIds": external_ids
+        })
+    }
+
+    fn marker_json(sourced_id: &str) -> serde_json::Value {
+        serde_json::json!({"value": sourced_id, "type": "custom", "customType": "chalk_sourced_id"})
+    }
+
+    /// Nothing but reads reached Google.
+    async fn assert_only_reads(server: &MockServer) {
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty(), "the directory should have been read");
+        for r in requests {
+            assert_eq!(r.method.as_str(), "GET", "{} {}", r.method, r.url);
+        }
+    }
+
     /// Regression for `ConvergedAfterCleanRun`: a returning student whose
     /// fields had not changed was planned "nothing" and stayed suspended.
     #[tokio::test]
     async fn a_returning_user_is_reactivated_even_when_unchanged() {
         let server = MockServer::start().await;
         mount_put_user(&server, "jdoe@school.edu").await;
+        mount_directory(&server, serde_json::json!([])).await;
         let user = make_test_user("u1", "John", "Doe", RoleType::Student);
         let hash = compute_field_hash(&user);
         let repo = Arc::new(MockRepo::new(
@@ -1872,6 +2220,7 @@ mod tests {
     async fn a_returning_user_with_changed_fields_is_unsuspended_in_the_same_request() {
         let server = MockServer::start().await;
         mount_put_user(&server, "jdoe@school.edu").await;
+        mount_directory(&server, serde_json::json!([])).await;
         let user = make_test_user("u1", "John", "Doe", RoleType::Student);
         let repo = Arc::new(MockRepo::new(
             vec![user],
@@ -1900,6 +2249,7 @@ mod tests {
     async fn a_plain_update_does_not_mention_suspension() {
         let server = MockServer::start().await;
         mount_put_user(&server, "jdoe@school.edu").await;
+        mount_directory(&server, serde_json::json!([])).await;
         let user = make_test_user("u1", "John", "Doe", RoleType::Student);
         let repo = Arc::new(MockRepo::new(
             vec![user],
@@ -1975,6 +2325,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_run_records_the_work_it_did() {
         let server = MockServer::start().await;
+        mount_directory(&server, serde_json::json!([])).await;
         Mock::given(method("POST"))
             .and(path("/admin/directory/v1/users"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2060,12 +2411,14 @@ mod tests {
 
     #[tokio::test]
     async fn dry_runs_neither_block_nor_are_blocked() {
+        let server = MockServer::start().await;
+        mount_directory(&server, serde_json::json!([])).await;
         let users = vec![make_test_user("u1", "John", "Doe", RoleType::Student)];
         let repo = Arc::new(MockRepo::new(users, vec![]).with_runs(vec![
             running_run(1, Duration::minutes(5), false),
             running_run(2, Duration::minutes(1), true),
         ]));
-        let summary = GoogleSyncEngine::new(repo, unreachable_client(), config_without_ous())
+        let summary = GoogleSyncEngine::new(repo, fast_client(&server), config_without_ous())
             .run_sync(true)
             .await
             .unwrap();
@@ -2162,6 +2515,7 @@ mod tests {
             })))
             .mount(&server)
             .await;
+        mount_directory(&server, serde_json::json!([])).await;
         let mut user = make_test_user("u1", "John", "Doe", RoleType::Student);
         user.orgs = vec!["org-17".to_string()];
         let org = Org {
@@ -2220,6 +2574,459 @@ mod tests {
         assert!(err.contains("list OUs"), "{err}");
     }
 
+    // ---- accounts that already exist (adopt.rs) ---------------------------
+
+    fn config_adopting(mode: AdoptExisting) -> GoogleSyncConfig {
+        GoogleSyncConfig {
+            adopt_existing: mode,
+            ..config_without_ous()
+        }
+    }
+
+    /// Mount a create for `email` that Google answers with `status`.
+    async fn mount_create(server: &MockServer, email: &str, status: u16) {
+        let body = if status == 409 {
+            serde_json::json!({"error": {"code": 409, "message": "Entity already exists.",
+                "errors": [{"domain": "global", "reason": "duplicate", "message": "Entity already exists."}]}})
+        } else {
+            serde_json::json!({"primaryEmail": email, "id": format!("new-{email}"),
+                               "name": {"givenName": "N", "familyName": "N"}})
+        };
+        Mock::given(method("POST"))
+            .and(path("/admin/directory/v1/users"))
+            .and(body_partial_json(
+                serde_json::json!({"primaryEmail": email}),
+            ))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    /// Regression for `RunNeverStopsOnOneConflict`: a 409 on one user's
+    /// create failed the whole run, so no one after them was provisioned,
+    /// on every run.
+    #[tokio::test]
+    async fn a_409_no_longer_stops_the_run() {
+        let server = MockServer::start().await;
+        // The listing does not show it (made after it was read): the create
+        // finds out.
+        mount_directory(&server, serde_json::json!([])).await;
+        mount_create(&server, "jdoe@school.edu", 409).await;
+        mount_create(&server, "jroe@school.edu", 200).await;
+        Mock::given(method("GET"))
+            .and(path("/admin/directory/v1/users/jdoe@school.edu"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(existing_account("jdoe@school.edu", serde_json::json!([]))),
+            )
+            .mount(&server)
+            .await;
+        let users = vec![
+            make_test_user("u1", "John", "Doe", RoleType::Student),
+            make_test_user("u2", "Jane", "Roe", RoleType::Student),
+        ];
+        let repo = Arc::new(MockRepo::new(users, vec![]));
+
+        let summary = GoogleSyncEngine::new(
+            repo.clone(),
+            fast_client(&server),
+            config_adopting(AdoptExisting::Marker),
+        )
+        .run_sync(false)
+        .await
+        .unwrap();
+
+        assert_eq!(summary.users_created, 1);
+        assert_eq!(summary.conflicts.len(), 1);
+        assert_eq!(summary.conflicts[0].user_sourced_id, "u1");
+        assert_eq!(summary.conflicts[0].reason, ConflictReason::Unmarked);
+        assert_eq!(repo.runs()[0].status, GoogleSyncRunStatus::Completed);
+        let conflicted = repo.state("u1");
+        assert_eq!(conflicted.sync_status, GoogleSyncStatus::Conflict);
+        assert_eq!(conflicted.google_email.as_deref(), Some("jdoe@school.edu"));
+        assert_eq!(conflicted.google_id, None);
+        assert!(conflicted
+            .status_reason
+            .unwrap()
+            .contains("jdoe@school.edu is an existing Google account"));
+        assert_eq!(repo.state("u2").sync_status, GoogleSyncStatus::Synced);
+        // The account that holds the address was never written to.
+        assert!(put_bodies(&server).await.is_empty());
+    }
+
+    /// The case the marker exists for: Chalk created the account, its local
+    /// write was lost, and an administrator has since renamed the account.
+    /// The next run finds it by the marker and links it, with no second
+    /// account and no conflict.
+    #[tokio::test]
+    async fn a_lost_local_write_is_recovered_by_the_marker() {
+        let server = MockServer::start().await;
+        mount_directory(
+            &server,
+            serde_json::json!([existing_account(
+                "john.doe@school.edu",
+                serde_json::json!([marker_json("u1")])
+            )]),
+        )
+        .await;
+        mount_put_user(&server, "john.doe@school.edu").await;
+        let repo = Arc::new(MockRepo::new(
+            vec![make_test_user("u1", "John", "Doe", RoleType::Student)],
+            vec![],
+        ));
+
+        let summary = GoogleSyncEngine::new(
+            repo.clone(),
+            fast_client(&server),
+            config_adopting(AdoptExisting::Marker),
+        )
+        .run_sync(false)
+        .await
+        .unwrap();
+
+        assert_eq!(summary.users_created, 0);
+        assert_eq!(summary.users_updated, 1);
+        assert_eq!(
+            summary.adoptions,
+            [SyncAdoption {
+                user_sourced_id: "u1".into(),
+                address: "john.doe@school.edu".into(),
+                by: AdoptedBy::Marker,
+            }]
+        );
+        let puts = put_bodies(&server).await;
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["name"]["givenName"], "John");
+        // Already marked: the ids are not rewritten. And no suspension or
+        // password is ever part of an adoption.
+        for key in ["externalIds", "suspended", "password"] {
+            assert!(puts[0].get(key).is_none(), "{key} in {}", puts[0]);
+        }
+        let state = repo.state("u1");
+        assert_eq!(state.sync_status, GoogleSyncStatus::Synced);
+        assert_eq!(state.google_email.as_deref(), Some("john.doe@school.edu"));
+        assert_eq!(state.google_id.as_deref(), Some("g-john.doe@school.edu"));
+        assert!(bodies(&server, "POST", "/admin/directory/v1/users")
+            .await
+            .is_empty());
+    }
+
+    /// `EmailAdoptionOnlyWhenOptedIn` and `AdminHoldRespected`: an unmarked
+    /// account at the planned address is a conflict by default, and adopted
+    /// with `adopt_existing = "email"`, keeping the administrator's
+    /// suspension and the ids the account already had.
+    #[tokio::test]
+    async fn email_adoption_happens_only_when_opted_in() {
+        let mut account = existing_account(
+            "jdoe@school.edu",
+            serde_json::json!([{"value": "E-9", "type": "organization"}]),
+        );
+        account["suspended"] = serde_json::json!(true);
+        for mode in AdoptExisting::ALL {
+            let server = MockServer::start().await;
+            mount_directory(&server, serde_json::json!([account.clone()])).await;
+            mount_put_user(&server, "jdoe@school.edu").await;
+            let repo = Arc::new(MockRepo::new(
+                vec![make_test_user("u1", "John", "Doe", RoleType::Student)],
+                vec![],
+            ));
+
+            let summary =
+                GoogleSyncEngine::new(repo.clone(), fast_client(&server), config_adopting(mode))
+                    .run_sync(false)
+                    .await
+                    .unwrap();
+
+            assert!(bodies(&server, "POST", "/admin/directory/v1/users")
+                .await
+                .is_empty());
+            let puts = put_bodies(&server).await;
+            match mode {
+                AdoptExisting::Marker => {
+                    assert_eq!(summary.conflicts.len(), 1);
+                    assert!(puts.is_empty(), "{puts:?}");
+                    assert_eq!(repo.state("u1").sync_status, GoogleSyncStatus::Conflict);
+                }
+                AdoptExisting::Email => {
+                    assert_eq!(summary.adoptions[0].by, AdoptedBy::Email);
+                    assert!(summary.conflicts.is_empty());
+                    assert_eq!(puts.len(), 1);
+                    assert!(puts[0].get("suspended").is_none(), "{}", puts[0]);
+                    assert_eq!(
+                        puts[0]["externalIds"],
+                        serde_json::json!([{"value": "E-9", "type": "organization"}, marker_json("u1")])
+                    );
+                    assert_eq!(repo.state("u1").sync_status, GoogleSyncStatus::Synced);
+                }
+            }
+        }
+    }
+
+    /// `NeverAdoptsForeignAccount`: an account carrying another roster
+    /// user's marker is a conflict even with adoption by address on.
+    #[tokio::test]
+    async fn a_foreign_marker_is_a_conflict() {
+        let server = MockServer::start().await;
+        mount_directory(
+            &server,
+            serde_json::json!([existing_account(
+                "jdoe@school.edu",
+                serde_json::json!([marker_json("u9")])
+            )]),
+        )
+        .await;
+        let repo = Arc::new(MockRepo::new(
+            vec![make_test_user("u1", "John", "Doe", RoleType::Student)],
+            vec![],
+        ));
+
+        let summary = GoogleSyncEngine::new(
+            repo.clone(),
+            fast_client(&server),
+            config_adopting(AdoptExisting::Email),
+        )
+        .run_sync(false)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            summary.conflicts[0].reason,
+            ConflictReason::ForeignMarker { other: "u9".into() }
+        );
+        assert!(repo
+            .state("u1")
+            .status_reason
+            .unwrap()
+            .contains("roster user u9"));
+        assert_only_reads(&server).await;
+    }
+
+    /// A dry run lists what it would adopt and which users have a conflict,
+    /// and changes nothing.
+    #[tokio::test]
+    async fn a_dry_run_reports_conflicts_and_adoptions() {
+        let server = MockServer::start().await;
+        mount_directory(
+            &server,
+            serde_json::json!([
+                existing_account("jdoe@school.edu", serde_json::json!([])),
+                existing_account("jroe@school.edu", serde_json::json!([marker_json("u2")])),
+            ]),
+        )
+        .await;
+        let users = vec![
+            make_test_user("u1", "John", "Doe", RoleType::Student),
+            make_test_user("u2", "Jane", "Roe", RoleType::Student),
+            make_test_user("u3", "Ann", "Lee", RoleType::Student),
+        ];
+        let repo = Arc::new(MockRepo::new(users, vec![]));
+
+        let summary = GoogleSyncEngine::new(
+            repo.clone(),
+            fast_client(&server),
+            config_adopting(AdoptExisting::Marker),
+        )
+        .run_sync(true)
+        .await
+        .unwrap();
+
+        assert_eq!(summary.users_created, 1, "u3");
+        assert_eq!(summary.users_updated, 1, "u2, adopted");
+        assert_eq!(summary.adoptions[0].user_sourced_id, "u2");
+        assert_eq!(summary.conflicts.len(), 1);
+        assert_eq!(summary.conflicts[0].user_sourced_id, "u1");
+        assert_eq!(summary.conflicts[0].address, "jdoe@school.edu");
+        assert!(summary.conflicts[0].message().contains("adopt_existing"));
+        assert_only_reads(&server).await;
+        assert!(repo.sync_states.lock().unwrap().is_empty());
+    }
+
+    /// A conflict is retried at the address it planned (never moved on to
+    /// `jdoe2@`), and once the address is free the account is created and
+    /// the reason cleared.
+    #[tokio::test]
+    async fn a_conflict_is_retried_at_the_same_address() {
+        let server = MockServer::start().await;
+        mount_directory(&server, serde_json::json!([])).await;
+        mount_create(&server, "jdoe@school.edu", 200).await;
+        let user = make_test_user("u1", "John", "Doe", RoleType::Student);
+        let mut conflicted = state_for(
+            "u1",
+            "jdoe@school.edu",
+            &compute_field_hash(&user),
+            GoogleSyncStatus::Conflict,
+        );
+        conflicted.google_id = None;
+        conflicted.status_reason = Some("held".into());
+        let repo = Arc::new(MockRepo::new(vec![user], vec![conflicted]));
+
+        let summary =
+            GoogleSyncEngine::new(repo.clone(), fast_client(&server), config_without_ous())
+                .run_sync(false)
+                .await
+                .unwrap();
+
+        assert_eq!(summary.users_created, 1);
+        let created = bodies(&server, "POST", "/admin/directory/v1/users").await;
+        assert_eq!(created[0]["primaryEmail"], "jdoe@school.edu");
+        let state = repo.state("u1");
+        assert_eq!(state.sync_status, GoogleSyncStatus::Synced);
+        assert_eq!(state.status_reason, None);
+        assert_eq!(state.google_id.as_deref(), Some("new-jdoe@school.edu"));
+    }
+
+    /// A user whose create was a conflict holds no account, so leaving the
+    /// roster suspends nothing; and provision_users = false neither creates
+    /// nor adopts (nor reads the directory for it).
+    #[tokio::test]
+    async fn conflicts_and_gates_touch_no_account() {
+        let mut conflicted = state_for("gone", "jdoe@school.edu", "h", GoogleSyncStatus::Conflict);
+        conflicted.google_id = None;
+        let repo = Arc::new(MockRepo::new(vec![], vec![conflicted]));
+        // Any API call would fail against this client.
+        let summary = GoogleSyncEngine::new(repo, unreachable_client(), config_without_ous())
+            .run_sync(false)
+            .await
+            .unwrap();
+        assert_eq!(summary.users_suspended, 0);
+
+        let repo = Arc::new(MockRepo::new(
+            vec![make_test_user("u1", "John", "Doe", RoleType::Student)],
+            vec![],
+        ));
+        let config = GoogleSyncConfig {
+            provision_users: false,
+            ..config_adopting(AdoptExisting::Email)
+        };
+        let summary = GoogleSyncEngine::new(repo, unreachable_client(), config)
+            .run_sync(false)
+            .await
+            .unwrap();
+        assert!(summary.adoptions.is_empty() && summary.conflicts.is_empty());
+    }
+
+    /// `AdoptedAccountsCarryMarker` for accounts Chalk made before it wrote
+    /// markers: an update adds the marker, keeping the account's own ids,
+    /// and leaves the ids alone once it is there.
+    #[tokio::test]
+    async fn an_update_adds_the_marker_where_it_is_missing() {
+        for (ids, expect) in [
+            (
+                serde_json::json!([{"value": "E-9", "type": "organization"}]),
+                Some(
+                    serde_json::json!([{"value": "E-9", "type": "organization"}, marker_json("u1")]),
+                ),
+            ),
+            (serde_json::json!([marker_json("u1")]), None),
+        ] {
+            let server = MockServer::start().await;
+            mount_directory(
+                &server,
+                serde_json::json!([existing_account("jdoe@school.edu", ids)]),
+            )
+            .await;
+            mount_put_user(&server, "jdoe@school.edu").await;
+            let repo = Arc::new(MockRepo::new(
+                vec![make_test_user("u1", "John", "Doe", RoleType::Student)],
+                vec![state_for(
+                    "u1",
+                    "jdoe@school.edu",
+                    "old-hash",
+                    GoogleSyncStatus::Synced,
+                )],
+            ));
+            GoogleSyncEngine::new(repo, fast_client(&server), config_without_ous())
+                .run_sync(false)
+                .await
+                .unwrap();
+            let puts = put_bodies(&server).await;
+            assert_eq!(puts[0].get("externalIds").cloned(), expect);
+        }
+    }
+
+    /// End to end through the real SQLite repository (migration 055): the
+    /// conflict and its reason are stored, the next run retries the same
+    /// address, and once it is free the user is created and the reason
+    /// cleared.
+    #[tokio::test]
+    async fn a_conflict_is_stored_and_resolved_through_sqlite() {
+        let chalk_core::db::DatabasePool::Sqlite(pool) =
+            chalk_core::db::DatabasePool::new_sqlite_memory()
+                .await
+                .unwrap()
+        else {
+            unreachable!("an in-memory pool is SQLite");
+        };
+        let repo = Arc::new(chalk_core::db::sqlite::SqliteRepository::new(pool));
+        repo.upsert_org(&Org {
+            sourced_id: "Lincoln HS".to_string(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: "Lincoln HS".to_string(),
+            org_type: chalk_core::models::common::OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
+        repo.upsert_user(&make_test_user("u1", "John", "Doe", RoleType::Student))
+            .await
+            .unwrap();
+
+        // First run: jdoe@ is a pre-Chalk account.
+        let server = MockServer::start().await;
+        mount_directory(
+            &server,
+            serde_json::json!([existing_account("jdoe@school.edu", serde_json::json!([]))]),
+        )
+        .await;
+        let summary =
+            GoogleSyncEngine::new(repo.clone(), fast_client(&server), config_without_ous())
+                .run_sync(false)
+                .await
+                .unwrap();
+        assert_eq!(summary.conflicts.len(), 1);
+        let stored = repo.get_sync_state("u1").await.unwrap().unwrap();
+        assert_eq!(stored.sync_status, GoogleSyncStatus::Conflict);
+        assert_eq!(stored.google_email.as_deref(), Some("jdoe@school.edu"));
+        assert!(stored.status_reason.unwrap().contains("did not create"));
+
+        // The administrator renames that account: the retry creates jdoe@.
+        let server = MockServer::start().await;
+        mount_directory(&server, serde_json::json!([])).await;
+        mount_create(&server, "jdoe@school.edu", 200).await;
+        let summary =
+            GoogleSyncEngine::new(repo.clone(), fast_client(&server), config_without_ous())
+                .run_sync(false)
+                .await
+                .unwrap();
+        assert_eq!(summary.users_created, 1);
+        let stored = repo.get_sync_state("u1").await.unwrap().unwrap();
+        assert_eq!(stored.sync_status, GoogleSyncStatus::Synced);
+        assert_eq!(stored.status_reason, None);
+        assert_eq!(stored.google_email.as_deref(), Some("jdoe@school.edu"));
+    }
+
+    #[test]
+    fn only_creates_and_live_updates_read_the_directory() {
+        for action in UserAction::ALL {
+            for dry in [false, true] {
+                let expected = match action {
+                    UserAction::Create => true,
+                    UserAction::Update | UserAction::Reactivate => !dry,
+                    _ => false,
+                };
+                assert_eq!(
+                    reads_directory(action, dry),
+                    expected,
+                    "{action:?} dry={dry}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn conforms_to_tla_google_user_sync() {
         let spec = chalk_formal::Spec::load("GoogleUserSync");
@@ -2232,6 +3039,7 @@ mod tests {
             UserAction::ALL
                 .iter()
                 .filter_map(|a| a.status_after())
+                .chain(Resolution::ALL.map(Resolution::status_after))
                 .map(|s| s.as_str()),
         );
         spec.assert_strings("Actions", UserAction::ALL.map(UserAction::name));
@@ -2289,38 +3097,91 @@ mod tests {
         spec.assert_mapping("GatedBy", off, |(f, _)| *f, |(_, a)| a[0]);
 
         // PayloadFields: the JSON keys each request carries, with an OU.
+        // "mark" is what an update gains when it adds the marker.
         let user = make_test_user("u1", "John", "Doe", RoleType::Student);
         let ou = Some("/Students".to_string());
-        let keys = |v: serde_json::Value| -> chalk_formal::Value {
-            chalk_formal::Value::Set(
-                v.as_object()
-                    .unwrap()
-                    .keys()
-                    .map(|k| chalk_formal::Value::Str(k.clone()))
-                    .collect(),
-            )
+        let key_set = |v: &serde_json::Value| -> BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
         };
+        let to_value = |keys: BTreeSet<String>| {
+            chalk_formal::Value::Set(keys.into_iter().map(chalk_formal::Value::Str).collect())
+        };
+        let create = serde_json::to_value(create_payload("a@b", &user, ou.clone())).unwrap();
+        let update =
+            serde_json::to_value(update_payload("a@b", &user, ou.clone(), false, None)).unwrap();
+        let marking = serde_json::to_value(update_payload(
+            "a@b",
+            &user,
+            ou.clone(),
+            false,
+            Some(vec![identity_marker("u1")]),
+        ))
+        .unwrap();
         let payloads = [
-            (
-                "create",
-                serde_json::to_value(create_payload("a@b", &user, ou.clone())).unwrap(),
-            ),
-            (
-                "update",
-                serde_json::to_value(update_payload("a@b", &user, ou.clone(), false)).unwrap(),
-            ),
+            ("create", key_set(&create)),
+            ("update", key_set(&update)),
             (
                 "reactivate",
-                serde_json::to_value(update_payload("a@b", &user, ou, true)).unwrap(),
+                key_set(
+                    &serde_json::to_value(update_payload("a@b", &user, ou, true, None)).unwrap(),
+                ),
             ),
-            ("suspend", crate::client::suspend_payload()),
+            ("suspend", key_set(&crate::client::suspend_payload())),
+            (
+                "mark",
+                key_set(&marking)
+                    .difference(&key_set(&update))
+                    .cloned()
+                    .collect(),
+            ),
         ];
         spec.assert_mapping(
             "PayloadFields",
             payloads,
             |(a, _)| *a,
-            |(_, v)| keys(v.clone()),
+            |(_, keys)| to_value(keys.clone()),
         );
+
+        // MarkerField: where the create puts the marker, and what it is.
+        let marker = serde_json::to_value(identity_marker("u1")).unwrap();
+        let field = create
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, v)| v.as_array().is_some_and(|a| a.contains(&marker)))
+            .map(|(k, _)| k.clone())
+            .expect("the create carries the marker");
+        spec.assert_value(
+            "MarkerField",
+            chalk_formal::Value::Record(
+                [
+                    ("field", field),
+                    ("type", marker["type"].as_str().unwrap().to_string()),
+                    (
+                        "customType",
+                        marker["customType"].as_str().unwrap().to_string(),
+                    ),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), chalk_formal::Value::Str(v)))
+                .collect(),
+            ),
+        );
+        assert_eq!(marker["type"], crate::adopt::MARKER_TYPE);
+        assert_eq!(marker["customType"], crate::adopt::MARKER_CUSTOM_TYPE);
+
+        // Holders and Resolve: decide over every holder and adoption mode.
+        spec.assert_strings("Holders", Holder::ALL.map(Holder::name));
+        let mut resolve = Vec::new();
+        for holder in Holder::ALL {
+            for mode in AdoptExisting::ALL {
+                resolve.push((
+                    format!("{}/{}", holder.name(), mode.as_str()),
+                    decide(holder, mode).name(),
+                ));
+            }
+        }
+        spec.assert_mapping("Resolve", resolve, |(k, _)| k.clone(), |(_, r)| *r);
     }
 
     #[test]

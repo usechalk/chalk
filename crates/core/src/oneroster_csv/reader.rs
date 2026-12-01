@@ -4,8 +4,10 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use crate::connectors::SyncPayload;
+use crate::connectors::{SnapshotScope, SyncPayload};
 use crate::error::{ChalkError, Result};
+use crate::models::sync::CollectionScope;
+use crate::webhooks::models::EntityType;
 
 use super::manifest::{Manifest, ProcessingMode};
 use super::rows::{
@@ -13,11 +15,36 @@ use super::rows::{
     OrgCsvRow, RowContext, UserCsvRow,
 };
 
+/// The bundle file each collection is read from.
+pub fn collection_file(collection: &EntityType) -> &'static str {
+    match collection {
+        EntityType::Org => "orgs.csv",
+        EntityType::AcademicSession => "academicSessions.csv",
+        EntityType::User => "users.csv",
+        EntityType::Course => "courses.csv",
+        EntityType::Class => "classes.csv",
+        EntityType::Enrollment => "enrollments.csv",
+        EntityType::Demographics => "demographics.csv",
+    }
+}
+
+/// How much of its collection a bundle file holds, for absence marking:
+/// all of it only when the manifest declares the file `bulk`. A bundle
+/// without a manifest is read as bulk, but nothing in it says its files are
+/// whole, so it never marks a record absent.
+pub fn file_scope(manifest: &Manifest, filename: &str) -> CollectionScope {
+    match manifest.present.then(|| manifest.mode(filename)).flatten() {
+        Some(ProcessingMode::Bulk) => CollectionScope::Bulk,
+        _ => CollectionScope::Partial,
+    }
+}
+
 /// Read a complete OneRoster CSV import from the given directory.
 ///
 /// If a manifest.csv is present it is authoritative: only files it lists as
 /// `bulk` or `delta` are read, even if it lists none. Without a manifest,
-/// every recognized CSV file found in the directory is read, as bulk.
+/// every recognized CSV file found in the directory is read, as bulk. The
+/// payload vouches for a collection as complete only per [`file_scope`].
 pub fn read_oneroster_csv(dir: &Path) -> Result<SyncPayload> {
     if !dir.is_dir() {
         return Err(ChalkError::Io(std::io::Error::new(
@@ -29,19 +56,23 @@ pub fn read_oneroster_csv(dir: &Path) -> Result<SyncPayload> {
     let manifest = Manifest::from_dir(dir)?;
     let m = &manifest;
 
+    let mut snapshot = SnapshotScope::default();
+    for collection in EntityType::ALL {
+        if file_scope(m, collection_file(&collection)).marks_absences() {
+            snapshot.set_complete(collection);
+        }
+    }
+
+    use EntityType as E;
     Ok(SyncPayload {
-        orgs: read_file(dir, m, "orgs.csv", OrgCsvRow::to_model)?,
-        academic_sessions: read_file(
-            dir,
-            m,
-            "academicSessions.csv",
-            AcademicSessionCsvRow::to_model,
-        )?,
-        users: read_file(dir, m, "users.csv", UserCsvRow::to_model)?,
-        courses: read_file(dir, m, "courses.csv", CourseCsvRow::to_model)?,
-        classes: read_file(dir, m, "classes.csv", ClassCsvRow::to_model)?,
-        enrollments: read_file(dir, m, "enrollments.csv", EnrollmentCsvRow::to_model)?,
-        demographics: read_file(dir, m, "demographics.csv", DemographicsCsvRow::to_model)?,
+        orgs: read_file(dir, m, E::Org, OrgCsvRow::to_model)?,
+        academic_sessions: read_file(dir, m, E::AcademicSession, AcademicSessionCsvRow::to_model)?,
+        users: read_file(dir, m, E::User, UserCsvRow::to_model)?,
+        courses: read_file(dir, m, E::Course, CourseCsvRow::to_model)?,
+        classes: read_file(dir, m, E::Class, ClassCsvRow::to_model)?,
+        enrollments: read_file(dir, m, E::Enrollment, EnrollmentCsvRow::to_model)?,
+        demographics: read_file(dir, m, E::Demographics, DemographicsCsvRow::to_model)?,
+        snapshot,
     })
 }
 
@@ -73,12 +104,13 @@ fn modified_time(path: &Path) -> DateTime<Utc> {
 fn read_file<R, T>(
     dir: &Path,
     manifest: &Manifest,
-    filename: &str,
+    collection: EntityType,
     convert: fn(&R, &RowContext) -> Result<T>,
 ) -> Result<Vec<T>>
 where
     R: serde::de::DeserializeOwned,
 {
+    let filename = collection_file(&collection);
     let Some(mode) = bundle_mode(manifest, dir, filename) else {
         return Ok(Vec::new());
     };
@@ -241,6 +273,7 @@ mod tests {
                 city_of_birth: Some("Springfield".to_string()),
                 public_school_residence_status: None,
             }],
+            snapshot: Default::default(),
         }
     }
 
@@ -482,6 +515,36 @@ mod tests {
             "UnwrittenMode",
             manifest.mode("users.csv").unwrap().as_str(),
         );
+
+        // Which files vouch for their whole collection.
+        spec.assert_predicate(
+            "CompleteModes",
+            ProcessingMode::ALL,
+            |m| m.as_str(),
+            |m| {
+                let declared = Manifest {
+                    present: true,
+                    files: [("users.csv".to_string(), *m)].into(),
+                    ..Manifest::default()
+                };
+                file_scope(&declared, "users.csv").marks_absences()
+            },
+        );
+        spec.assert_value(
+            "NoManifestComplete",
+            file_scope(&Manifest::default(), "users.csv").marks_absences(),
+        );
+        // ...and the reader applies it: Chalk's export vouches for what it
+        // wrote and nothing else.
+        let back = read_oneroster_csv(dir.path()).unwrap();
+        for collection in crate::webhooks::models::EntityType::ALL {
+            let written = collection_file(&collection) == "orgs.csv";
+            assert_eq!(
+                back.snapshot.scope(&collection).marks_absences(),
+                written,
+                "{collection:?}"
+            );
+        }
 
         // Header forms: the writer's, and both forms the reader accepts.
         let header = std::fs::read_to_string(dir.path().join("orgs.csv")).unwrap();

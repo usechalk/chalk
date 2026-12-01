@@ -5,7 +5,7 @@ use chalk_core::config::ChalkConfig;
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
 use chalk_google_sync::client::GoogleAdminClient;
-use chalk_google_sync::sync::GoogleSyncEngine;
+use chalk_google_sync::sync::{GoogleSyncEngine, SyncSummary};
 use tracing::info;
 
 use super::common;
@@ -55,22 +55,50 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
     let engine = GoogleSyncEngine::new(repo, client, config.google_sync.clone());
 
     let summary = engine.run_sync(dry_run).await?;
+    print!("{}", report(&summary));
+    Ok(())
+}
 
-    println!(
-        "Google Workspace sync {}!",
+/// What `chalk google-sync` prints for a finished run: the counts, every
+/// existing account adopted, and every user left with a conflict and why.
+fn report(summary: &SyncSummary) -> String {
+    let dry_run = summary.dry_run;
+    let mut out = format!(
+        "Google Workspace sync {}!\n",
         if dry_run { "preview" } else { "completed" }
     );
-    println!("  Users created:   {}", summary.users_created);
-    println!("  Users updated:   {}", summary.users_updated);
-    println!("  Users suspended: {}", summary.users_suspended);
-    println!("  OUs created:     {}", summary.ous_created);
-    if dry_run {
-        println!();
-        println!("This was a dry run. No changes were made to Google Workspace.");
-        println!("Run `chalk google-sync` without --dry-run to apply changes.");
+    let would = if dry_run { "would be " } else { "" };
+    out += &format!("  Users created:   {}\n", summary.users_created);
+    out += &format!(
+        "  Users updated:   {} ({} existing accounts adopted)\n",
+        summary.users_updated,
+        summary.adoptions.len()
+    );
+    out += &format!("  Users suspended: {}\n", summary.users_suspended);
+    out += &format!("  OUs created:     {}\n", summary.ous_created);
+    out += &format!("  Conflicts:       {}\n", summary.conflicts.len());
+    if !summary.adoptions.is_empty() {
+        out += &format!("\nExisting Google accounts {would}adopted:\n");
+        for a in &summary.adoptions {
+            out += &format!(
+                "  {} -> {} (by {})\n",
+                a.user_sourced_id,
+                a.address,
+                a.by.name()
+            );
+        }
     }
-
-    Ok(())
+    if !summary.conflicts.is_empty() {
+        out += "\nUsers without an account (address conflict, see docs/google-sync.md):\n";
+        for c in &summary.conflicts {
+            out += &format!("  {}: {}\n", c.user_sourced_id, c.message());
+        }
+    }
+    if dry_run {
+        out += "\nThis was a dry run. No changes were made to Google Workspace.\n";
+        out += "Run `chalk google-sync` without --dry-run to apply changes.\n";
+    }
+    out
 }
 
 #[cfg(test)]
@@ -81,5 +109,54 @@ mod tests {
     async fn google_sync_requires_config_file() {
         let result = run("/nonexistent/chalk.toml", true).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_report_lists_adoptions_and_conflicts() {
+        use chalk_google_sync::adopt::{AdoptedBy, ConflictReason};
+        use chalk_google_sync::sync::{SyncAdoption, SyncConflict};
+        let summary = SyncSummary {
+            users_created: 3,
+            users_updated: 2,
+            users_suspended: 0,
+            ous_created: 1,
+            dry_run: true,
+            adoptions: vec![SyncAdoption {
+                user_sourced_id: "u2".into(),
+                address: "jroe@school.edu".into(),
+                by: AdoptedBy::Marker,
+            }],
+            conflicts: vec![SyncConflict {
+                user_sourced_id: "u1".into(),
+                address: "jdoe@school.edu".into(),
+                reason: ConflictReason::Unmarked,
+            }],
+        };
+        let out = report(&summary);
+        assert!(
+            out.contains("Users updated:   2 (1 existing accounts adopted)"),
+            "{out}"
+        );
+        assert!(out.contains("Conflicts:       1"), "{out}");
+        assert!(
+            out.contains("would be adopted:\n  u2 -> jroe@school.edu (by marker)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  u1: jdoe@school.edu is an existing Google account"),
+            "{out}"
+        );
+        assert!(out.contains("This was a dry run"), "{out}");
+
+        let live = report(&SyncSummary {
+            dry_run: false,
+            adoptions: vec![],
+            conflicts: vec![],
+            ..summary
+        });
+        assert!(
+            !live.contains("adopted:\n") && !live.contains("dry run"),
+            "{live}"
+        );
     }
 }

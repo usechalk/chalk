@@ -1,10 +1,14 @@
-//! Delta sync engine for Active Directory user provisioning.
+//! Delta sync engine for directory user provisioning, on Active Directory or
+//! OpenLDAP.
 //!
-//! Each run classifies every roster user / sync-state pair into a
-//! [`Situation`], runs that situation's plan of directory [`Step`]s in order,
-//! and records the result in the user's sync state; then it reconciles the
-//! role groups. formal/tla/AdAccountLifecycle.tla models the plans, their
-//! partial failure and the groups; formal/tla/AdUsernameAllocation.tla the
+//! Each live run first confirms the server can lock accounts, then
+//! classifies every roster user / sync-state pair into a [`Situation`], runs
+//! that situation's plan of directory [`Step`]s in order, and records the
+//! result in the user's sync state; then it reconciles the role groups. The
+//! engine knows nothing of either server: what differs comes from the
+//! directory's [`DirectoryFlavor`](crate::flavor::DirectoryFlavor).
+//! formal/tla/AdAccountLifecycle.tla models the plans, their partial failure
+//! and the groups, on both servers; formal/tla/AdUsernameAllocation.tla the
 //! naming of new accounts; formal/tla/DirectorySyncRun.tla the run row.
 
 use std::collections::{HashMap, HashSet};
@@ -26,7 +30,9 @@ use chalk_core::models::user::User;
 
 use crate::client::{AdClient, CreateOutcome, Directory};
 use crate::models::AdUserAttrs;
-use crate::ou::{dn_eq, normalize_dn, reparent, resolve_ou_path, template_to_dn};
+use crate::ou::{
+    dn_eq, normalize_dn, reparent, resolve_ou_path, split_rdn, template_to_dn, unescape_dn_value,
+};
 use crate::password::{policy_password, validate_pattern};
 use crate::username::{allocate_dn, generate_sam_account_name};
 
@@ -501,8 +507,24 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
         if base_dn.is_empty() {
             return Err(ChalkError::AdSync("base_dn not configured".into()));
         }
+        let speaks = self.client.flavor().kind;
+        if speaks != self.config.directory() {
+            return Err(ChalkError::AdSync(format!(
+                "the directory client speaks {} but ad_sync.directory is {}; build it with \
+                 AdClient::for_sync",
+                speaks.as_str(),
+                self.config.directory().as_str()
+            )));
+        }
         if let Some(passwords) = self.config.passwords.as_ref() {
             validate_pattern(&passwords.pattern)?;
+        }
+        // Before anything changes: a server that would refuse the lock
+        // attribute (OpenLDAP without ppolicy) used to get its accounts
+        // created and then every departure failed, one user at a time,
+        // leaving leavers able to sign in.
+        if !dry_run {
+            self.client.verify_schema().await?;
         }
 
         let action = self.deprovision_action();
@@ -708,7 +730,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
                 })?;
                 let dn = working_dn(working)?;
                 self.client
-                    .modify_user(&dn, attribute_mods(user))
+                    .modify_user(&dn, self.client.flavor().attribute_mods(user))
                     .await
                     .map_err(StepError::Directory)
             }
@@ -761,9 +783,9 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
         }
     }
 
-    /// Allocate a sAMAccountName and DN and add the account, retrying with
-    /// the next name when the directory refuses one as already taken (an
-    /// account Chalk does not manage, or two people with one display name).
+    /// Allocate a login name and DN and add the account, retrying with the
+    /// next name when the directory refuses one as already taken (an account
+    /// Chalk does not manage, or two people with one display name).
     async fn create_account(
         &self,
         user: &User,
@@ -776,6 +798,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             self.client.ensure_ou_exists(ou_dn).await?;
         }
         let display_name = format!("{} {}", user.given_name, user.family_name);
+        let flavor = self.client.flavor();
         let domain = base_dn_to_domain(self.client.base_dn());
         let password = policy_password(
             &user.given_name,
@@ -789,24 +812,25 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             let in_use: Vec<String> = taken.sams.iter().chain(&refused).cloned().collect();
             let sam = generate_sam_account_name(&user.given_name, &user.family_name, &in_use);
             let dn = allocate_dn(
-                self.config.options.schema,
+                flavor,
                 &sam,
                 &display_name,
                 ou_dn,
                 &taken.dns,
                 !refused.is_empty(),
             );
-            let upn = format!("{sam}@{domain}");
+            // A principal name only where the server has one (AD's UPN).
+            let upn = flavor.upn_attr.map(|_| format!("{sam}@{domain}"));
             let attrs = AdUserAttrs {
                 dn: dn.clone(),
                 sam_account_name: sam.clone(),
-                upn: Some(upn.clone()),
+                upn: upn.clone(),
                 display_name: display_name.clone(),
                 given_name: user.given_name.clone(),
                 surname: user.family_name.clone(),
                 email: user.email.clone(),
                 ou: ou_dn.to_string(),
-                user_account_control: 512,
+                enabled: true,
             };
             match self.client.create_user(&attrs, &password).await? {
                 CreateOutcome::Created => {
@@ -817,7 +841,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
                         user_sourced_id: user.sourced_id.clone(),
                         ad_dn: dn,
                         ad_sam_account_name: sam,
-                        ad_upn: Some(upn),
+                        ad_upn: upn,
                         ad_ou: ou_dn.to_string(),
                         field_hash: field_hash.to_string(),
                         sync_status: AdSyncStatus::Synced,
@@ -888,7 +912,9 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
     /// Manage role-based groups (Students, Teachers, Staff) under the configured groups base OU.
     /// Creates groups if they don't exist, adds active synced users matching the role, and
     /// removes Chalk-managed accounts that no longer belong. Members Chalk does not manage are
-    /// left alone.
+    /// left alone. A group that must hold a member (OpenLDAP's groupOfNames) is created with its
+    /// first one, waits while it would have none, and never has its last member removed: that
+    /// member stays and the run's details say so.
     async fn manage_groups(
         &self,
         sync_states: &[AdSyncUserState],
@@ -915,6 +941,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
 
         let mut groups_created: u32 = 0;
         let mut groups_updated: u32 = 0;
+        let needs_member = self.client.flavor().group_requires_member();
 
         for (group_name, role) in &ROLE_GROUPS {
             let group_dn = format!("CN={group_name},{groups_ou_dn}");
@@ -944,15 +971,28 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             }
 
             // Create or verify group exists
+            let mut membership_changed = false;
             match self.client.group_exists(&group_dn).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    if let Err(e) = self.client.create_group(&group_dn, group_name).await {
+                    let first_member = match (needs_member, desired.first()) {
+                        (false, _) => None,
+                        (true, Some(first)) => Some(first.as_str()),
+                        // Nobody to put in it yet: it is created with its
+                        // first member, on a later run.
+                        (true, None) => continue,
+                    };
+                    if let Err(e) = self
+                        .client
+                        .create_group(&group_dn, group_name, first_member)
+                        .await
+                    {
                         warn!(group = %group_name, error = %e, "failed to create group");
                         record_error(summary, group_name, &e);
                         continue;
                     }
                     groups_created += 1;
+                    membership_changed = first_member.is_some();
                 }
                 Err(e) => {
                     warn!(group = %group_name, error = %e, "failed to check group existence");
@@ -971,16 +1011,26 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             };
 
             let (adds, removes) = membership_changes(&desired, &current, &managed);
-            let mut membership_changed = false;
+            let mut remaining = current.len();
             for member_dn in &adds {
                 if let Err(e) = self.client.add_user_to_group(&group_dn, member_dn).await {
                     warn!(group = %group_name, user = %member_dn, error = %e, "failed to add user to group");
                     record_error(summary, member_dn, &e);
                 } else {
                     membership_changed = true;
+                    remaining += 1;
                 }
             }
             for member_dn in &removes {
+                if keeps_last_member(needs_member, remaining) {
+                    warn!(group = %group_name, user = %member_dn, "kept as the group's last member");
+                    record_note(
+                        summary,
+                        group_name,
+                        &format!("kept {member_dn}: a group of this directory cannot be left without a member"),
+                    );
+                    continue;
+                }
                 if let Err(e) = self
                     .client
                     .remove_user_from_group(&group_dn, member_dn)
@@ -990,6 +1040,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
                     record_error(summary, member_dn, &e);
                 } else {
                     membership_changed = true;
+                    remaining -= 1;
                 }
             }
 
@@ -1026,31 +1077,27 @@ fn working_dn(working: &Working) -> std::result::Result<String, StepError> {
         .ok_or_else(|| StepError::Directory(ChalkError::AdSync("no account recorded".into())))
 }
 
-/// The roster-owned attributes a Modify step replaces. A roster user whose
-/// email was removed has `mail` cleared (an empty replace) instead of
-/// keeping the stale address forever.
-fn attribute_mods(user: &User) -> Vec<(String, Vec<String>)> {
-    vec![
-        (
-            "displayName".to_string(),
-            vec![format!("{} {}", user.given_name, user.family_name)],
-        ),
-        ("givenName".to_string(), vec![user.given_name.clone()]),
-        ("sn".to_string(), vec![user.family_name.clone()]),
-        ("mail".to_string(), user.email.iter().cloned().collect()),
-    ]
+/// Whether the next removal would empty a group that must hold a member:
+/// the engine keeps that member rather than have the server refuse the
+/// change (or, worse, accept an empty groupOfNames).
+fn keeps_last_member(needs_member: bool, remaining: usize) -> bool {
+    needs_member && remaining <= 1
 }
 
 /// Record a per-user error in the sync summary, incrementing the error count
 /// and appending the user ID and error message to the error details string.
 fn record_error(summary: &mut SyncSummary, user_id: &str, error: &dyn std::fmt::Display) {
     summary.errors += 1;
-    if summary.error_details.is_none() {
-        summary.error_details = Some(String::new());
-    }
-    if let Some(ref mut details) = summary.error_details {
-        details.push_str(&format!("{}: {}\n", user_id, error));
-    }
+    record_note(summary, user_id, error);
+}
+
+/// Append a line to the run's details without counting an error: something
+/// the operator should know that is not a failure.
+fn record_note(summary: &mut SyncSummary, subject: &str, note: &dyn std::fmt::Display) {
+    summary
+        .error_details
+        .get_or_insert_with(String::new)
+        .push_str(&format!("{subject}: {note}\n"));
 }
 
 /// Compute a SHA256 hash of user fields relevant for sync change detection.
@@ -1084,13 +1131,28 @@ pub fn compute_field_hash(user: &User) -> String {
         .collect()
 }
 
-/// Convert a base DN like `DC=example,DC=com` to a domain like `example.com`.
+/// The DNS domain of a base DN, for the userPrincipalName suffix: its `dc`
+/// components in order, so `OU=People,DC=example,DC=com` is `example.com`.
+///
+/// The attribute type compares case-insensitively and whitespace around the
+/// type and value is ignored (RFC 4514): only `DC=` used to count, so a
+/// lowercase `dc=district,dc=org` gave UPNs like `jdoe@`. Each label keeps
+/// the case it was written in, as it always did for `DC=` (AD compares UPN
+/// suffixes case-insensitively, and a working install's UPNs stay
+/// byte-identical).
 fn base_dn_to_domain(base_dn: &str) -> String {
-    base_dn
-        .split(',')
-        .filter_map(|part| part.trim().strip_prefix("DC="))
-        .collect::<Vec<&str>>()
-        .join(".")
+    let mut labels = Vec::new();
+    let mut rest = base_dn;
+    while !rest.is_empty() {
+        let (rdn, parent) = split_rdn(rest);
+        if let Some((attr, value)) = rdn.split_once('=') {
+            if attr.trim().eq_ignore_ascii_case("dc") {
+                labels.push(unescape_dn_value(value.trim()));
+            }
+        }
+        rest = parent;
+    }
+    labels.join(".")
 }
 
 #[cfg(test)]
@@ -1294,6 +1356,7 @@ mod tests {
                 courses_synced: 0,
                 classes_synced: 0,
                 enrollments_synced: 0,
+                warning: None,
             })
         }
         async fn update_sync_status(
@@ -1940,6 +2003,7 @@ mod tests {
             groups: None,
             passwords: None,
             options: AdSyncOptions::default(),
+            directory: None,
         }
     }
 
@@ -1986,6 +2050,30 @@ mod tests {
             base_dn_to_domain("DC=school,DC=example,DC=com"),
             "school.example.com"
         );
+    }
+
+    /// Regression: only an uppercase `DC=` counted, so a lowercase base DN
+    /// gave an empty domain and UPNs like `jdoe@`. Labels keep their case.
+    #[test]
+    fn base_dn_to_domain_reads_dc_in_any_case_and_spacing() {
+        assert_eq!(base_dn_to_domain("dc=district,dc=org"), "district.org");
+        assert_eq!(base_dn_to_domain("DC=District,DC=Org"), "District.Org");
+        assert_eq!(base_dn_to_domain("Dc=district,dC=org"), "district.org");
+        assert_eq!(
+            base_dn_to_domain(" dc = district , dc= org "),
+            "district.org"
+        );
+        assert_eq!(
+            base_dn_to_domain("OU=People,ou=Staff,dc=district,dc=org"),
+            "district.org"
+        );
+        assert_eq!(
+            base_dn_to_domain(r"CN=dc\, not a label,dc=district,dc=org"),
+            "district.org",
+            "an escaped comma does not split a component"
+        );
+        assert_eq!(base_dn_to_domain("OU=People"), "");
+        assert_eq!(base_dn_to_domain(""), "");
     }
 
     #[tokio::test]
