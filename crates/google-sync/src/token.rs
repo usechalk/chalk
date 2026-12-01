@@ -63,6 +63,14 @@ pub const DEVICE_SYNC_READ_SCOPES: &[&str] = &[
     SCOPE_USER_READONLY,
 ];
 
+/// The scopes Google Workspace *user* provisioning (`chalk google-sync`)
+/// requests: it creates, updates and suspends directory users and creates
+/// org units, so both scopes are read/write.
+pub const USER_SYNC_SCOPES: &[&str] = &[
+    "https://www.googleapis.com/auth/admin.directory.user",
+    "https://www.googleapis.com/auth/admin.directory.orgunit",
+];
+
 /// The scope set a tenant that has enabled write-back requests.
 ///
 /// One scope changes: the ChromeOS scope loses its `.readonly` suffix, and the
@@ -196,8 +204,22 @@ pub trait TokenProvider: Send + Sync + fmt::Debug {
     async fn token(&self) -> Result<String>;
 
     /// Drop any cached token so the next [`TokenProvider::token`] call performs
-    /// a fresh exchange. Called once when Google rejects a request with 401.
+    /// a fresh exchange.
     async fn invalidate(&self);
+
+    /// Drop the cached token only if it is still `rejected`, the token a
+    /// request was just refused with (401). Called once per rejected call by
+    /// the retry executor.
+    ///
+    /// Clearing unconditionally is wrong under concurrency: by the time a
+    /// slow request's 401 arrives, another task may already have refreshed,
+    /// and discarding that fresh token forces a second exchange for the same
+    /// expiry (`formal/tla/GoogleTokenRefresh.tla`). Providers without a
+    /// cache can keep the default.
+    async fn invalidate_rejected(&self, rejected: &str) {
+        let _ = rejected;
+        self.invalidate().await;
+    }
 }
 
 /// A [`TokenProvider`] over a fixed, externally obtained token.
@@ -508,6 +530,13 @@ impl TokenProvider for GoogleTokenSource {
 
     async fn invalidate(&self) {
         *self.cached.write().await = None;
+    }
+
+    async fn invalidate_rejected(&self, rejected: &str) {
+        let mut cached = self.cached.write().await;
+        if cached.as_ref().is_some_and(|t| t.access_token == rejected) {
+            *cached = None;
+        }
     }
 }
 
@@ -1020,5 +1049,84 @@ pub(crate) mod tests {
         };
         assert!(t.is_fresh(Duration::seconds(60), now));
         assert!(!t.is_fresh(Duration::seconds(120), now));
+    }
+
+    /// Regression for `NoGoodTokenDiscarded` in
+    /// `formal/tla/GoogleTokenRefresh.tla`: a 401 that arrives after another
+    /// task already refreshed must not throw the fresh token away.
+    #[tokio::test]
+    async fn a_late_401_does_not_discard_a_newer_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "old", "expires_in": 3600, "token_type": "Bearer",
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_token_endpoint(&server, "new", 3600).await;
+
+        let source = GoogleTokenSource::new(sa_credentials(), &[])
+            .with_token_uri(&format!("{}/token", server.uri()));
+
+        assert_eq!(source.token().await.unwrap(), "old");
+        // Task A is refused with "old" and refreshes.
+        source.invalidate_rejected("old").await;
+        assert_eq!(source.token().await.unwrap(), "new");
+        // Task B's request with "old" was in flight; its 401 lands now.
+        source.invalidate_rejected("old").await;
+        assert_eq!(source.token().await.unwrap(), "new");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            2,
+            "one exchange per rejection, not one per rejected task"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_default_invalidate_rejected_clears_unconditionally() {
+        let p = CountingTokenProvider::default();
+        p.invalidate_rejected("whatever").await;
+        assert_eq!(p.invalidations.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn conforms_to_tla_google_token_refresh() {
+        let spec = chalk_formal::Spec::load("GoogleTokenRefresh");
+        spec.assert_int("DefaultExpirySkewSeconds", DEFAULT_EXPIRY_SKEW_SECONDS);
+        spec.assert_int("AssertionLifetimeSeconds", ASSERTION_LIFETIME_SECONDS);
+        spec.assert_int("MaxAuthRetries", crate::backoff::MAX_AUTH_RETRIES);
+
+        let source = GoogleTokenSource::new(sa_credentials(), &[]);
+        assert_eq!(source.skew, Duration::seconds(DEFAULT_EXPIRY_SKEW_SECONDS));
+
+        // Fresh(v) == now + skew < expiry: strict, so a token exactly one
+        // skew from expiry is already stale and one tick later is not.
+        let now = Utc::now();
+        let skew = Duration::seconds(spec.int("DefaultExpirySkewSeconds"));
+        let tick = Duration::seconds(spec.int("TickSeconds"));
+        let at_boundary = CachedToken {
+            access_token: "t".into(),
+            expires_at: now + skew,
+        };
+        assert!(!at_boundary.is_fresh(skew, now));
+        let one_tick_later = CachedToken {
+            access_token: "t".into(),
+            expires_at: now + skew + tick,
+        };
+        assert!(one_tick_later.is_fresh(skew, now));
+    }
+
+    #[test]
+    fn user_sync_scopes_are_the_read_write_user_and_orgunit_scopes() {
+        assert_eq!(USER_SYNC_SCOPES.len(), 2);
+        assert!(USER_SYNC_SCOPES.iter().all(|s| !s.ends_with(".readonly")));
+        assert!(USER_SYNC_SCOPES
+            .iter()
+            .any(|s| s.ends_with("admin.directory.user")));
+        assert!(USER_SYNC_SCOPES
+            .iter()
+            .any(|s| s.ends_with("admin.directory.orgunit")));
     }
 }

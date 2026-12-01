@@ -1,0 +1,210 @@
+------------------------------ MODULE RosterMapping ------------------------------
+(***************************************************************************)
+(* How a roster read from an SIS becomes Chalk's OneRoster model: wire     *)
+(* decoding, then the provider's normalizer.                               *)
+(*                                                                         *)
+(* Models: crates/core/src/models/*.rs (the OneRoster entities and the     *)
+(* `wire` readers in common.rs that accept both a bare sourcedId and a     *)
+(* OneRoster 1.1 GUIDRef for every reference, and both JSON booleans and   *)
+(* "true"/"false" strings), crates/core/src/connectors/*/mapper.rs (the    *)
+(* PowerSchool, Infinite Campus and Skyward RosterNormalizers).            *)
+(*                                                                         *)
+(* Abstractions: a roster is a set of raw user sourcedIds, each with a     *)
+(* status, a role, whether it has a name, and its `identifier` (absent,    *)
+(* empty string, or set); "dependents" stand for every record that         *)
+(* references a user (enrollment.user, demographics.sourcedId, agents),    *)
+(* one per user at most, each sent on the wire in some reference form.     *)
+(* Id rules are given as sample tables (IdSamples) that the Rust test      *)
+(* checks against the real trim / sanitize functions.                      *)
+(*                                                                         *)
+(* Properties: distinct sourcedIds are never merged into one record; every *)
+(* surviving reference resolves (so no persist can fail on a foreign key); *)
+(* statuses survive mapping; only Skyward drops users, only nameless ones; *)
+(* a Skyward teacher always ends with an identifier; a standard OneRoster  *)
+(* 1.1 payload always decodes; the id rules are idempotent.               *)
+(*                                                                         *)
+(* History: three counterexamples matched the code before this spec. Wire  *)
+(* decoding accepted only bare ids, so StandardPayloadDecodes failed on    *)
+(* the first GUIDRef; Skyward dropped a nameless user but kept its         *)
+(* enrollment (RefIntegrity); Infinite Campus sanitized "u:2" and "u?2" to *)
+(* one id and silently merged them (NoMerge). The teacher fallback also    *)
+(* skipped an identifier sent as "" (TeacherHasIdentifier).                *)
+(***************************************************************************)
+\* @covers crates/core/src/models/common.rs
+\* @covers crates/core/src/models/org.rs
+\* @covers crates/core/src/models/academic_session.rs
+\* @covers crates/core/src/models/user.rs
+\* @covers crates/core/src/models/course.rs
+\* @covers crates/core/src/models/class.rs
+\* @covers crates/core/src/models/enrollment.rs
+\* @covers crates/core/src/models/demographics.rs
+\* @covers crates/core/src/connectors/powerschool/mapper.rs
+\* @covers crates/core/src/connectors/powerschool/models.rs
+\* @covers crates/core/src/connectors/infinite_campus/mapper.rs
+\* @covers crates/core/src/connectors/skyward/mapper.rs
+EXTENDS Naturals, FiniteSets
+
+\* ---- Conformance definitions: literal, and read by the Rust test --------
+Providers == {"powerschool", "infinite_campus", "skyward"}
+Statuses == {"active", "tobedeleted"}
+\* Providers whose normalizer drops users with neither given nor family name.
+DropsNamelessUsers == {"skyward"}
+\* Providers whose id rule is the identifier sanitizer rather than trim.
+SanitizesIds == {"infinite_campus"}
+\* Providers that give a teacher without an identifier its sourcedId.
+TeacherIdentifierFallback == {"skyward"}
+\* Reference / boolean shapes the model readers accept.
+DecodesRefForms == {"id", "guidRef"}
+DecodesBoolForms == {"bool", "string"}
+\* Shapes a real SIS sends: OneRoster 1.1 JSON, and Chalk's own export.
+SentRefForms == {"id", "guidRef"}
+SentBoolForms == {"bool", "string"}
+\* The two id rules on sample raw ids: <<raw, normalized>>.
+TrimSamples == {<<"u1", "u1">>, <<" u1 ", "u1">>, <<"u:2", "u:2">>,
+                <<"u?2", "u?2">>, <<"u_2", "u_2">>}
+SanitizeSamples == {<<"u1", "u1">>, <<" u1 ", "u1">>, <<"u:2", "u_2">>,
+                    <<"u?2", "u_2">>, <<"u_2", "u_2">>}
+
+CONSTANTS RawUsers   \* the raw sourcedIds a roster may contain
+
+Idents == {"absent", "empty", "set"}
+Roles == {"student", "teacher"}
+Outcomes == {"pending", "ok", "refused", "decodeError"}
+
+AsFn(samples) == [r \in {p[1] : p \in samples} |->
+                    CHOOSE n \in {p[2] : p \in samples} : <<r, n>> \in samples]
+TrimRule == AsFn(TrimSamples)
+SanitizeRule == AsFn(SanitizeSamples)
+SampleIds == DOMAIN TrimRule
+
+ASSUME RawUsers \subseteq SampleIds /\ DOMAIN SanitizeRule = SampleIds
+
+NormId(p, r) == IF p \in SanitizesIds THEN SanitizeRule[r] ELSE TrimRule[r]
+Trimmed(r) == TrimRule[r]
+
+VARIABLES
+    provider,
+    users,      \* raw sourcedIds in the source roster
+    status,     \* [users -> Statuses]
+    role,       \* [users -> Roles]
+    named,      \* [users -> BOOLEAN]
+    ident,      \* [users -> Idents]
+    deps,       \* users that some dependent record references
+    refForm,    \* [deps -> SentRefForms]: the shape each reference arrived in
+    boolForm,   \* the shape enabledUser arrived in
+    outcome,
+    outUsers,   \* normalized ids of the users the mapper kept
+    outStatus,  \* [outUsers -> Statuses]
+    outIdent,   \* [outUsers -> Idents]
+    outDeps     \* normalized ids the surviving dependents reference
+
+vars == <<provider, users, status, role, named, ident, deps, refForm, boolForm,
+          outcome, outUsers, outStatus, outIdent, outDeps>>
+
+TypeOK ==
+    /\ provider \in Providers
+    /\ users \subseteq RawUsers
+    /\ status \in [users -> Statuses] /\ role \in [users -> Roles]
+    /\ named \in [users -> BOOLEAN] /\ ident \in [users -> Idents]
+    /\ deps \subseteq users /\ refForm \in [deps -> SentRefForms]
+    /\ boolForm \in SentBoolForms
+    /\ outcome \in Outcomes
+    /\ outUsers \subseteq {NormId(provider, r) : r \in RawUsers}
+    /\ outDeps \subseteq {NormId(provider, r) : r \in RawUsers}
+
+\* Any roster an SIS can send. Sources are referentially intact: every
+\* dependent references a user that is in the roster.
+Init ==
+    /\ provider \in Providers
+    /\ users \in SUBSET RawUsers
+    /\ status \in [users -> Statuses]
+    /\ role \in [users -> Roles]
+    /\ named \in [users -> BOOLEAN]
+    /\ ident \in [users -> Idents]
+    /\ deps \in SUBSET users
+    /\ refForm \in [deps -> SentRefForms]
+    /\ boolForm \in SentBoolForms
+    /\ outcome = "pending"
+    /\ outUsers = {} /\ outStatus = <<>> /\ outIdent = <<>> /\ outDeps = {}
+
+Dropped(p) == {r \in users : p \in DropsNamelessUsers /\ ~named[r]}
+Kept(p) == users \ Dropped(p)
+
+\* Infinite Campus refuses a roster where two distinct (trimmed) sourcedIds
+\* normalize to the same id (check_id_collisions).
+Collides(p) ==
+    /\ p \in SanitizesIds
+    /\ \E a, b \in users : Trimmed(a) # Trimmed(b) /\ NormId(p, a) = NormId(p, b)
+
+MappedIdent(p, r) ==
+    IF /\ p \in TeacherIdentifierFallback
+       /\ role[r] = "teacher"
+       /\ ident[r] \in {"absent", "empty"}
+    THEN "set"
+    ELSE ident[r]
+
+Decodes ==
+    /\ \A d \in deps : refForm[d] \in DecodesRefForms
+    /\ boolForm \in DecodesBoolForms
+
+Map ==
+    /\ outcome = "pending"
+    /\ IF ~Decodes THEN /\ outcome' = "decodeError"
+                        /\ UNCHANGED <<outUsers, outStatus, outIdent, outDeps>>
+       ELSE IF Collides(provider) THEN
+            /\ outcome' = "refused"
+            /\ UNCHANGED <<outUsers, outStatus, outIdent, outDeps>>
+       ELSE
+            /\ outcome' = "ok"
+            /\ outUsers' = {NormId(provider, r) : r \in Kept(provider)}
+            /\ outStatus' = [n \in outUsers' |->
+                   status[CHOOSE r \in Kept(provider) : NormId(provider, r) = n]]
+            /\ outIdent' = [n \in outUsers' |->
+                   MappedIdent(provider,
+                               CHOOSE r \in Kept(provider) : NormId(provider, r) = n)]
+            \* without_users: dependents of dropped users go with them.
+            /\ outDeps' = {NormId(provider, d) : d \in deps \ Dropped(provider)}
+    /\ UNCHANGED <<provider, users, status, role, named, ident, deps, refForm, boolForm>>
+
+Done == outcome # "pending" /\ UNCHANGED vars
+
+Next == Map \/ Done
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(Map)
+
+\* ---- Properties -----------------------------------------------------------
+
+\* A standard payload (or Chalk's own) always decodes.
+StandardPayloadDecodes == outcome # "decodeError"
+
+\* Two different records never become one.
+NoMerge ==
+    outcome = "ok" =>
+        \A a, b \in Kept(provider) :
+            Trimmed(a) # Trimmed(b) => NormId(provider, a) # NormId(provider, b)
+
+\* Every surviving reference resolves to a surviving user.
+RefIntegrity == outcome = "ok" => outDeps \subseteq outUsers
+
+\* A record's status is the one the SIS sent.
+StatusPreserved ==
+    outcome = "ok" =>
+        \A r \in Kept(provider) : outStatus[NormId(provider, r)] = status[r]
+
+\* Only the providers in DropsNamelessUsers drop anyone, and only the nameless.
+NoSilentLoss ==
+    outcome = "ok" =>
+        \A r \in users : NormId(provider, r) \notin outUsers =>
+            provider \in DropsNamelessUsers /\ ~named[r]
+
+TeacherHasIdentifier ==
+    outcome = "ok" /\ provider \in TeacherIdentifierFallback =>
+        \A r \in Kept(provider) :
+            role[r] = "teacher" => outIdent[NormId(provider, r)] = "set"
+
+\* Normalizing twice changes nothing (a re-sync of normalized data is stable).
+IdRulesIdempotent ==
+    \A p \in Providers, r \in SampleIds : NormId(p, NormId(p, r)) = NormId(p, r)
+
+MappingTerminates == <>(outcome # "pending")
+=============================================================================

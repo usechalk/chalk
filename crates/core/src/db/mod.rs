@@ -3,12 +3,36 @@ pub mod repository;
 pub mod sealing;
 pub mod sqlite;
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, PgPool, SqlitePool};
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod contract_tests;
+
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Connection, PgPool, SqlitePool};
 use std::str::FromStr;
 
 use crate::config::is_valid_pg_schema;
 use crate::error::{ChalkError, Result};
+
+/// Error text the SQLite runner treats as "this statement already ran on an
+/// earlier boot": `ALTER TABLE ADD COLUMN` raises "duplicate column name",
+/// and a `CREATE` without `IF NOT EXISTS` raises "already exists". Any other
+/// error fails the boot. `MigrationRunner.tla`: `SwallowedSqliteErrors`.
+pub(crate) const SQLITE_RERUN_ERRORS: [&str; 2] = ["duplicate column", "already exists"];
+
+/// Whether a SQLite migration error only says the statement already ran.
+fn is_sqlite_rerun_error(message: &str) -> bool {
+    SQLITE_RERUN_ERRORS.iter().any(|m| message.contains(m))
+}
+
+/// SQLSTATE `unique_violation`, which is what losing a concurrent
+/// `CREATE ... IF NOT EXISTS` race on the system catalog raises.
+/// `MigrationRunner.tla`: `CatalogRaceSqlstate`.
+const PG_CATALOG_RACE_SQLSTATE: &str = "23505";
+
+/// The per-schema table recording which Postgres migrations have been
+/// applied. `MigrationRunner.tla`: `MetaTable`.
+const PG_META_TABLE: &str = "_meta_schema_migrations";
 
 /// Runtime-assembled SQL for sqlx 0.9's `query*` APIs.
 ///
@@ -546,16 +570,19 @@ impl DatabasePool {
     /// not something `IF NOT EXISTS` was ever going to prevent.
     ///
     /// Losing that race means the object now exists, which is the outcome the
-    /// caller asked for — so 23505 here is success, not failure. Any other error
-    /// propagates untouched.
+    /// caller asked for — so [`PG_CATALOG_RACE_SQLSTATE`] here is success, not
+    /// failure. Any other error propagates untouched.
     ///
-    /// Deliberately not an advisory lock: holding one across awaits requires
-    /// pinning a connection, which trips an sqlx HRTB and makes the future
-    /// non-`Send`, and these futures are awaited from axum handlers.
-    async fn execute_idempotent_ddl(pool: &PgPool, sql: &str) -> Result<()> {
-        match dyn_query(sql).execute(pool).await {
+    /// The migration runner holds the schema's advisory lock while calling
+    /// this, so two runners of *this* code never race here; the tolerance is
+    /// for anything else creating the same objects (an older binary mid-deploy,
+    /// an operator's psql session).
+    async fn execute_idempotent_ddl(conn: &mut PgConnection, sql: &str) -> Result<()> {
+        match dyn_query(sql).execute(&mut *conn).await {
             Ok(_) => Ok(()),
-            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => {
+            Err(sqlx::Error::Database(e))
+                if e.code().as_deref() == Some(PG_CATALOG_RACE_SQLSTATE) =>
+            {
                 // Somebody else created it a moment ago. That is the goal state.
                 Ok(())
             }
@@ -565,7 +592,31 @@ impl DatabasePool {
 
     /// Run Postgres migrations into the provided schema. Creates the schema if
     /// it doesn't exist, then applies each migration file in order. Tracks
-    /// applied versions in `_meta_schema_migrations` to avoid re-running.
+    /// applied versions in [`PG_META_TABLE`] to avoid re-running.
+    ///
+    /// Modelled by `formal/tla/MigrationRunner.tla`. Everything runs on ONE
+    /// dedicated connection, under the schema's session advisory lock:
+    ///
+    /// - The lock serialises whole runs per schema. Claim-and-skip alone does
+    ///   not: a loser that skips moves straight on and applies the next
+    ///   migration against a schema the winner has not finished building
+    ///   (`relation "users" does not exist`).
+    /// - Each migration is one transaction that claims its version *and*
+    ///   applies its file ([`Self::apply_postgres_migration`]). The claim used
+    ///   to commit on its own first, so a file that failed — or a process that
+    ///   died — after the claim left the version recorded with its DDL
+    ///   missing, and every later run skipped it for good.
+    /// - The lock is released on every exit path. It used to be released only
+    ///   on success; an error returned early with the lock still held by a
+    ///   session that went back into the pool, so the next run for that
+    ///   tenant blocked in `pg_advisory_lock` forever.
+    /// - `search_path` is set with `SET LOCAL` inside each migration's
+    ///   transaction on that same connection. It used to be a session-level
+    ///   `SET` on whichever pooled connection the pool handed out, while the
+    ///   DDL ran on other pooled connections — so the migrations landed in the
+    ///   pool's default schema rather than `schema` whenever the two differed,
+    ///   and the connection that did get the `SET` went back to the pool
+    ///   pointing at `schema` for every later query.
     pub async fn run_migrations_postgres(&self, schema: &str) -> Result<()> {
         let pool = match self {
             DatabasePool::Postgres(p) => p,
@@ -581,88 +632,89 @@ impl DatabasePool {
             )));
         }
 
-        // `IF NOT EXISTS` is not idempotent under concurrency, which is what
-        // this used to assume. It is a check-then-act against the system
-        // catalog and takes no lock, so two sessions creating the same schema
-        // at the same moment both pass the check and the loser fails with a
-        // unique violation on `pg_namespace`.
-        //
-        // Reachable in the hosted runtime: tenant state is built on demand, so
-        // two simultaneous first requests for the same tenant race here, and
-        // one of them 500s with an opaque Postgres catalog error.
-        Self::execute_idempotent_ddl(pool, &format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
-            .await?;
-
-        // Serialise the whole migration run per schema.
-        //
-        // The claim-and-skip scheme below is not sufficient on its own, which
-        // is what the previous comment here assumed. It makes each *version*
-        // atomic, but a loser that skips does not wait — it moves straight to
-        // the next migration and applies it against a schema the winner has
-        // not finished building. The observed failure is `relation "users"
-        // does not exist` from a racer running 002 while 001 is still in
-        // flight.
-        //
-        // An advisory lock is the fix, and the objection recorded here before
-        // (that pinning a connection trips an sqlx HRTB and makes the future
-        // non-`Send`) does not apply: the lock is taken on its own connection
-        // and the DDL keeps running on the pool. Advisory locks are per-session
-        // and do not care which connection does the work — they only have to
-        // be taken by every racer.
-        let mut lock_conn = pool.acquire().await?;
+        let mut conn = pool.acquire().await?;
         // Derived from the schema name so two different tenants never block
         // each other, and one deterministic key per tenant.
         let lock_key = Self::schema_advisory_key(schema);
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(lock_key)
-            .execute(&mut *lock_conn)
-            .await?;
-        dyn_query(&format!("SET search_path TO \"{schema}\""))
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
 
-        // Same race as the schema above: concurrent `CREATE TABLE IF NOT
-        // EXISTS` collides on `pg_type`/`pg_class` rather than `pg_namespace`.
+        let outcome = Self::migrate_locked_schema(&mut conn, schema).await;
+
+        // Explicit rather than relying on the connection returning to the
+        // pool: a session-level advisory lock outlives the `PoolConnection`
+        // handle. Released whether or not the run succeeded.
+        let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(lock_key)
+            .execute(&mut *conn)
+            .await;
+        if unlocked.is_err() {
+            // The session may still hold the lock. Closing it is the only
+            // way to be sure Postgres drops it; returning it to the pool
+            // would park the lock there.
+            let _ = conn.detach().close().await;
+        }
+        outcome?;
+        unlocked?;
+        Ok(())
+    }
+
+    /// The body of [`Self::run_migrations_postgres`], run while the schema's
+    /// advisory lock is held on `conn`.
+    async fn migrate_locked_schema(conn: &mut PgConnection, schema: &str) -> Result<()> {
+        Self::execute_idempotent_ddl(conn, &format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
+            .await?;
         Self::execute_idempotent_ddl(
-            pool,
-            "CREATE TABLE IF NOT EXISTS _meta_schema_migrations (\
-                version TEXT PRIMARY KEY, \
-                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()\
-            )",
+            conn,
+            &format!(
+                "CREATE TABLE IF NOT EXISTS \"{schema}\".{PG_META_TABLE} (\
+                    version TEXT PRIMARY KEY, \
+                    applied_at TIMESTAMPTZ NOT NULL DEFAULT now()\
+                )"
+            ),
         )
         .await?;
-
-        let migrations = POSTGRES_MIGRATIONS;
-
-        for (version, sql) in migrations {
-            // Atomic claim: INSERT wins for exactly one racer. Losers skip.
-            // The winner then applies the SQL. Note that if the winner's
-            // process dies after INSERT but before applying the SQL, the
-            // migration will be silently incomplete — operators should not
-            // SIGKILL `migrate-all` mid-run. (A retry mechanism would track
-            // applied_at IS NULL; we keep the schema simple for now.)
-            let claimed: Option<(String,)> = sqlx::query_as(
-                "INSERT INTO _meta_schema_migrations (version) VALUES ($1) \
-                 ON CONFLICT DO NOTHING RETURNING version",
-            )
-            .bind(version)
-            .fetch_optional(pool)
-            .await?;
-            if claimed.is_none() {
-                continue;
-            }
-            sqlx::raw_sql(*sql).execute(pool).await?;
+        for (version, sql) in POSTGRES_MIGRATIONS {
+            Self::apply_postgres_migration(conn, schema, version, sql).await?;
         }
-
-        // Explicit rather than relying on the connection returning to the pool:
-        // a pooled connection is reused, and a session-level advisory lock
-        // outlives the `PoolConnection` handle.
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(lock_key)
-            .execute(&mut *lock_conn)
-            .await?;
-
         Ok(())
+    }
+
+    /// Claim `version` and apply `sql` in ONE transaction. Returns whether
+    /// this call applied it (`false`: already recorded).
+    ///
+    /// Postgres DDL is transactional and `raw_sql` runs the whole file inside
+    /// the open transaction, so a failure anywhere rolls back the claim with
+    /// the DDL — the version is recorded exactly when its schema change is.
+    /// No migration may contain a statement Postgres refuses inside a
+    /// transaction block (`CREATE INDEX CONCURRENTLY`, `VACUUM`);
+    /// `postgres_migrations_run_inside_a_transaction` enforces that.
+    async fn apply_postgres_migration(
+        conn: &mut PgConnection,
+        schema: &str,
+        version: &str,
+        sql: &'static str,
+    ) -> Result<bool> {
+        let mut tx = conn.begin().await?;
+        dyn_query(&format!("SET LOCAL search_path TO \"{schema}\""))
+            .execute(&mut *tx)
+            .await?;
+        let claimed = dyn_query(&format!(
+            "INSERT INTO {PG_META_TABLE} (version) VALUES ($1) \
+             ON CONFLICT DO NOTHING RETURNING version"
+        ))
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn run_migrations(pool: &SqlitePool) -> Result<()> {
@@ -685,11 +737,11 @@ impl DatabasePool {
             for statement in without_comments.split(';') {
                 let trimmed = statement.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with("PRAGMA") {
-                    // Ignore errors from ALTER TABLE if column already exists
+                    // A statement that already ran on an earlier boot.
                     let result = dyn_query(trimmed).execute(pool).await;
                     if let Err(e) = &result {
                         let msg = e.to_string();
-                        if msg.contains("duplicate column") || msg.contains("already exists") {
+                        if is_sqlite_rerun_error(&msg) {
                             continue;
                         }
                         // Name the file: a bare syntax error on a fragment is
@@ -1171,5 +1223,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n.0, 7);
+    }
+
+    /// `formal/tla/MigrationRunner.tla` against this file. The literal facts
+    /// are compared directly; the three structural ones (claim and apply in
+    /// one transaction, unlock on every exit, `SET LOCAL`) are read from the
+    /// runner's source, so reverting any of them fails here as well as in TLC.
+    #[test]
+    fn conforms_to_tla_migration_runner() {
+        use super::contract_tests::fn_body;
+        let spec = chalk_formal::Spec::load("MigrationRunner");
+        spec.assert_strings("SwallowedSqliteErrors", SQLITE_RERUN_ERRORS);
+        assert!(
+            spec.strings("RerunErrors")
+                .iter()
+                .all(|e| is_sqlite_rerun_error(e)),
+            "every error a re-run raises must be one the SQLite runner swallows"
+        );
+        spec.assert_value("CatalogRaceSqlstate", PG_CATALOG_RACE_SQLSTATE);
+        spec.assert_value("MetaTable", PG_META_TABLE);
+
+        let src = include_str!("mod.rs");
+        let apply = fn_body(src, "apply_postgres_migration");
+        let atomic = apply.contains("conn.begin()")
+            && apply.contains(".bind(version)")
+            && apply.contains("sqlx::raw_sql(sql).execute(&mut *tx)")
+            && apply.contains("tx.commit()");
+        spec.assert_value("ClaimAndApplyAtomic", atomic);
+
+        let run = fn_body(src, "run_migrations_postgres");
+        // The body runs WITHOUT `?`, so an error still reaches the unlock.
+        let unlock_always = run.contains("let outcome = Self::migrate_locked_schema(&mut conn, schema).await;")
+            && run.find("pg_advisory_unlock") > run.find("let outcome")
+            && run.contains("conn.detach().close()");
+        spec.assert_value("UnlockOnEveryExit", unlock_always);
+
+        let scope = if apply.contains("SET LOCAL search_path") && !src.contains(concat!("\"SET ", "search_path")) {
+            "local"
+        } else {
+            "session"
+        };
+        spec.assert_value("SearchPathScope", scope);
+    }
+
+    #[test]
+    fn sqlite_rerun_errors_are_recognised_and_nothing_else_is() {
+        assert!(is_sqlite_rerun_error(
+            "error returned from database: (code: 1) duplicate column name: payload"
+        ));
+        assert!(is_sqlite_rerun_error("index idx_x already exists"));
+        assert!(!is_sqlite_rerun_error("near \"CREAT\": syntax error"));
+        assert!(!is_sqlite_rerun_error("no such table: users"));
+    }
+
+    /// `apply_postgres_migration` runs each file inside the transaction that
+    /// claims its version. Postgres refuses some statements inside a
+    /// transaction block, and a file that opens or closes its own transaction
+    /// would commit the claim early — reintroducing "recorded but not applied".
+    #[test]
+    fn postgres_migrations_run_inside_a_transaction() {
+        const FORBIDDEN: [&str; 7] = [
+            "CONCURRENTLY",
+            "VACUUM",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "ADD VALUE",
+            "CREATE DATABASE",
+        ];
+        for (version, sql) in POSTGRES_MIGRATIONS {
+            let code = strip_line_comments(sql).to_uppercase();
+            for word in FORBIDDEN {
+                let found = code
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .filter(|token| !token.is_empty())
+                    .collect::<Vec<_>>()
+                    .windows(word.split(' ').count())
+                    .any(|w| w.join(" ") == word);
+                assert!(
+                    !found,
+                    "{version}: `{word}` cannot run inside the migration's transaction"
+                );
+            }
+        }
+    }
+
+    /// Tenant isolation rests on `search_path`: every migration and every
+    /// repository query names tables unqualified. A file that sets its own
+    /// path or names a schema would write outside the tenant it is run for.
+    #[test]
+    fn postgres_migrations_never_name_a_schema() {
+        for (version, sql) in POSTGRES_MIGRATIONS {
+            let code = strip_line_comments(sql).to_lowercase();
+            assert!(
+                !code.contains("search_path") && !code.contains("public."),
+                "{version}: migrations must not set search_path or name a schema"
+            );
+        }
+    }
+
+    /// The runner validates the schema name before it touches the database,
+    /// so an injection attempt fails as a config error even when the server
+    /// is unreachable.
+    #[tokio::test]
+    async fn postgres_runner_rejects_an_invalid_schema_before_connecting() {
+        let pool = DatabasePool::Postgres(
+            PgPoolOptions::new()
+                .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+                .unwrap(),
+        );
+        let err = pool
+            .run_migrations_postgres("x\"; DROP SCHEMA public; --")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChalkError::Config(_)), "got {err:?}");
+    }
+
+    /// The runner pins one connection across awaits. Its future must stay
+    /// `Send`, because hosted tenants are migrated from axum handlers.
+    #[tokio::test]
+    async fn postgres_runner_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let pool = DatabasePool::Postgres(
+            PgPoolOptions::new()
+                .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+                .unwrap(),
+        );
+        let fut = pool.run_migrations_postgres("tenant_a");
+        assert_send(&fut);
+        drop(fut);
     }
 }

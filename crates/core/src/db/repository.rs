@@ -1030,6 +1030,10 @@ pub trait JobRepository: Send + Sync {
     async fn claim(&self, id: &str, now: DateTime<Utc>) -> Result<bool>;
 
     /// Record a terminal outcome. `error` is `None` on success.
+    ///
+    /// Only a `running` job is settled, and only into a status
+    /// [`JobStatus::can_transition_to`] allows from `running`; anything else
+    /// is refused with an error rather than written.
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool>;
 
     /// Put a failed-but-retryable job back on the queue, optionally delayed.
@@ -1040,13 +1044,23 @@ pub trait JobRepository: Send + Sync {
         error: &str,
     ) -> Result<bool>;
 
-    /// Fail every job left `running` since before `cutoff`, marking it
-    /// abandoned. Returns how many.
+    /// Renew a running job's lease: stamp `updated_at = now`. `true` when the
+    /// job is still `running` (and so still this worker's).
     ///
-    /// Called once at startup. A `running` row can only exist because a worker
-    /// claimed it and the process then died, so there is nobody to finish it
-    /// and it would otherwise sit `running` forever, blocking nothing but
-    /// lying to every operator who reads the list.
+    /// The runner calls this every [`crate::jobs::DEFAULT_HEARTBEAT`] while a
+    /// handler works, which is what lets [`fail_abandoned`](Self::fail_abandoned)
+    /// tell a long job from a dead one.
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool>;
+
+    /// Fail every `running` job whose lease (`updated_at`: the claim or the
+    /// last heartbeat) is older than `cutoff`, marking it abandoned. Returns
+    /// how many.
+    ///
+    /// Called at startup and then periodically by every live worker. A
+    /// `running` row whose lease has lapsed can only exist because its worker
+    /// died: a live worker heartbeats well inside the window. Without this the
+    /// row would sit `running` forever, lying to every operator who reads the
+    /// list and blocking every "is a sync already pending?" check.
     ///
     /// **It is never silently re-queued.** A job that writes to Google may
     /// have applied some of its work before the process died, and re-running it
@@ -1141,13 +1155,18 @@ pub trait TicketRepository: Send + Sync {
     /// row has that id.
     async fn update_ticket(&self, id: &str, patch: &TicketPatch) -> Result<bool>;
 
-    /// Append a comment and, when it is the first visible reply from someone
-    /// other than the requester, stamp `first_response_at` **in the same
-    /// transaction**.
+    /// Append a comment and apply what it does to its ticket **in the same
+    /// transaction**: the `first_response_at` stamp when it is IT's first
+    /// visible answer, and a requester's reply bringing a waiting or finished
+    /// ticket back to IT. Both are decided by
+    /// [`NewTicketComment::ticket_patch`](crate::models::ticket::NewTicketComment::ticket_patch)
+    /// over the row as it stands inside the transaction, so the drivers share
+    /// one rule.
     ///
     /// One operation because first-response time is the number a district is
     /// measured on, and computing it from a separate write leaves a window
-    /// where a comment exists and the clock says nobody has answered.
+    /// where a comment exists and the clock says nobody has answered — and a
+    /// reopen done as a second write can be overtaken by a status change.
     async fn append_comment(&self, comment: &NewTicketComment) -> Result<TicketComment>;
 
     /// Comments on a ticket, oldest first.

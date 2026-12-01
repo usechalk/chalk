@@ -4051,8 +4051,8 @@ use crate::models::report::{AssetReport, ReportBucket, ReportDimension};
 use crate::models::routing::RoutingRule;
 use crate::models::saved_view::SavedView;
 use crate::models::ticket::{
-    NewTicketComment, Ticket, TicketAttachment, TicketComment, TicketFilter, TicketPatch,
-    TicketPriority, TicketScope, TicketSource, TicketStatus,
+    NewTicketComment, RequesterIdentity, Ticket, TicketAttachment, TicketComment, TicketFilter,
+    TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::Postgres;
@@ -4252,7 +4252,11 @@ fn bind_patch_value<'q>(q: PgQuery<'q>, column: &str, value: &PatchValue) -> PgQ
         PatchValue::Null => match column {
             "purchase_cost_cents" => q.bind(Option::<i64>::None),
             "aue_date" | "purchase_date" | "warranty_expires" => q.bind(Option::<NaiveDate>::None),
-            "last_sync_at" => q.bind(Option::<DateTime<Utc>>::None),
+            // Every timestamptz column a patch can clear, tickets' included: a
+            // NULL bound as text is a type error against timestamptz, which
+            // made reopening a ticket (clearing resolved_at/closed_at) fail.
+            "last_sync_at" | "sla_due_at" | "resolution_due_at" | "first_response_at"
+            | "resolved_at" | "closed_at" => q.bind(Option::<DateTime<Utc>>::None),
             _ => q.bind(Option::<String>::None),
         },
     }
@@ -4921,6 +4925,12 @@ impl JobRepository for PostgresRepository {
     }
 
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool> {
+        if !status.is_settlement() {
+            return Err(crate::error::ChalkError::Sync(format!(
+                "a running job cannot be finished as {}",
+                status.as_str()
+            )));
+        }
         let now = Utc::now();
         let result = sqlx::query(
             "UPDATE jobs SET status = $1, finished_at = $2, last_error = $3, updated_at = $2 \
@@ -4956,11 +4966,23 @@ impl JobRepository for PostgresRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE jobs SET updated_at = $1 WHERE id = $2 AND status = 'running'")
+                .bind(now)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn fail_abandoned(&self, cutoff: DateTime<Utc>) -> Result<u64> {
+        // The lease is `updated_at` (claim, then every heartbeat), not
+        // `started_at`, which would sweep a live job that runs long.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'failed', finished_at = $1, updated_at = $1, \
-             last_error = 'abandoned (process restart)' \
-             WHERE status = 'running' AND started_at IS NOT NULL AND started_at < $2",
+             last_error = 'abandoned (its worker stopped renewing the lease)' \
+             WHERE status = 'running' AND updated_at < $2",
         )
         .bind(Utc::now())
         .bind(cutoff)
@@ -6312,27 +6334,62 @@ impl TicketRepository for PostgresRepository {
         .await?
         .get(0);
 
-        if !comment.is_internal {
-            // `IS DISTINCT FROM`, not `<>`: the requester is NULL on an
-            // email-sourced ticket, and `NULL <> 'tech-1'` is NULL, which would
-            // make the whole clause false and silently skip the stamp.
-            sqlx::query(
-                "UPDATE tickets SET first_response_at = $1, updated_at = $1 \
-                 WHERE id = $2 AND first_response_at IS NULL \
-                 AND requester_user_sourced_id IS DISTINCT FROM $3",
-            )
-            .bind(now)
+        // What the comment does to its ticket — first response, a requester's
+        // reply bringing it back — is `NewTicketComment::ticket_patch`, the
+        // rule SQLite applies too. (This driver used to decide the stamp with
+        // `requester IS DISTINCT FROM author`, and NULL is not distinct from
+        // NULL, so a console reply on a mailed-in ticket never stamped.)
+        // `FOR UPDATE OF t` holds the row until commit, so a concurrent status
+        // change cannot land between this read and the UPDATE below.
+        let row = sqlx::query(
+            "SELECT t.status, t.requester_user_sourced_id, t.first_response_at, \
+             COALESCE(t.requester_email, u.email) AS requester_address \
+             FROM tickets t LEFT JOIN users u ON u.sourced_id = t.requester_user_sourced_id \
+             WHERE t.id = $1 FOR UPDATE OF t",
+        )
+        .bind(&comment.ticket_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let patch = match &row {
+            Some(r) => {
+                let requester_id: Option<String> = r.get("requester_user_sourced_id");
+                let requester_address: Option<String> = r.get("requester_address");
+                let answered = r
+                    .get::<Option<DateTime<Utc>>, _>("first_response_at")
+                    .is_some();
+                comment.ticket_patch(
+                    &RequesterIdentity {
+                        user_sourced_id: requester_id.as_deref(),
+                        email: requester_address.as_deref(),
+                    },
+                    TicketStatus::parse(&r.get::<String, _>("status"))?,
+                    answered,
+                    now,
+                )
+            }
+            None => TicketPatch::default(),
+        };
+        let changes = crate::db::sqlite::ticket_patch_changes(&patch);
+        let mut sets: Vec<String> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, (col, _))| format!("{col} = ${}", i + 1))
+            .collect();
+        let updated_idx = changes.len() + 1;
+        sets.push(format!("updated_at = ${updated_idx}"));
+        let sql = format!(
+            "UPDATE tickets SET {} WHERE id = ${}",
+            sets.join(", "),
+            updated_idx + 1
+        );
+        let mut q = super::dyn_query(&sql);
+        for (col, value) in &changes {
+            q = bind_patch_value(q, col, value);
+        }
+        q.bind(now)
             .bind(&comment.ticket_id)
-            .bind(&comment.author_user_sourced_id)
             .execute(&mut *tx)
             .await?;
-        } else {
-            sqlx::query("UPDATE tickets SET updated_at = $1 WHERE id = $2")
-                .bind(now)
-                .bind(&comment.ticket_id)
-                .execute(&mut *tx)
-                .await?;
-        }
 
         tx.commit().await?;
         Ok(TicketComment {

@@ -66,10 +66,52 @@ fn notice_message(notice: &str) -> String {
     }
 }
 
+/// Whether a loan's device sits inside the principal's site boundary.
+///
+/// Every attestation surface goes through this: the campaign table, the
+/// start button and the reminder button. Unscoped, a building technician saw
+/// every holder in the district and could email all of them.
+async fn loan_in_scope(
+    state: &Arc<AppState>,
+    principal: &crate::authz::Principal,
+    loan: &chalk_core::models::custody::CustodyRecord,
+) -> bool {
+    if principal.scope.schools().is_none() {
+        return true;
+    }
+    let Some(assets) = state.assets.clone() else {
+        return false;
+    };
+    // A device that cannot be read cannot be placed inside a boundary: fail
+    // closed.
+    matches!(
+        assets.get_asset(&loan.asset_id).await,
+        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref())
+    )
+}
+
+/// The open loans this principal may ask about.
+async fn scoped_open_loans(
+    state: &Arc<AppState>,
+    principal: &crate::authz::Principal,
+) -> Vec<chalk_core::models::custody::CustodyRecord> {
+    let Some(custody) = state.custody.clone() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for loan in custody.list_open_custody().await.unwrap_or_default() {
+        if loan_in_scope(state, principal, &loan).await {
+            out.push(loan);
+        }
+    }
+    out
+}
+
 /// `GET /devices/attestations` — the campaign table.
 pub async fn attestations_page(
     State(state): State<Arc<AppState>>,
     axum::Extension(csrf): axum::Extension<crate::csrf::CsrfToken>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     axum::extract::Query(q): axum::extract::Query<AttestNoticeQuery>,
 ) -> Response {
     let (Some(attest), Some(custody), Some(assets)) = (
@@ -80,12 +122,13 @@ pub async fn attestations_page(
         return not_configured();
     };
     let all = attest.list_attestations().await.unwrap_or_default();
-    let open_loans = custody.list_open_custody().await.unwrap_or_default().len();
+    let open_loans = scoped_open_loans(&state, &principal).await.len();
 
     let mut rows = Vec::with_capacity(all.len());
     for a in &all {
         // Small campaigns, per-row lookups — the circulation page precedent.
         let (holder, device, asset_id) = match custody.get_custody(&a.custody_id).await {
+            Ok(Some(c)) if !loan_in_scope(&state, &principal, &c).await => continue,
             Ok(Some(c)) => {
                 let holder = match state.repo.get_user(&c.user_sourced_id).await {
                     Ok(Some(u)) => format!("{}, {}", u.family_name, u.given_name),
@@ -100,6 +143,8 @@ pub async fn attestations_page(
                 };
                 (holder, device, c.asset_id.clone())
             }
+            // An ask whose loan cannot be read cannot be scoped either.
+            _ if principal.scope.schools().is_some() => continue,
             _ => ("—".into(), a.custody_id.clone(), String::new()),
         };
         rows.push(AttestRow {
@@ -182,19 +227,20 @@ async fn send_ask(state: &Arc<AppState>, a: &Attestation) {
     }
 }
 
-/// `POST /devices/attestations/start` — one ask per open loan that does not
-/// already have a pending one.
+/// `POST /devices/attestations/start` — one ask per open loan, inside the
+/// principal's site boundary, that does not already have a pending one.
 pub async fn start_campaign(
     State(state): State<Arc<AppState>>,
     axum::Extension(actor): axum::Extension<Actor>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
 ) -> Response {
-    let (Some(attest), Some(custody)) = (state.attestations.clone(), state.custody.clone()) else {
+    let (Some(attest), Some(_)) = (state.attestations.clone(), state.custody.clone()) else {
         return back("failed");
     };
     if state.mailer.is_none() {
         return back("no_mailer");
     }
-    let open = custody.list_open_custody().await.unwrap_or_default();
+    let open = scoped_open_loans(&state, &principal).await;
     let mut created = 0usize;
     for loan in &open {
         let a = Attestation {
@@ -213,16 +259,23 @@ pub async fn start_campaign(
                 created += 1;
                 send_ask(&state, &a).await;
             }
-            Ok(false) => {} // already pending — the resend button covers it
+            // Already pending (the resend button covers it), or the loan
+            // closed since the list was read.
+            Ok(false) => {}
             Err(e) => tracing::error!("could not create an attestation: {e}"),
         }
     }
     back(if created > 0 { "started" } else { "nothing" })
 }
 
-/// `POST /devices/attestations/resend` — nag everyone who has not answered.
-pub async fn resend_outstanding(State(state): State<Arc<AppState>>) -> Response {
-    let Some(attest) = state.attestations.clone() else {
+/// `POST /devices/attestations/resend` — nag everyone inside the principal's
+/// site boundary who has not answered about a loan that is still open. A
+/// returned device has nothing left to attest.
+pub async fn resend_outstanding(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
+    let (Some(attest), Some(custody)) = (state.attestations.clone(), state.custody.clone()) else {
         return back("failed");
     };
     if state.mailer.is_none() {
@@ -230,7 +283,12 @@ pub async fn resend_outstanding(State(state): State<Arc<AppState>>) -> Response 
     }
     let all = attest.list_attestations().await.unwrap_or_default();
     for a in all.iter().filter(|a| !a.answered()) {
-        send_ask(&state, a).await;
+        let Ok(Some(loan)) = custody.get_custody(&a.custody_id).await else {
+            continue;
+        };
+        if loan.is_open() && loan_in_scope(&state, &principal, &loan).await {
+            send_ask(&state, a).await;
+        }
     }
     back("resent")
 }

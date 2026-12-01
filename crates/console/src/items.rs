@@ -8,7 +8,7 @@ use askama::Template;
 use axum::extract::{Path, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chalk_core::models::console_user::Actor;
-use chalk_core::models::item::{Item, ItemHolding, ItemType};
+use chalk_core::models::item::{Item, ItemHolding, ItemType, StockLevel};
 use chrono::Utc;
 use serde::Deserialize;
 
@@ -77,7 +77,7 @@ pub async fn items_page(
         // Repair consumption reduces availability just like an issue does —
         // a hinge in a Chromebook is not on the shelf (GP-4).
         let consumed = items.repair_consumed_quantity(&i.id).await.unwrap_or(0);
-        let available = i.quantity_total - issued - consumed;
+        let available = i.available(issued, consumed);
         rows.push(ItemRow {
             id: i.id.clone(),
             name: i.name.clone(),
@@ -85,7 +85,7 @@ pub async fn items_page(
             total: i.quantity_total,
             issued: issued + consumed,
             available,
-            low: i.low_stock_threshold.is_some_and(|t| available <= t),
+            low: i.is_low(available),
         });
     }
     ItemsTemplate {
@@ -162,8 +162,9 @@ pub struct AdjustForm {
 }
 
 /// `POST /items/{id}/adjust` — set the total stock. Refuses a total below
-/// what is currently issued: stock in students' hands cannot be adjusted
-/// away on paper.
+/// what is currently issued or consumed: stock in students' hands cannot be
+/// adjusted away on paper. The refusal is made by the repository inside the
+/// write, so an issue racing the adjustment cannot slip under it.
 pub async fn adjust_item(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -175,17 +176,15 @@ pub async fn adjust_item(
     let Ok(quantity) = form.quantity.trim().parse::<i64>() else {
         return detail_back(&id, "bad_input");
     };
-    let Ok(Some(mut item)) = items.get_item(&id).await else {
+    let Ok(Some(item)) = items.get_item(&id).await else {
         return back("failed");
     };
-    let issued = items.issued_quantity(&id).await.unwrap_or(0);
-    let consumed = items.repair_consumed_quantity(&id).await.unwrap_or(0);
-    if quantity < issued + consumed {
-        return detail_back(&id, "not_enough");
-    }
-    item.quantity_total = quantity;
-    match items.update_item(&item).await {
-        Ok(_) => detail_back(&id, "adjusted"),
+    match items.adjust_item_total(&id, quantity).await {
+        Ok(Some(level)) => {
+            alert_on_low_stock_crossing(&state, &item, level, "the total was adjusted").await;
+            detail_back(&id, "adjusted")
+        }
+        Ok(None) => detail_back(&id, "not_enough"),
         Err(e) => {
             tracing::error!("could not adjust an item: {e}");
             detail_back(&id, "failed")
@@ -193,7 +192,8 @@ pub async fn adjust_item(
     }
 }
 
-/// `POST /items/{id}/delete` — refuse while stock is out.
+/// `POST /items/{id}/delete` — refuse while stock is out. The repository
+/// re-checks inside the delete, so an issue racing it is never cascaded away.
 pub async fn delete_item(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let Some(items) = state.items.clone() else {
         return back("failed");
@@ -203,7 +203,47 @@ pub async fn delete_item(State(state): State<Arc<AppState>>, Path(id): Path<Stri
     }
     match items.delete_item(&id).await {
         Ok(true) => back("deleted"),
+        Ok(false) if items.issued_quantity(&id).await.unwrap_or(0) > 0 => {
+            detail_back(&id, "not_enough")
+        }
         _ => back("failed"),
+    }
+}
+
+/// Email `[chalk] alerts_email` when a stock movement took an item from
+/// above its low-stock threshold to at-or-below it (GP-4).
+///
+/// Every movement that can lower stock — an issue, a repair's part, a lower
+/// total — calls this with the [`StockLevel`] its own transaction read, so
+/// the alert fires exactly once per crossing: not twice when two movements
+/// race, not never, and not on every issue from a shelf that is already low.
+/// Silent without a mailer or an alerts address.
+pub(crate) async fn alert_on_low_stock_crossing(
+    state: &Arc<AppState>,
+    item: &Item,
+    level: StockLevel,
+    because: &str,
+) {
+    if !level.crossed_low(item.low_stock_threshold) {
+        return;
+    }
+    let (Some(mailer), Some(to), Some(threshold)) = (
+        state.mailer.clone(),
+        state.config.chalk.alerts_email.as_deref(),
+        item.low_stock_threshold,
+    ) else {
+        return;
+    };
+    let message = chalk_core::mail::EmailMessage::new(
+        to,
+        format!("Low stock: {}", item.name),
+        format!(
+            "{} is down to {} after {because}. The alert threshold is {threshold}.",
+            item.name, level.after
+        ),
+    );
+    if let Err(e) = mailer.send_email(&message).await {
+        tracing::error!("could not send the low-stock alert for {}: {e}", item.id);
     }
 }
 
@@ -255,6 +295,7 @@ pub async fn item_detail(
     };
     let issued = items.issued_quantity(&id).await.unwrap_or(0);
     let consumed = items.repair_consumed_quantity(&id).await.unwrap_or(0);
+    let available = item.available(issued, consumed);
     let all = items.list_holdings_for_item(&id).await.unwrap_or_default();
     let mut holdings = Vec::with_capacity(all.len());
     for h in &all {
@@ -279,7 +320,7 @@ pub async fn item_detail(
         notes: item.notes.clone().unwrap_or_default(),
         total: item.quantity_total,
         issued: issued + consumed,
-        available: item.quantity_total - issued - consumed,
+        available,
         holdings,
         notice: notice_message(&q.notice),
         csrf_token: csrf.0,
@@ -315,10 +356,12 @@ pub async fn issue_item(
         return detail_back(&id, "bad_input");
     }
     // The availability gate, said in words before it is enforced in numbers:
-    // stock that is out is not stock you can hand out again.
+    // stock that is out is not stock you can hand out again. The repository
+    // enforces it again inside the insert, which is what holds when two
+    // desks hand out the last one at once.
     let issued = items.issued_quantity(&id).await.unwrap_or(0);
     let consumed = items.repair_consumed_quantity(&id).await.unwrap_or(0);
-    if quantity > item.quantity_total - issued - consumed {
+    if quantity > item.available(issued, consumed) {
         return detail_back(&id, "not_enough");
     }
     let Some(user) = crate::custody::resolve_user(&state, &form.user).await else {
@@ -334,7 +377,12 @@ pub async fn issue_item(
         actor: actor.audit_actor(),
     };
     match items.create_holding(&holding).await {
-        Ok(()) => detail_back(&id, "issued"),
+        Ok(Some(level)) => {
+            alert_on_low_stock_crossing(&state, &item, level, &format!("issuing {quantity}"))
+                .await;
+            detail_back(&id, "issued")
+        }
+        Ok(None) => detail_back(&id, "not_enough"),
         Err(e) => {
             tracing::error!("could not issue an item: {e}");
             detail_back(&id, "failed")
@@ -357,7 +405,9 @@ pub async fn return_item(
     if item.item_type != ItemType::Accessory {
         return detail_back(&id, "failed");
     }
-    match items.return_holding(&holding_id).await {
+    // Scoped to this item: a consumable's holding posted under an
+    // accessory's URL is refused, not "returned" to a shelf it never left.
+    match items.return_holding(&id, &holding_id).await {
         Ok(true) => detail_back(&id, "returned"),
         _ => detail_back(&id, "failed"),
     }

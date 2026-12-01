@@ -116,16 +116,13 @@ fn ticket_scope(scope: Option<&TokenScope>) -> TicketScope {
 }
 
 /// True when the scope permits a ticket in this school. Used for single-ticket
-/// fetches, where there is no list query to push the boundary into.
+/// fetches, where there is no list query to push the boundary into — so it is
+/// the list's own boundary ([`TicketScope::permits`]) asked of one row, and
+/// the two cannot drift. A ticket with no school is visible only to an
+/// unscoped token: a scoped token was granted *specific* schools, and
+/// "belongs to none of them" is not one of them.
 fn scope_allows_school(scope: Option<&TokenScope>, school: Option<&str>) -> bool {
-    let Some(scope) = scope else { return true };
-    if scope.orgs.is_empty() {
-        return true;
-    }
-    // A ticket with no school is visible only to an unscoped token: a scoped
-    // token was granted *specific* schools, and "belongs to none of them" is
-    // not one of them.
-    school.is_some_and(|s| scope.orgs.iter().any(|o| o == s))
+    ticket_scope(scope).permits(school)
 }
 
 fn resolve_scope(ext: Option<Extension<ScopeContext>>) -> Option<TokenScope> {

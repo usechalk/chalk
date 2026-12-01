@@ -133,8 +133,12 @@ Classify(u) ==
         IF st[u].status = "none" THEN (IF Provision THEN "new" ELSE "not_provisioned")
         ELSE IF st[u].status = "disabled" THEN
             (IF want[u] # st[u].ou THEN "returning_moved" ELSE "returning")
-        ELSE IF ~dirty[u] THEN "unchanged"
-        ELSE IF want[u] # st[u].ou THEN "changed_moved" ELSE "changed"
+        \* The OU is compared on every run, not only when the field hash moved:
+        \* a move that landed while the rest of a plan failed (a departure
+        \* interrupted after its move, then the user came back) leaves the
+        \* account in the wrong OU with an unchanged hash.
+        ELSE IF want[u] # st[u].ou THEN "changed_moved"
+        ELSE IF dirty[u] THEN "changed" ELSE "unchanged"
     ELSE IF st[u].status = "disabled" THEN "retired"
     ELSE IF action = "delete" THEN "departed_delete"
     ELSE IF action = "move_to_ou" /\ st[u].ou # RetiredOu THEN "departed_move"

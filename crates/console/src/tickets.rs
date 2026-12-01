@@ -65,6 +65,9 @@ pub struct TicketsQuery {
     pub breached: String,
     /// Narrows to tickets carrying this tag.
     pub tag: String,
+    /// A school's sourced_id — what the analytics page's per-school rows
+    /// link to. Without it those links opened the whole queue.
+    pub school: String,
     pub q: String,
     pub page: String,
     pub sort: String,
@@ -87,6 +90,7 @@ impl TicketsQuery {
             priority: TicketPriority::parse(self.priority.trim()).ok(),
             assignee_user_sourced_id: non_empty(&self.assignee),
             assignee_console_user_id: non_empty(&self.owner),
+            school_org_sourced_id: non_empty(&self.school),
             tag: non_empty(&self.tag),
             unassigned: (self.assigned.trim() == "unassigned").then_some(true),
             breached_only: self.breached.trim() == "1",
@@ -128,6 +132,7 @@ impl TicketsQuery {
             ("assignee".to_string(), self.assignee.trim().to_string()),
             ("owner".to_string(), self.owner.trim().to_string()),
             ("tag".to_string(), self.tag.trim().to_string()),
+            ("school".to_string(), self.school.trim().to_string()),
             ("assigned".to_string(), self.assigned.trim().to_string()),
             (
                 "breached".to_string(),
@@ -586,8 +591,9 @@ pub async fn ticket_detail(
         return not_found();
     };
     // Out of the principal's site boundary reads as absent, not forbidden —
-    // a 403 would confirm the ticket exists.
-    if !principal.permits_school(ticket.school_org_sourced_id.as_deref()) {
+    // a 403 would confirm the ticket exists. The same predicate the queue's
+    // SQL applies, so a ticket missing from the queue cannot be opened here.
+    if !permitted(&principal, &ticket) {
         return not_found();
     }
     let techs = technicians(&state).await;
@@ -904,10 +910,34 @@ async fn in_scope(
     principal: &crate::authz::Principal,
     id: &str,
 ) -> bool {
+    scoped_ticket(tickets, principal, id).await.is_some()
+}
+
+/// The ticket, if it exists and is inside the principal's boundary — for the
+/// handlers that need the row they checked, not just the answer.
+async fn scoped_ticket(
+    tickets: &Arc<dyn chalk_core::db::repository::TicketRepository>,
+    principal: &crate::authz::Principal,
+    id: &str,
+) -> Option<Ticket> {
     match tickets.get_ticket(id).await {
-        Ok(Some(t)) => principal.permits_school(t.school_org_sourced_id.as_deref()),
-        _ => false,
+        Ok(Some(t)) if permitted(principal, &t) => Some(t),
+        _ => None,
     }
+}
+
+/// Whether this principal may see this ticket: exactly the boundary the
+/// queue pushes into SQL ([`TicketScope::permits`]), so the by-id routes and
+/// the list agree row for row. (They used to differ for a site account with
+/// `include_unscoped`: the queue hid school-less tickets that the by-id
+/// routes still let it open and change.)
+///
+/// [`TicketScope::permits`]: chalk_core::models::ticket::TicketScope::permits
+fn permitted(principal: &crate::authz::Principal, ticket: &Ticket) -> bool {
+    principal
+        .scope
+        .to_ticket_scope()
+        .permits(ticket.school_org_sourced_id.as_deref())
 }
 
 /// `POST /tickets/{id}/status`
@@ -920,42 +950,31 @@ pub async fn set_status(
     let Some(tickets) = state.tickets.clone() else {
         return not_configured();
     };
-    if !in_scope(&tickets, &principal, &id).await {
+    let Some(ticket) = scoped_ticket(&tickets, &principal, &id).await else {
         return not_found();
-    }
+    };
     let Ok(status) = TicketStatus::parse(form.status.trim()) else {
         return back(&id, "failed");
     };
 
     // Resolving stamps the time, because "when was this fixed" is asked far
     // more often than it is recorded, and asking a technician to type it is
-    // asking for it to be wrong.
-    let now = Utc::now();
-    let patch = chalk_core::models::ticket::TicketPatch {
-        status: Some(status),
-        resolved_at: match status {
-            TicketStatus::Resolved => chalk_core::models::asset::Patch::Set(now),
-            // Reopening clears it: a ticket that is open again was not
-            // resolved, and leaving the stamp would make the report lie.
-            TicketStatus::Open | TicketStatus::InProgress | TicketStatus::Waiting => {
-                chalk_core::models::asset::Patch::Clear
-            }
-            TicketStatus::Closed => chalk_core::models::asset::Patch::Unchanged,
-        },
-        closed_at: match status {
-            TicketStatus::Closed => chalk_core::models::asset::Patch::Set(now),
-            TicketStatus::Resolved => chalk_core::models::asset::Patch::Unchanged,
-            _ => chalk_core::models::asset::Patch::Clear,
-        },
-        ..Default::default()
-    };
+    // asking for it to be wrong. The status and both stamps are one patch
+    // (`TicketPatch::status_change`), and asking for the status the ticket
+    // already has writes nothing.
+    let patch = chalk_core::models::ticket::TicketPatch::status_change(
+        ticket.status,
+        status,
+        Utc::now(),
+    );
+    let resolving = patch.status == Some(TicketStatus::Resolved);
 
     match tickets.update_ticket(&id, &patch).await {
         Ok(true) => {
             // Resolving asks the requester how it went — once per ticket, and
             // only when a mailer, a public URL and an address all exist.
             // `send_survey_on_resolve` checks all of that itself.
-            if status == TicketStatus::Resolved {
+            if resolving {
                 crate::csat::send_survey_on_resolve(&state, &id).await;
             }
             back(&id, "status")
@@ -1053,19 +1072,15 @@ pub async fn reclassify(
     let Some(tickets) = state.tickets.clone() else {
         return not_configured();
     };
-    if !in_scope(&tickets, &principal, &id).await {
+    let Some(ticket) = scoped_ticket(&tickets, &principal, &id).await else {
         return not_found();
-    }
+    };
     let Ok(priority) = TicketPriority::parse(form.priority.trim()) else {
         return back(&id, "failed");
-    };
-    let Ok(Some(ticket)) = tickets.get_ticket(&id).await else {
-        return not_found();
     };
 
     let category = form.category.trim();
     let mut patch = chalk_core::models::ticket::TicketPatch {
-        priority: Some(priority),
         category: if category.is_empty() {
             chalk_core::models::asset::Patch::Clear
         } else {
@@ -1074,11 +1089,15 @@ pub async fn reclassify(
         ..Default::default()
     };
 
-    // Recompute the deadline only when the priority actually moved, so editing
-    // the category alone never disturbs an existing target. Anchored to
-    // `created_at`, because the first-response clock has been running since the
-    // ticket arrived.
+    // The priority is written only when it actually moved, and then always
+    // together with the deadlines it implies, so the two are one UPDATE.
+    // Editing the category alone never disturbs an existing target — and
+    // never rewrites the priority either: re-writing an unchanged priority
+    // let a concurrent reclassify's deadline survive under the old priority.
+    // Anchored to `created_at`, because the first-response clock has been
+    // running since the ticket arrived.
     if priority != ticket.priority {
+        patch.priority = Some(priority);
         patch.sla_due_at = match state.config.helpdesk.response_hours(priority) {
             Some(h) => chalk_core::models::asset::Patch::Set(
                 ticket.created_at + chrono::Duration::hours(h),

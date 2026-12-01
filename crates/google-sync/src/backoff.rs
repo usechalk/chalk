@@ -71,7 +71,7 @@ pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 500;
 /// How many times a single 401 may be recovered by invalidating the token and
 /// retrying. A 401 is rejected at the auth edge before any mutation runs, so
 /// this is safe on writes too.
-const MAX_AUTH_RETRIES: u32 = 1;
+pub(crate) const MAX_AUTH_RETRIES: u32 = 1;
 
 /// Whether an operation mutates remote state. Drives which retry budget and
 /// which set of retryable classes apply.
@@ -81,6 +81,16 @@ pub enum OperationKind {
     Read,
     /// A write. Retries only on definitive pre-execution rejections.
     Write,
+}
+
+impl OperationKind {
+    /// `"read"` or `"write"`, as `formal/tla/GoogleApiBackoff.tla` names them.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
 }
 
 /// What Google's error response actually meant.
@@ -142,6 +152,22 @@ impl fmt::Display for GoogleErrorClass {
 }
 
 impl GoogleErrorClass {
+    /// Stable snake_case name of the class, without its payload. The
+    /// vocabulary `formal/tla/GoogleApiBackoff.tla` reasons in.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::RateLimited { .. } => "rate_limited",
+            Self::Transient => "transient",
+            Self::Ambiguous { .. } => "ambiguous",
+            Self::Permission { .. } => "permission",
+            Self::PreconditionFailed => "precondition_failed",
+            Self::Invalid { .. } => "invalid",
+            Self::NotFound => "not_found",
+            Self::AuthExpired => "auth_expired",
+            Self::QuotaExhausted { .. } => "quota_exhausted",
+        }
+    }
+
     /// True when repeating the request cannot make things worse and has a
     /// realistic chance of succeeding, for the given operation kind.
     pub fn is_retryable(&self, kind: OperationKind) -> bool {
@@ -546,13 +572,17 @@ impl RetryPolicy {
         NextDelay::Wait(Duration::from_millis(self.jittered_delay_ms(retry_index)))
     }
 
+    /// The capped exponential window before retry `retry_index` (0-based):
+    /// `min(cap, base * 2^n)`.
+    pub fn delay_ceiling_ms(&self, retry_index: u32) -> u64 {
+        self.base_delay_ms
+            .saturating_mul(1u64 << retry_index.min(20))
+            .min(self.max_delay_ms)
+    }
+
     /// Full jitter: `rand(0, min(cap, base * 2^n))`.
     fn jittered_delay_ms(&self, retry_index: u32) -> u64 {
-        let ceiling = self
-            .base_delay_ms
-            .saturating_mul(1u64 << retry_index.min(20))
-            .min(self.max_delay_ms);
-        rand::rng().random_range(0..=ceiling)
+        rand::rng().random_range(0..=self.delay_ceiling_ms(retry_index))
     }
 }
 
@@ -602,24 +632,28 @@ impl RateLimiter {
     }
 
     /// Consume one token, waiting if the bucket is empty.
+    ///
+    /// The token is *reserved* inside the critical section: the balance may
+    /// go negative, and a negative balance is a queue of callers each
+    /// sleeping off exactly its own deficit. Waking never touches the bucket
+    /// again. The previous shape (drop the lock, sleep, re-lock and zero the
+    /// balance) let a caller arriving while another slept spend the very
+    /// token the sleeper was waiting for, so both went out on one refill —
+    /// see `formal/tla/GoogleRateLimiter.tla`.
     pub async fn acquire(&self) {
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
-        let elapsed = now.duration_since(state.last).as_secs_f64();
-        state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-        state.last = now;
-
-        if state.tokens < 1.0 {
-            let wait = (1.0 - state.tokens) / self.refill_per_sec;
-            drop(state);
-            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        let wait = {
             let mut state = self.state.lock().await;
-            state.tokens = 0.0;
-            state.last = Instant::now();
-            return;
-        }
-
-        state.tokens -= 1.0;
+            let now = Instant::now();
+            let elapsed = now.duration_since(state.last).as_secs_f64();
+            state.tokens = (state.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            state.last = now;
+            state.tokens -= 1.0;
+            if state.tokens >= 0.0 {
+                return;
+            }
+            -state.tokens / self.refill_per_sec
+        };
+        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
     }
 }
 
@@ -711,7 +745,7 @@ impl RetryExecutor {
                 attempts,
             })?;
 
-            let outcome = build().bearer_auth(token).send().await;
+            let outcome = build().bearer_auth(&token).send().await;
 
             let (class, fields, status) = match outcome {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
@@ -755,11 +789,15 @@ impl RetryExecutor {
             // recovering it is safe even on writes. It is recoverable *only*
             // this way: a second 401 on a freshly minted token is a real
             // credential problem, and burning the remaining attempts on it
-            // would just delay the same failure.
+            // would just delay the same failure. The retry spends an attempt
+            // like any other: granting it with the budget already gone sent
+            // one request more than the cap (formal/tla/GoogleApiBackoff.tla).
             if class == GoogleErrorClass::AuthExpired {
-                if auth_retries < MAX_AUTH_RETRIES {
+                if auth_retries < MAX_AUTH_RETRIES && attempts < max_attempts {
                     auth_retries += 1;
-                    self.auth.invalidate().await;
+                    // Only the token Google rejected is dropped: a concurrent
+                    // task may already have replaced it with a fresh one.
+                    self.auth.invalidate_rejected(&token).await;
                     debug!(operation, "token rejected; invalidated and retrying once");
                     continue;
                 }
@@ -1461,5 +1499,185 @@ mod tests {
             assert!(!class.is_retryable(OperationKind::Read), "{class}");
             assert!(!class.is_retryable(OperationKind::Write), "{class}");
         }
+    }
+
+    // ---- formal model -----------------------------------------------------
+
+    /// One value of every class, payloads arbitrary.
+    fn every_class() -> Vec<GoogleErrorClass> {
+        vec![
+            GoogleErrorClass::RateLimited { retry_after: None },
+            GoogleErrorClass::Transient,
+            GoogleErrorClass::Ambiguous {
+                detail: "timed out".into(),
+            },
+            GoogleErrorClass::Permission {
+                reason: "forbidden".into(),
+            },
+            GoogleErrorClass::PreconditionFailed,
+            GoogleErrorClass::Invalid {
+                reason: "invalid".into(),
+            },
+            GoogleErrorClass::NotFound,
+            GoogleErrorClass::AuthExpired,
+            GoogleErrorClass::QuotaExhausted {
+                reason: "dailyLimitExceeded".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn conforms_to_tla_google_api_backoff() {
+        let spec = chalk_formal::Spec::load("GoogleApiBackoff");
+        let classes = every_class();
+        spec.assert_strings("Classes", classes.iter().map(GoogleErrorClass::name));
+        spec.assert_predicate(
+            "RetryableRead",
+            classes.clone(),
+            |c| c.name(),
+            |c| c.is_retryable(OperationKind::Read),
+        );
+        spec.assert_predicate(
+            "RetryableWrite",
+            classes.clone(),
+            |c| c.name(),
+            |c| c.is_retryable(OperationKind::Write),
+        );
+        spec.assert_predicate(
+            "ThrottleClasses",
+            classes.clone(),
+            |c| c.name(),
+            GoogleErrorClass::is_throttle,
+        );
+        // Nothing that may have applied a write is retryable on a write.
+        for class in &classes {
+            if spec.strings("MayHaveApplied").contains(class.name()) {
+                assert!(!class.is_retryable(OperationKind::Write), "{class}");
+            }
+        }
+        spec.assert_int("MaxReadAttempts", DEFAULT_MAX_READ_ATTEMPTS);
+        spec.assert_int("MaxWriteAttempts", DEFAULT_MAX_WRITE_ATTEMPTS);
+        spec.assert_int("MaxAuthRetries", MAX_AUTH_RETRIES);
+        spec.assert_int(
+            "RetryAfterClampSecs",
+            i64::try_from(DEFAULT_RETRY_AFTER_CLAMP_SECS).unwrap(),
+        );
+        let policy = RetryPolicy::default();
+        let schedule: Vec<chalk_formal::Value> = (0..DEFAULT_MAX_READ_ATTEMPTS)
+            .map(|i| chalk_formal::Value::Int(i64::try_from(policy.delay_ceiling_ms(i)).unwrap()))
+            .collect();
+        spec.assert_value("CeilingScheduleMs", chalk_formal::Value::Tuple(schedule));
+    }
+
+    #[test]
+    fn conforms_to_tla_google_rate_limiter() {
+        let spec = chalk_formal::Spec::load("GoogleRateLimiter");
+        spec.assert_int("DefaultRequestsPerMinute", DEFAULT_REQUESTS_PER_MINUTE);
+        let n = DEFAULT_REQUESTS_PER_MINUTE;
+        let limiter = RateLimiter::per_minute(n);
+        // StartsFull: the whole per-minute budget is available at once.
+        let starts_full = limiter.state.try_lock().unwrap().tokens == limiter.capacity;
+        spec.assert_value("StartsFull", starts_full);
+        // One tick is 60s / n, during which exactly one token refills.
+        let per_tick = limiter.refill_per_sec * (60.0 / f64::from(n));
+        assert!((per_tick - 1.0).abs() < 1e-9, "{per_tick}");
+        spec.assert_int("TokensPerTick", 1);
+    }
+
+    /// Regression: a 401 on the last permitted attempt used to earn the
+    /// invalidate-and-retry anyway, sending one request past the budget —
+    /// the counterexample TLC found for `AttemptsWithinBudget`.
+    #[tokio::test]
+    async fn a_401_on_the_last_attempt_does_not_exceed_the_budget() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/x"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(google_error(
+                429,
+                "rateLimitExceeded",
+                "slow",
+            )))
+            .up_to_n_times(u64::from(DEFAULT_MAX_WRITE_ATTEMPTS - 1))
+            .mount(&server)
+            .await;
+        mount_error(&server, "POST", 401, "authError").await;
+
+        let auth = Arc::new(CountingTokenProvider::default());
+        let http = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        let err = executor(auth.clone())
+            .execute(OperationKind::Write, "move devices", || http.post(&url))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.class, GoogleErrorClass::AuthExpired);
+        assert_eq!(err.attempts, DEFAULT_MAX_WRITE_ATTEMPTS);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            DEFAULT_MAX_WRITE_ATTEMPTS as usize
+        );
+        assert_eq!(auth.invalidations.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// The executor hands the provider the exact token Google rejected.
+    #[tokio::test]
+    async fn a_401_invalidates_the_token_it_was_rejected_with() {
+        #[derive(Debug, Default)]
+        struct Recording(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl TokenProvider for Recording {
+            async fn token(&self) -> chalk_core::error::Result<String> {
+                Ok("tok-a".to_string())
+            }
+            async fn invalidate(&self) {}
+            async fn invalidate_rejected(&self, rejected: &str) {
+                self.0.lock().unwrap().push(rejected.to_string());
+            }
+        }
+
+        let server = MockServer::start().await;
+        mount_error(&server, "GET", 401, "authError").await;
+        let auth = Arc::new(Recording::default());
+        let http = reqwest::Client::new();
+        let url = format!("{}/x", server.uri());
+        executor(auth.clone())
+            .execute(OperationKind::Read, "get", || http.get(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(*auth.0.lock().unwrap(), vec!["tok-a".to_string()]);
+    }
+
+    /// Regression for the race `formal/tla/GoogleRateLimiter.tla` found: a
+    /// caller arriving while another sleeps for the next token must queue
+    /// behind it, not spend the token the sleeper is waiting for.
+    #[tokio::test(start_paused = true)]
+    async fn a_newcomer_cannot_take_the_token_a_sleeper_is_waiting_for() {
+        let limiter = Arc::new(RateLimiter::per_minute(60));
+        let started = tokio::time::Instant::now();
+        for _ in 0..60 {
+            limiter.acquire().await;
+        }
+
+        // The sleeper reserves the token that refills at t = 1s.
+        let sleeper = {
+            let limiter = Arc::clone(&limiter);
+            tokio::spawn(async move {
+                limiter.acquire().await;
+                started.elapsed()
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // The newcomer arrives exactly when that token refills.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        limiter.acquire().await;
+        let newcomer = started.elapsed();
+
+        assert_eq!(sleeper.await.unwrap(), Duration::from_secs(1));
+        assert_eq!(
+            newcomer,
+            Duration::from_secs(2),
+            "one refill must admit one request, not two"
+        );
     }
 }

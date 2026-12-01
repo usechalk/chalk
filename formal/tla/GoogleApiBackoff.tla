@@ -32,9 +32,9 @@ RetryableWrite == {"rate_limited", "auth_expired"}
 \* GoogleErrorClass::is_throttle: counted into throttle_events.
 ThrottleClasses == {"rate_limited", "quota_exhausted"}
 
-\* Outcomes that prove Google refused BEFORE executing the request. These are
-\* the only ones after which a write may be sent again.
-PreExecutionRefusals == {"rate_limited", "auth_expired"}
+\* Outcomes after which a write MAY have been applied: a 5xx after the request
+\* went out, or a timeout. A write is never sent again after one of these.
+MayHaveApplied == {"transient", "ambiguous"}
 
 MaxReadAttempts  == 8
 MaxWriteAttempts == 3
@@ -112,7 +112,7 @@ GiveUp ==
     /\ UNCHANGED <<authRetries, retryIndex, overslept>>
 
 \* A retry is unsafe if it repeats a write Google may already have applied.
-RetryFlag == unsafeRetry \/ (kind = "write" /\ last \notin PreExecutionRefusals)
+RetryFlag == unsafeRetry \/ (kind = "write" /\ last \in MayHaveApplied)
 
 Decide ==
     /\ phase = "decide"
@@ -155,7 +155,7 @@ TypeOK ==
 \* The budget is a hard cap: DEFAULT_MAX_*_ATTEMPTS requests, never one more.
 AttemptsWithinBudget == attempts <= MaxAttempts(kind)
 
-\* A write is only ever repeated after a definitive pre-execution refusal.
+\* A write is never repeated after an outcome that may have applied it.
 NoUnsafeWriteRetry == ~unsafeRetry
 
 \* Nothing sleeps past the Retry-After clamp: beyond it, the call aborts.

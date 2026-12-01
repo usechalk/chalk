@@ -60,8 +60,8 @@ use crate::models::report::{AssetReport, ReportBucket, ReportDimension};
 use crate::models::routing::RoutingRule;
 use crate::models::saved_view::SavedView;
 use crate::models::ticket::{
-    NewTicketComment, Ticket, TicketAttachment, TicketComment, TicketFilter, TicketPatch,
-    TicketPriority, TicketScope, TicketSource, TicketStatus,
+    NewTicketComment, RequesterIdentity, Ticket, TicketAttachment, TicketComment, TicketFilter,
+    TicketPatch, TicketPriority, TicketScope, TicketSource, TicketStatus,
 };
 
 use super::repository::{
@@ -4808,6 +4808,12 @@ impl JobRepository for SqliteRepository {
     }
 
     async fn finish(&self, id: &str, status: JobStatus, error: Option<&str>) -> Result<bool> {
+        if !status.is_settlement() {
+            return Err(ChalkError::Sync(format!(
+                "a running job cannot be finished as {}",
+                status.as_str()
+            )));
+        }
         let ts = datetime_to_str(&Utc::now());
         let result = sqlx::query(
             "UPDATE jobs SET status = ?1, finished_at = ?2, last_error = ?3, updated_at = ?2 \
@@ -4844,12 +4850,25 @@ impl JobRepository for SqliteRepository {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn heartbeat(&self, id: &str, now: DateTime<Utc>) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE jobs SET updated_at = ?1 WHERE id = ?2 AND status = 'running'")
+                .bind(datetime_to_str(&now))
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn fail_abandoned(&self, cutoff: DateTime<Utc>) -> Result<u64> {
         let ts = datetime_to_str(&Utc::now());
+        // The lease is `updated_at`: the claim stamps it and every heartbeat
+        // renews it. `started_at` would sweep a live job that simply runs
+        // longer than the window.
         let result = sqlx::query(
             "UPDATE jobs SET status = 'failed', finished_at = ?1, updated_at = ?1, \
-             last_error = 'abandoned (process restart)' \
-             WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?2",
+             last_error = 'abandoned (its worker stopped renewing the lease)' \
+             WHERE status = 'running' AND updated_at < ?2",
         )
         .bind(&ts)
         .bind(datetime_to_str(&cutoff))

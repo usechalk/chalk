@@ -212,8 +212,11 @@ Tick ==
     /\ UNCHANGED <<exists, kind, status, attempt, wpc, cur, runs, sweptLive, crashes>>
 
 \* `chalk jobs retry <id>`: only a finished job, and as a NEW row -- the
-\* original keeps its error and attempt count.
+\* original keeps its error and attempt count. Modelled for the commit job,
+\* the one where the fresh row's own budget of one is what matters; re-arming
+\* the sync job is the same action and only grows the state space.
 Retry(j) ==
+    /\ j = CommitJob
     /\ exists[j]
     /\ status[j] \in TerminalStatuses
     /\ ~exists[RetrySlot]

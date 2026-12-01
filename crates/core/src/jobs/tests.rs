@@ -344,3 +344,231 @@ async fn the_runner_drains_the_queue_in_order() {
     let ran: Vec<String> = handler.calls().into_iter().map(|(id, _)| id).collect();
     assert_eq!(ran, ids);
 }
+
+// ---------------------------------------------------------------------------
+// The TLA+ model (formal/tla/JobQueue.tla) and the lease protocol
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_job_queue() {
+    let spec = chalk_formal::Spec::load("JobQueue");
+    spec.assert_strings("JobStatuses", JobStatus::ALL.iter().map(|s| s.as_str()));
+    spec.assert_predicate(
+        "TerminalStatuses",
+        JobStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| s.is_terminal(),
+    );
+    spec.assert_relation(
+        "Transitions",
+        JobStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |from, to| from.can_transition_to(*to),
+    );
+    spec.assert_mapping(
+        "MaxAttempts",
+        JobKind::ALL.iter().copied(),
+        |k| k.as_str(),
+        |k| k.default_max_attempts(),
+    );
+    spec.assert_int("LivenessMinutes", DEFAULT_LIVENESS.num_minutes());
+    spec.assert_int("HeartbeatMinutes", DEFAULT_HEARTBEAT.num_minutes());
+}
+
+/// The model's time discipline: a live worker renews inside every heartbeat
+/// period, and the window is several periods long, so a live lease is never
+/// older than the window when the sweep looks.
+#[test]
+fn the_heartbeat_fits_well_inside_the_liveness_window() {
+    assert!(DEFAULT_HEARTBEAT * 3 <= DEFAULT_LIVENESS);
+    assert!(DEFAULT_SWEEP_INTERVAL < DEFAULT_HEARTBEAT.to_std().unwrap());
+}
+
+/// Every status the repository writes is an edge of the table the spec
+/// checks — claim, requeue, both settlements, and the sweep.
+#[tokio::test]
+async fn every_repository_write_follows_the_transition_table() {
+    let repo = repo().await;
+    let mut seen = Vec::new();
+    let mut step = |from: JobStatus, to: JobStatus| seen.push((from, to));
+
+    let job = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    assert!(repo.claim(&job.id, Utc::now()).await.unwrap());
+    step(JobStatus::Queued, JobStatus::Running);
+    assert!(repo.requeue(&job.id, None, "transient").await.unwrap());
+    step(JobStatus::Running, JobStatus::Queued);
+    assert!(repo.claim(&job.id, Utc::now()).await.unwrap());
+    step(JobStatus::Queued, JobStatus::Running);
+    assert!(repo
+        .finish(&job.id, JobStatus::Succeeded, None)
+        .await
+        .unwrap());
+    step(JobStatus::Running, JobStatus::Succeeded);
+
+    let swept = repo
+        .enqueue(&NewJob::now(JobKind::ChangeSetCommit))
+        .await
+        .unwrap();
+    repo.claim(&swept.id, Utc::now() - Duration::hours(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.fail_abandoned(Utc::now() - DEFAULT_LIVENESS)
+            .await
+            .unwrap(),
+        1
+    );
+    step(JobStatus::Running, JobStatus::Failed);
+
+    for (from, to) in seen {
+        assert!(from.can_transition_to(to), "{from:?} -> {to:?}");
+    }
+}
+
+/// `finish` settles; it does not re-queue. Finishing as `queued` would put a
+/// job back without the requeue path's delay and bookkeeping.
+#[tokio::test]
+async fn finishing_a_job_into_a_non_terminal_status_is_refused() {
+    let repo = repo().await;
+    let job = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    repo.claim(&job.id, Utc::now()).await.unwrap();
+    for status in [JobStatus::Queued, JobStatus::Running, JobStatus::Cancelled] {
+        assert!(
+            repo.finish(&job.id, status, None).await.is_err(),
+            "{status:?} is not a settlement of a running job"
+        );
+    }
+    assert_eq!(
+        repo.get_job(&job.id).await.unwrap().unwrap().status,
+        JobStatus::Running
+    );
+}
+
+/// A heartbeat renews the lease, so a job that has run for two hours but
+/// whose worker is alive is not swept. Sweeping by `started_at` failed it.
+#[tokio::test]
+async fn a_heartbeat_keeps_a_long_running_job_out_of_the_sweep() {
+    let repo = repo().await;
+    let runner = JobRunner::new(repo.clone());
+    let job = repo
+        .enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+    repo.claim(&job.id, Utc::now() - Duration::hours(2))
+        .await
+        .unwrap();
+    assert!(repo.heartbeat(&job.id, Utc::now()).await.unwrap());
+
+    assert_eq!(runner.recover_abandoned().await.unwrap(), 0);
+    assert_eq!(
+        repo.get_job(&job.id).await.unwrap().unwrap().status,
+        JobStatus::Running
+    );
+
+    // A heartbeat for a job that is no longer running changes nothing.
+    repo.finish(&job.id, JobStatus::Succeeded, None)
+        .await
+        .unwrap();
+    assert!(!repo.heartbeat(&job.id, Utc::now()).await.unwrap());
+}
+
+/// Records how the job's lease moved while it ran.
+struct SlowHandler {
+    repo: Arc<SqliteRepository>,
+    leases: Mutex<Vec<chrono::DateTime<Utc>>>,
+}
+
+#[async_trait]
+impl JobHandler for SlowHandler {
+    fn kind(&self) -> JobKind {
+        JobKind::GoogleDeviceSync
+    }
+
+    async fn run(&self, job: &Job) -> Result<()> {
+        for _ in 0..2 {
+            let row = self.repo.get_job(&job.id).await?.unwrap();
+            self.leases.lock().unwrap().push(row.updated_at);
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        Ok(())
+    }
+}
+
+/// The runner renews the lease while the handler works.
+#[tokio::test]
+async fn the_runner_renews_the_lease_while_a_handler_works() {
+    let repo = repo().await;
+    let handler = Arc::new(SlowHandler {
+        repo: repo.clone(),
+        leases: Mutex::new(Vec::new()),
+    });
+    let runner = JobRunner::new(repo.clone())
+        .register(handler.clone())
+        .with_heartbeat(std::time::Duration::from_millis(50));
+    repo.enqueue(&NewJob::now(JobKind::GoogleDeviceSync))
+        .await
+        .unwrap();
+
+    assert_eq!(runner.tick().await.unwrap(), Tick::Succeeded);
+    let leases = handler.leases.lock().unwrap().clone();
+    assert_eq!(leases.len(), 2);
+    assert!(
+        leases[1] > leases[0],
+        "the lease must be renewed mid-run: {leases:?}"
+    );
+}
+
+#[test]
+fn the_sweep_runs_at_startup_and_then_every_interval() {
+    let every = std::time::Duration::from_secs(60);
+    let now = Instant::now();
+    assert!(sweep_due(None, now, every), "startup sweeps");
+    assert!(!sweep_due(Some(now), now, every));
+    assert!(sweep_due(
+        Some(now),
+        now + std::time::Duration::from_secs(61),
+        every
+    ));
+}
+
+/// The regression: a job claimed moments before a restart is too fresh for
+/// the startup sweep, and the old runner never swept again — it sat
+/// `running` forever, and every "is a sync already pending?" check said yes.
+/// The loop now sweeps periodically, so it is failed once its lease lapses.
+#[tokio::test]
+async fn a_job_stranded_just_before_a_restart_is_swept_once_its_lease_lapses() {
+    let repo = repo().await;
+    let stranded = repo
+        .enqueue(&NewJob::now(JobKind::ChangeSetCommit))
+        .await
+        .unwrap();
+    // Claimed by a worker that then died: nobody will heartbeat it.
+    repo.claim(&stranded.id, Utc::now()).await.unwrap();
+
+    let runner = JobRunner::new(repo.clone())
+        .with_liveness(Duration::milliseconds(300))
+        .with_sweep_interval(std::time::Duration::from_millis(50))
+        .with_poll_interval(std::time::Duration::from_millis(20));
+    let worker = tokio::spawn(runner.run_forever());
+
+    let mut status = JobStatus::Running;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        status = repo.get_job(&stranded.id).await.unwrap().unwrap().status;
+        if status != JobStatus::Running {
+            break;
+        }
+    }
+    worker.abort();
+    assert_eq!(
+        status,
+        JobStatus::Failed,
+        "a lapsed lease must be swept after startup too"
+    );
+}

@@ -7,7 +7,8 @@ use super::*;
 
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
-use chalk_core::models::asset::AssetEventFilter;
+use chalk_core::models::asset::{AssetEventFilter, AssetFilter};
+use chalk_core::models::page::PageRequest;
 use chalk_core::models::common::{RoleType, Status};
 use chalk_core::models::user::User;
 use chrono::TimeZone;

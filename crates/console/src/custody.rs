@@ -21,7 +21,7 @@ use axum::response::IntoResponse;
 use axum::response::{Redirect, Response};
 use chalk_core::models::asset::{ActorKind, AssetPatch, MatchState, NewAssetEvent, Patch};
 use chalk_core::models::console_user::Actor;
-use chalk_core::models::custody::CustodyRecord;
+use chalk_core::models::custody::{can_check_out, CustodyRecord, CHECKOUT_STATUSES};
 use chrono::Utc;
 use serde::Deserialize;
 
@@ -116,13 +116,17 @@ pub async fn check_out(
     // The device must exist and sit inside the principal's site boundary —
     // list filtering hides other schools' rows, but a by-id POST is exactly
     // the path that filtering does not cover.
-    match assets.get_asset(&id).await {
-        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref()) => {}
+    let asset = match assets.get_asset(&id).await {
+        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref()) => a,
         _ => return back(&id, "failed"),
-    }
+    };
     // One open loan per device, said in words before the index says it in SQL.
     if let Ok(Some(_)) = custody.open_custody_for_asset(&id).await {
         return back(&id, "custody_open");
+    }
+    // A lost, retired or in-repair device is not on the desk to hand out.
+    if !can_check_out(asset.status) {
+        return back(&id, crate::fees::WRONG_STATUS);
     }
     let Some(user) = resolve_user(&state, &form.user).await else {
         return back(&id, "custody_no_user");
@@ -163,17 +167,15 @@ pub async fn check_out(
         signed_at: signature.as_ref().map(|_| Utc::now()),
         signature_png: signature,
     };
-    if let Err(e) = custody.create_custody(&record).await {
-        tracing::error!("could not open custody for {id}: {e}");
-        return back(&id, "failed");
-    }
-
-    // Custody first, then the assignment — in the audited path, so the device
-    // history shows who handed it out.
+    // The loan, the assignment and its audit event are one transaction: as
+    // two writes, a check-in landing between them left the device assigned
+    // to someone with no open loan.
     let patch = AssetPatch {
         assigned_user_sourced_id: Patch::Set(user.sourced_id.clone()),
         // A desk hand-out is a human decision a sync must not undo.
         match_state: Some(MatchState::Manual),
+        // Re-checked inside the transaction, not just above.
+        require_status: CHECKOUT_STATUSES.to_vec(),
         ..Default::default()
     };
     let event = NewAssetEvent {
@@ -188,7 +190,7 @@ pub async fn check_out(
             "agreementAcknowledged": record.agreement_acknowledged,
         })),
     };
-    match assets.apply_patch_with_event(&id, &patch, &event).await {
+    match custody.check_out_custody(&record, &patch, &event).await {
         Ok(true) => {
             crate::fees::notify_family(
                 &state,
@@ -208,8 +210,11 @@ pub async fn check_out(
             .await;
             back(&id, "checked_out")
         }
-        _ => {
-            tracing::error!("custody opened for {id} but the assignment write failed");
+        // Another desk opened a loan (or moved the status) since the checks
+        // above; the transaction wrote nothing.
+        Ok(false) => back(&id, "custody_open"),
+        Err(e) => {
+            tracing::error!("could not check {id} out: {e}");
             back(&id, "failed")
         }
     }
@@ -243,14 +248,9 @@ pub async fn check_in(
         let c = form.condition.trim();
         (!c.is_empty()).then(|| c.to_string())
     };
-    match custody
-        .close_custody(&open.id, condition.as_deref(), &actor.audit_actor())
-        .await
-    {
-        Ok(true) => {}
-        _ => return back(&id, "failed"),
-    }
 
+    // Closing the loan, clearing the assignment and the audit event are one
+    // transaction, the mirror of check-out.
     let patch = AssetPatch {
         assigned_user_sourced_id: Patch::Clear,
         ..Default::default()
@@ -266,10 +266,15 @@ pub async fn check_in(
             "conditionIn": condition,
         })),
     };
-    match assets.apply_patch_with_event(&id, &patch, &event).await {
+    match custody
+        .check_in_custody(&open.id, &id, condition.as_deref(), &patch, &event)
+        .await
+    {
         Ok(true) => back(&id, "checked_in"),
-        _ => {
-            tracing::error!("custody closed for {id} but the unassignment write failed");
+        // A second desk checked it in first.
+        Ok(false) => back(&id, "custody_none"),
+        Err(e) => {
+            tracing::error!("could not check {id} in: {e}");
             back(&id, "failed")
         }
     }
@@ -337,6 +342,9 @@ pub async fn circulation(
                     .or(a.serial_number)
                     .unwrap_or_else(|| r.asset_id.clone())
             }
+            // A loan whose device cannot be read cannot be placed inside a
+            // site boundary: only the district sees it (fail closed).
+            _ if principal.scope.schools().is_some() => continue,
             _ => r.asset_id.clone(),
         };
         let holder = match state.repo.get_user(&r.user_sourced_id).await {

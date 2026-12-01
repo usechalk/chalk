@@ -1065,4 +1065,472 @@ mod tests {
         assert!(retry_max >= before + Duration::seconds(7199));
         assert!(retry_max <= before + Duration::seconds(7201));
     }
+
+    // ---- Regression tests for the outbox / retry protocol ----------------
+
+    /// A due delivery row carrying `sample_event()`, already `attempts` in.
+    async fn due_delivery(repo: &SqliteRepository, attempts: i32) -> i64 {
+        let delivery = WebhookDelivery {
+            id: 0,
+            webhook_endpoint_id: "wh-test".to_string(),
+            event_id: "evt-001".to_string(),
+            sync_run_id: 1,
+            status: if attempts == 0 {
+                DeliveryStatus::Pending
+            } else {
+                DeliveryStatus::Retrying
+            },
+            http_status: None,
+            response_body: None,
+            attempt_count: attempts,
+            next_retry_at: Some(Utc::now() - Duration::seconds(5)),
+            payload: Some(serde_json::to_string(&sample_event()).unwrap()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        repo.create_webhook_delivery(&delivery).await.unwrap()
+    }
+
+    async fn only_delivery(repo: &SqliteRepository) -> WebhookDelivery {
+        let mut all = repo.list_deliveries_by_webhook("wh-test", 10).await.unwrap();
+        assert_eq!(all.len(), 1, "expected exactly one delivery row");
+        all.remove(0)
+    }
+
+    #[test]
+    fn conforms_to_tla_webhook_delivery() {
+        let spec = chalk_formal::Spec::load("WebhookDelivery");
+        spec.assert_strings("Statuses", DeliveryStatus::ALL.iter().map(|s| s.as_str()));
+        spec.assert_predicate(
+            "Terminal",
+            DeliveryStatus::ALL,
+            |s| s.as_str(),
+            |s| s.is_terminal(),
+        );
+        spec.assert_relation(
+            "Transitions",
+            DeliveryStatus::ALL,
+            |s| s.as_str(),
+            |a, b| a.can_transition_to(b),
+        );
+        spec.assert_int("MaxAttempts", MAX_ATTEMPTS);
+        spec.assert_strings("Classes", AttemptClass::ALL.iter().map(|c| c.as_str()));
+        for attempt in 1..MAX_ATTEMPTS {
+            spec.assert_mapping(
+                "AfterAttempt",
+                AttemptClass::ALL,
+                |c| c.as_str(),
+                |c| status_after_attempt(*c, attempt).as_str(),
+            );
+        }
+        spec.assert_mapping(
+            "AfterLastAttempt",
+            AttemptClass::ALL,
+            |c| c.as_str(),
+            |c| status_after_attempt(*c, MAX_ATTEMPTS).as_str(),
+        );
+        spec.assert_value(
+            "BackoffSeconds",
+            chalk_formal::Value::Tuple(
+                DEFAULT_BACKOFF_SECONDS
+                    .iter()
+                    .map(|s| chalk_formal::Value::Int(*s))
+                    .collect(),
+            ),
+        );
+        // One wait between each pair of attempts, no more and no fewer.
+        assert_eq!(DEFAULT_BACKOFF_SECONDS.len() as i32, MAX_ATTEMPTS - 1);
+    }
+
+    #[test]
+    fn attempt_classes_follow_the_documented_status_codes() {
+        assert_eq!(AttemptClass::of(Some(200)), AttemptClass::Success);
+        assert_eq!(AttemptClass::of(Some(299)), AttemptClass::Success);
+        assert_eq!(AttemptClass::of(Some(400)), AttemptClass::Permanent);
+        assert_eq!(AttemptClass::of(Some(499)), AttemptClass::Permanent);
+        assert_eq!(AttemptClass::of(Some(500)), AttemptClass::Transient);
+        assert_eq!(AttemptClass::of(Some(302)), AttemptClass::Transient);
+        assert_eq!(AttemptClass::of(None), AttemptClass::Transient);
+    }
+
+    #[test]
+    fn retry_delays_walk_the_schedule_and_clamp() {
+        let s = [10, 20, 30];
+        assert_eq!(retry_delay_secs(&s, 1), 10);
+        assert_eq!(retry_delay_secs(&s, 2), 20);
+        assert_eq!(retry_delay_secs(&s, 3), 30);
+        assert_eq!(retry_delay_secs(&s, 9), 30);
+        assert_eq!(retry_delay_secs(&s, 0), 10);
+        assert_eq!(retry_delay_secs(&s, -4), 10);
+        assert_eq!(retry_delay_secs(&[], 1), DEFAULT_BACKOFF_SECONDS[0]);
+    }
+
+    #[test]
+    fn backoff_overrides_are_parsed_strictly() {
+        assert_eq!(parse_backoff("1, 2,4"), Some(vec![1, 2, 4]));
+        assert_eq!(parse_backoff(""), None);
+        assert_eq!(parse_backoff("1,x"), None);
+        assert_eq!(parse_backoff("-1"), None);
+        let engine = WebhookDeliveryEngine::new().with_backoff(vec![5, -1]);
+        assert_ne!(engine.backoff(), &[5, -1], "a negative wait is refused");
+    }
+
+    #[test]
+    fn the_worker_polls_about_as_often_as_the_shortest_wait() {
+        let poll = |b: Vec<i64>| WebhookDeliveryEngine::new().with_backoff(b).poll_interval();
+        assert_eq!(poll(vec![1, 1, 1]).as_secs(), 1);
+        assert_eq!(poll(vec![0]).as_secs(), 1, "never a busy loop");
+        assert_eq!(poll(vec![60, 300]).as_secs(), 30, "never slower than 30s");
+        assert_eq!(poll(vec![12, 300]).as_secs(), 12);
+    }
+
+    #[test]
+    fn per_entity_event_types_follow_the_documented_pattern() {
+        let change = EntityChange {
+            entity_type: EntityType::AcademicSession,
+            action: ChangeAction::Deleted,
+            sourced_id: "t1".into(),
+            entity: serde_json::json!({}),
+        };
+        assert_eq!(entity_event_type(&change), "academic_session.deleted");
+        assert_eq!(BATCH_EVENT_TYPE, "sync.completed");
+    }
+
+    #[test]
+    fn stored_response_bodies_are_bounded() {
+        let long = "é".repeat(MAX_STORED_RESPONSE_CHARS + 10);
+        assert_eq!(
+            truncate_response(long).chars().count(),
+            MAX_STORED_RESPONSE_CHARS
+        );
+        assert_eq!(truncate_response("ok".into()), "ok");
+    }
+
+    /// Retries used to send `{"retry": true, "event_id": …}` — not the
+    /// documented envelope — so the data in a failed first attempt never
+    /// reached the receiver, while the row ended up "delivered".
+    #[tokio::test]
+    async fn a_retry_redelivers_the_original_event() {
+        let (repo, server) = setup().await;
+        let endpoint = sample_endpoint(&format!("{}/webhook", server.uri()));
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let engine = WebhookDeliveryEngine::new().with_backoff(vec![0]);
+        engine.deliver(&endpoint, &sample_event(), &repo).await.unwrap();
+        assert_eq!(only_delivery(&repo).await.status, DeliveryStatus::Retrying);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        engine.process_pending_retries(&repo).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let (first, retry) = (&requests[0], &requests[1]);
+        assert_eq!(first.body, retry.body, "the retry must carry the same event");
+        let event: WebhookEvent = serde_json::from_slice(&retry.body).unwrap();
+        assert_eq!(event, sample_event_with_timestamp(event.timestamp));
+        let header = |name: &str| {
+            retry
+                .headers
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            header("X-Chalk-Signature"),
+            Some(format!("sha256={}", sign_payload("test-secret", &retry.body)))
+        );
+        assert_eq!(header("X-Chalk-Retry-Attempt").as_deref(), Some("2"));
+        assert!(header("X-Chalk-Timestamp").is_some());
+        assert_eq!(header("X-Chalk-Security-Mode").as_deref(), Some("sign_only"));
+        assert!(first.headers.get("X-Chalk-Retry-Attempt").is_none());
+
+        let row = only_delivery(&repo).await;
+        assert_eq!(row.status, DeliveryStatus::Delivered);
+        assert_eq!(row.attempt_count, 2);
+        assert_eq!(row.next_retry_at, None);
+    }
+
+    fn sample_event_with_timestamp(ts: chrono::DateTime<Utc>) -> WebhookEvent {
+        WebhookEvent {
+            timestamp: ts,
+            ..sample_event()
+        }
+    }
+
+    /// The retry ping was always signed plaintext, so a receiver expecting
+    /// the encrypted envelope could never accept a retry.
+    #[tokio::test]
+    async fn a_retry_to_an_encrypted_endpoint_is_encrypted() {
+        let (repo, server) = setup().await;
+        let mut endpoint = sample_endpoint(&format!("{}/webhook", server.uri()));
+        endpoint.security_mode = super::super::models::WebhookSecurityMode::Encrypted;
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        due_delivery(&repo, 1).await;
+
+        WebhookDeliveryEngine::new()
+            .process_pending_retries(&repo)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].headers.get("X-Chalk-Signature").is_none());
+        let sealed: super::super::models::EncryptedPayload =
+            serde_json::from_slice(&requests[0].body).unwrap();
+        let plain = super::super::crypto::decrypt_payload("test-secret", &sealed).unwrap();
+        let event: WebhookEvent = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(event.event_id, "evt-001");
+    }
+
+    /// The fifth failure used to leave the row `retrying` for a 12-hour wait
+    /// after which it was failed without another attempt.
+    #[tokio::test]
+    async fn the_last_allowed_attempt_failing_fails_the_delivery_at_once() {
+        let (repo, server) = setup().await;
+        let endpoint = sample_endpoint(&format!("{}/webhook", server.uri()));
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        due_delivery(&repo, MAX_ATTEMPTS - 1).await;
+
+        WebhookDeliveryEngine::new()
+            .process_pending_retries(&repo)
+            .await
+            .unwrap();
+
+        let row = only_delivery(&repo).await;
+        assert_eq!(row.status, DeliveryStatus::Failed);
+        assert_eq!(row.attempt_count, MAX_ATTEMPTS);
+        assert_eq!(row.next_retry_at, None);
+    }
+
+    #[tokio::test]
+    async fn retries_never_go_to_a_disabled_endpoint() {
+        let (repo, server) = setup().await;
+        let mut endpoint = sample_endpoint(&format!("{}/webhook", server.uri()));
+        endpoint.enabled = false;
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        due_delivery(&repo, 1).await;
+
+        WebhookDeliveryEngine::new()
+            .process_pending_retries(&repo)
+            .await
+            .unwrap();
+
+        let row = only_delivery(&repo).await;
+        assert_eq!(row.status, DeliveryStatus::Failed);
+        assert_eq!(row.response_body.as_deref(), Some("endpoint disabled"));
+        assert_eq!(row.attempt_count, 1, "no attempt was made, so none is counted");
+    }
+
+    #[tokio::test]
+    async fn a_row_without_a_stored_payload_is_failed_not_pinged() {
+        let (repo, server) = setup().await;
+        let endpoint = sample_endpoint(&format!("{}/webhook", server.uri()));
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let id = due_delivery(&repo, 1).await;
+        sqlx::query("UPDATE webhook_deliveries SET payload = NULL WHERE id = ?1")
+            .bind(id)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+
+        WebhookDeliveryEngine::new()
+            .process_pending_retries(&repo)
+            .await
+            .unwrap();
+        assert_eq!(only_delivery(&repo).await.status, DeliveryStatus::Failed);
+    }
+
+    /// Two workers (`chalk serve` and `chalk webhook retry-pending`) used to
+    /// be able to overwrite each other: a slow worker's 5xx turned a
+    /// delivered row back into `retrying` and it was sent again.
+    #[tokio::test]
+    async fn a_recorded_outcome_is_never_overwritten() {
+        let (repo, _server) = setup().await;
+        repo.upsert_webhook_endpoint(&sample_endpoint("http://127.0.0.1:1/x"))
+            .await
+            .unwrap();
+        let id = due_delivery(&repo, 1).await;
+        let delivered = DeliveryOutcome {
+            status: DeliveryStatus::Delivered,
+            http_status: Some(200),
+            response_body: None,
+            next_retry_at: None,
+            attempted: true,
+        };
+        assert!(repo.record_delivery_outcome(id, 1, &delivered).await.unwrap());
+
+        let stale = DeliveryOutcome {
+            status: DeliveryStatus::Retrying,
+            http_status: Some(503),
+            response_body: None,
+            next_retry_at: Some(Utc::now()),
+            attempted: true,
+        };
+        assert!(!repo.record_delivery_outcome(id, 1, &stale).await.unwrap());
+        repo.update_delivery_status(id, DeliveryStatus::Failed, Some(500), None)
+            .await
+            .unwrap();
+
+        let row = only_delivery(&repo).await;
+        assert_eq!(row.status, DeliveryStatus::Delivered);
+        assert_eq!(row.attempt_count, 2);
+    }
+
+    #[tokio::test]
+    async fn only_one_worker_can_claim_an_attempt() {
+        let (repo, _server) = setup().await;
+        repo.upsert_webhook_endpoint(&sample_endpoint("http://127.0.0.1:1/x"))
+            .await
+            .unwrap();
+        let id = due_delivery(&repo, 1).await;
+        let lease = Utc::now() + Duration::seconds(60);
+        assert!(repo.claim_delivery_attempt(id, 1, lease).await.unwrap());
+        assert!(
+            !repo.claim_delivery_attempt(id, 1, lease).await.unwrap(),
+            "a leased row is not due"
+        );
+        assert!(
+            repo.list_pending_retries(10).await.unwrap().is_empty(),
+            "a claimed row is not listed as due"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_claim_on_an_advanced_row_is_refused() {
+        let (repo, _server) = setup().await;
+        repo.upsert_webhook_endpoint(&sample_endpoint("http://127.0.0.1:1/x"))
+            .await
+            .unwrap();
+        let id = due_delivery(&repo, 2).await;
+        let lease = Utc::now() + Duration::seconds(60);
+        assert!(!repo.claim_delivery_attempt(id, 1, lease).await.unwrap());
+    }
+
+    /// The row is written before the request: if the process dies after
+    /// that, the retry worker finishes the delivery once the lease lapses.
+    #[tokio::test]
+    async fn deliver_writes_the_row_leased_before_sending() {
+        let (repo, _server) = setup().await;
+        // Nothing listens here, so the attempt fails as a network error.
+        let endpoint = sample_endpoint("http://127.0.0.1:1/webhook");
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        let engine = WebhookDeliveryEngine::new().with_backoff(vec![60]);
+        engine.deliver(&endpoint, &sample_event(), &repo).await.unwrap();
+
+        let row = only_delivery(&repo).await;
+        assert_eq!(row.status, DeliveryStatus::Retrying);
+        assert_eq!(row.attempt_count, 1);
+        assert!(row.payload.is_some());
+        assert!(row.next_retry_at.unwrap() > Utc::now() + Duration::seconds(30));
+        assert!(row.response_body.unwrap().starts_with("request failed"));
+    }
+
+    #[tokio::test]
+    async fn deliver_all_uses_documented_event_types() {
+        let (repo, server) = setup().await;
+        let mut endpoint = sample_endpoint(&format!("{}/webhook", server.uri()));
+        repo.upsert_webhook_endpoint(&endpoint).await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let engine = WebhookDeliveryEngine::new();
+        engine
+            .deliver_all(&[endpoint.clone()], &sample_changeset(), &repo)
+            .await
+            .unwrap();
+        endpoint.mode = WebhookMode::PerEntity;
+        engine
+            .deliver_all(&[endpoint], &sample_changeset(), &repo)
+            .await
+            .unwrap();
+
+        let types: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice::<WebhookEvent>(&r.body).unwrap().event_type)
+            .collect();
+        assert_eq!(types, vec!["sync.completed", "user.created"]);
+    }
+
+    fn toml_hook(name: &str) -> WebhookConfig {
+        WebhookConfig {
+            name: name.to_string(),
+            url: "https://hook.example.com/in".to_string(),
+            secret: "s3cret".to_string(),
+            security: WebhookSecurityMode::SignOnly,
+            mode: WebhookMode::Batched,
+            enabled: true,
+            entity_types: vec![],
+            roles: vec![],
+            excluded_fields: vec![],
+            org_sourced_ids: vec![],
+            scoping: None,
+        }
+    }
+
+    /// Removing a `[[webhooks]]` block used to leave its row in place, and
+    /// the endpoint kept receiving roster data — while the console refuses
+    /// to delete TOML-managed endpoints.
+    #[tokio::test]
+    async fn load_all_endpoints_removes_webhooks_dropped_from_the_config() {
+        let (repo, _server) = setup().await;
+        let db_ep = sample_endpoint("https://db.example.com/hook");
+        repo.upsert_webhook_endpoint(&db_ep).await.unwrap();
+
+        let both = [toml_hook("Vendor A"), toml_hook("Vendor B")];
+        assert_eq!(load_all_endpoints(&both, &repo).await.unwrap().len(), 3);
+
+        let ids: Vec<String> = load_all_endpoints(&both[..1], &repo)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert!(ids.contains(&"toml-vendor-a".to_string()));
+        assert!(!ids.contains(&"toml-vendor-b".to_string()));
+        assert!(ids.contains(&"wh-test".to_string()), "console endpoints are untouched");
+    }
+
+    #[tokio::test]
+    async fn load_all_endpoints_never_widens_an_invalid_scoping() {
+        let (repo, _server) = setup().await;
+        let mut hook = toml_hook("Typo");
+        hook.entity_types = vec!["users".to_string()];
+        let loaded = load_all_endpoints(&[hook], &repo).await.unwrap();
+        assert!(
+            loaded.is_empty(),
+            "an unknown entity type must not become 'all types'"
+        );
+    }
 }

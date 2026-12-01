@@ -2,8 +2,65 @@
 //!
 //! Applies [`WebhookScoping`] filters to a set of [`EntityChange`] records,
 //! producing only the changes relevant to a given webhook endpoint.
+//!
+//! The filters exist to keep data from a third party, so every rule fails
+//! closed: a change that cannot be shown to be inside the scope is left out.
+//! Modelled in `formal/tla/WebhookScoping.tla`.
 
 use super::models::{EntityChange, EntityType, WebhookScoping};
+
+/// How an entity type is tied to an org, for the org filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgAssociation {
+    /// This JSON field names the org: a string, or (for a user's `orgs`) an
+    /// array of them.
+    Field(&'static str),
+    /// Not tied to any one org (academic sessions are district terms):
+    /// passes an org filter.
+    Agnostic,
+    /// Belongs to an org the entity itself does not name. Demographics are
+    /// per user and carry no org, so an org-scoped endpoint cannot be shown
+    /// to be entitled to them — they used to pass, sending every student's
+    /// birth date and ethnicity to an endpoint scoped to one school.
+    Unknown,
+}
+
+/// How an entity type is tied to a role, for the role filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleAssociation {
+    /// This JSON field holds the role.
+    Field(&'static str),
+    /// Has no role concept (orgs, terms, courses, classes): passes.
+    Agnostic,
+    /// Belongs to a person whose role the entity does not carry
+    /// (demographics): a role-scoped endpoint does not get it.
+    Unknown,
+}
+
+/// The org rule for each entity type.
+pub fn org_association(entity_type: &EntityType) -> OrgAssociation {
+    match entity_type {
+        EntityType::User => OrgAssociation::Field("orgs"),
+        EntityType::Class | EntityType::Enrollment => OrgAssociation::Field("school"),
+        EntityType::Org => OrgAssociation::Field("sourcedId"),
+        // A course names its owning org; it used to pass every org filter,
+        // so a vendor scoped to one school received every school's catalog.
+        EntityType::Course => OrgAssociation::Field("org"),
+        EntityType::AcademicSession => OrgAssociation::Agnostic,
+        EntityType::Demographics => OrgAssociation::Unknown,
+    }
+}
+
+/// The role rule for each entity type.
+pub fn role_association(entity_type: &EntityType) -> RoleAssociation {
+    match entity_type {
+        EntityType::User | EntityType::Enrollment => RoleAssociation::Field("role"),
+        EntityType::Org | EntityType::AcademicSession | EntityType::Course | EntityType::Class => {
+            RoleAssociation::Agnostic
+        }
+        EntityType::Demographics => RoleAssociation::Unknown,
+    }
+}
 
 /// Apply scoping filters to a set of entity changes.
 ///
@@ -12,9 +69,9 @@ use super::models::{EntityChange, EntityType, WebhookScoping};
 ///
 /// Filters are applied in order:
 /// 1. Entity type filter
-/// 2. Org filter (checks `orgs` for Users, `school` for Classes/Enrollments)
-/// 3. Role filter (checks `role` for Users and Enrollments)
-/// 4. Field exclusions (removes specified dot-path fields from the entity JSON)
+/// 2. Org filter (see [`org_association`])
+/// 3. Role filter (see [`role_association`])
+/// 4. Field exclusions (see [`exclusion_target`])
 pub fn apply_scoping(scoping: &WebhookScoping, changes: &[EntityChange]) -> Vec<EntityChange> {
     changes
         .iter()
@@ -35,84 +92,75 @@ fn matches_entity_type(scoping: &WebhookScoping, change: &EntityChange) -> bool 
     scoping.entity_types.is_empty() || scoping.entity_types.contains(&change.entity_type)
 }
 
+/// Whether `value` (a string, or an array of strings) names an allowed id.
+fn names_one_of(value: Option<&serde_json::Value>, allowed: &[String]) -> bool {
+    let allowed_str = |v: &serde_json::Value| v.as_str().is_some_and(|s| allowed.iter().any(|a| a == s));
+    match value {
+        Some(serde_json::Value::Array(items)) => items.iter().any(allowed_str),
+        Some(v) => allowed_str(v),
+        None => false,
+    }
+}
+
 /// Check if the change is associated with an allowed org.
 /// Empty means all orgs are allowed.
-///
-/// Org association is determined by entity type:
-/// - **User**: `orgs` array in the entity JSON
-/// - **Class** / **Enrollment**: `school` field in the entity JSON
-/// - **Org**: `sourcedId` field (the org itself)
-/// - All other types: always pass (no org association)
 fn matches_org(scoping: &WebhookScoping, change: &EntityChange) -> bool {
     if scoping.org_sourced_ids.is_empty() {
         return true;
     }
-
-    match change.entity_type {
-        EntityType::User => {
-            // Users have an "orgs" array of sourced IDs
-            if let Some(orgs) = change.entity.get("orgs").and_then(|v| v.as_array()) {
-                orgs.iter().any(|o| {
-                    o.as_str()
-                        .map(|s| scoping.org_sourced_ids.contains(&s.to_string()))
-                        .unwrap_or(false)
-                })
-            } else {
-                false
-            }
+    match org_association(&change.entity_type) {
+        OrgAssociation::Field(field) => {
+            names_one_of(change.entity.get(field), &scoping.org_sourced_ids)
+                // An org with no sourcedId in its JSON is identified by the change.
+                || (change.entity_type == EntityType::Org
+                    && change.entity.get(field).is_none()
+                    && scoping.org_sourced_ids.contains(&change.sourced_id))
         }
-        EntityType::Class | EntityType::Enrollment => {
-            // Classes and Enrollments have a "school" field
-            if let Some(school) = change.entity.get("school").and_then(|v| v.as_str()) {
-                scoping.org_sourced_ids.contains(&school.to_string())
-            } else {
-                false
-            }
-        }
-        EntityType::Org => {
-            // For Org entities, check if their own sourcedId is in the list
-            if let Some(sid) = change.entity.get("sourcedId").and_then(|v| v.as_str()) {
-                scoping.org_sourced_ids.contains(&sid.to_string())
-            } else {
-                // Fall back to the change's sourced_id
-                scoping.org_sourced_ids.contains(&change.sourced_id)
-            }
-        }
-        // Other entity types (AcademicSession, Course, Demographics) have no
-        // direct org association, so they always pass the org filter.
-        _ => true,
+        OrgAssociation::Agnostic => true,
+        OrgAssociation::Unknown => false,
     }
 }
 
 /// Check if the change matches the allowed roles.
 /// Empty means all roles are allowed.
-///
-/// Role is only relevant for Users and Enrollments.
 fn matches_role(scoping: &WebhookScoping, change: &EntityChange) -> bool {
     if scoping.roles.is_empty() {
         return true;
     }
-
-    match change.entity_type {
-        EntityType::User | EntityType::Enrollment => {
-            if let Some(role) = change.entity.get("role").and_then(|v| v.as_str()) {
-                scoping.roles.contains(&role.to_string())
-            } else {
-                false
-            }
-        }
-        // Other entity types have no role concept
-        _ => true,
+    match role_association(&change.entity_type) {
+        RoleAssociation::Field(field) => names_one_of(change.entity.get(field), &scoping.roles),
+        RoleAssociation::Agnostic => true,
+        RoleAssociation::Unknown => false,
     }
 }
 
-/// Remove excluded fields from the entity JSON using dot-path notation.
+/// Which entities an exclusion path applies to, and the path within them.
 ///
-/// For example, `"demographics.birthDate"` removes the `birthDate` key from
-/// the nested `demographics` object.
+/// `<entity_type>.<field path>` — e.g. `demographics.birthDate` or
+/// `user.email` — targets that entity type only. Any other path applies to
+/// every entity. The documented example `demographics.birthDate` used to be
+/// read as "the `birthDate` key of a nested `demographics` object", which no
+/// entity has, so the birth date it was written to remove was always sent.
+pub fn exclusion_target(path: &str) -> (Option<EntityType>, &str) {
+    match path.split_once('.') {
+        Some((prefix, rest)) if !rest.is_empty() => match EntityType::parse(prefix) {
+            Some(t) => (Some(t), rest),
+            None => (None, path),
+        },
+        _ => (None, path),
+    }
+}
+
+/// Remove excluded fields from the entity JSON.
 fn apply_field_exclusions(scoping: &WebhookScoping, change: &mut EntityChange) {
     for path in &scoping.excluded_fields {
-        remove_field_by_path(&mut change.entity, path);
+        match exclusion_target(path) {
+            (Some(t), rest) if t == change.entity_type => {
+                remove_field_by_path(&mut change.entity, rest)
+            }
+            (Some(_), _) => {}
+            (None, rest) => remove_field_by_path(&mut change.entity, rest),
+        }
     }
 }
 
@@ -121,30 +169,18 @@ fn apply_field_exclusions(scoping: &WebhookScoping, change: &mut EntityChange) {
 /// Given path `"a.b.c"`, navigates into `value["a"]["b"]` and removes key `"c"`.
 fn remove_field_by_path(value: &mut serde_json::Value, path: &str) {
     let parts: Vec<&str> = path.split('.').collect();
-    if parts.is_empty() {
+    let Some((last, parents)) = parts.split_last() else {
         return;
-    }
-
-    if parts.len() == 1 {
-        // Top-level field removal
-        if let Some(obj) = value.as_object_mut() {
-            obj.remove(parts[0]);
-        }
-        return;
-    }
-
-    // Navigate to the parent object
+    };
     let mut current = value;
-    for &part in &parts[..parts.len() - 1] {
+    for &part in parents {
         match current.get_mut(part) {
             Some(next) => current = next,
             None => return, // Path doesn't exist, nothing to remove
         }
     }
-
-    // Remove the final key
     if let Some(obj) = current.as_object_mut() {
-        obj.remove(parts[parts.len() - 1]);
+        obj.remove(*last);
     }
 }
 
@@ -209,6 +245,10 @@ mod tests {
     }
 
     fn make_course_change(sourced_id: &str) -> EntityChange {
+        make_course_change_in(sourced_id, "org-1")
+    }
+
+    fn make_course_change_in(sourced_id: &str, org: &str) -> EntityChange {
         EntityChange {
             entity_type: EntityType::Course,
             action: ChangeAction::Created,
@@ -216,7 +256,30 @@ mod tests {
             entity: serde_json::json!({
                 "sourcedId": sourced_id,
                 "title": "Algebra I",
+                "org": org,
             }),
+        }
+    }
+
+    fn make_demographics_change(sourced_id: &str) -> EntityChange {
+        EntityChange {
+            entity_type: EntityType::Demographics,
+            action: ChangeAction::Updated,
+            sourced_id: sourced_id.to_string(),
+            entity: serde_json::json!({
+                "sourcedId": sourced_id,
+                "birthDate": "2010-05-15",
+                "sex": "female",
+            }),
+        }
+    }
+
+    fn make_session_change(sourced_id: &str) -> EntityChange {
+        EntityChange {
+            entity_type: EntityType::AcademicSession,
+            action: ChangeAction::Created,
+            sourced_id: sourced_id.to_string(),
+            entity: serde_json::json!({"sourcedId": sourced_id, "title": "Fall"}),
         }
     }
 
@@ -393,14 +456,129 @@ mod tests {
     }
 
     #[test]
-    fn org_filter_does_not_affect_course_or_session() {
+    fn org_filter_passes_academic_sessions() {
         let scoping = WebhookScoping {
             org_sourced_ids: vec!["org-1".to_string()],
             ..WebhookScoping::default()
         };
-        let changes = vec![make_course_change("crs-1")];
+        let result = apply_scoping(&scoping, &[make_session_change("fall")]);
+        assert_eq!(result.len(), 1, "terms are district-wide, not one org's");
+    }
+
+    /// Courses name their owning org, and used to pass every org filter, so
+    /// an endpoint scoped to one school got every school's catalog.
+    #[test]
+    fn org_filter_scopes_courses_by_their_org() {
+        let scoping = WebhookScoping {
+            org_sourced_ids: vec!["org-1".to_string()],
+            ..WebhookScoping::default()
+        };
+        let changes = vec![
+            make_course_change_in("crs-1", "org-1"),
+            make_course_change_in("crs-2", "org-2"),
+        ];
         let result = apply_scoping(&scoping, &changes);
         assert_eq!(result.len(), 1);
+        assert_eq!(result[0].sourced_id, "crs-1");
+    }
+
+    /// Demographics carry no org and no role, and used to pass both filters:
+    /// every student's birth date and sex went to an endpoint scoped to one
+    /// school, or to teachers only.
+    #[test]
+    fn demographics_never_reach_an_org_or_role_scoped_endpoint() {
+        let changes = vec![make_demographics_change("u-9")];
+        let by_org = WebhookScoping {
+            org_sourced_ids: vec!["org-1".to_string()],
+            ..WebhookScoping::default()
+        };
+        assert!(apply_scoping(&by_org, &changes).is_empty());
+        let by_role = WebhookScoping {
+            roles: vec!["teacher".to_string()],
+            ..WebhookScoping::default()
+        };
+        assert!(apply_scoping(&by_role, &changes).is_empty());
+        assert_eq!(
+            apply_scoping(&WebhookScoping::default(), &changes).len(),
+            1,
+            "an unscoped endpoint still gets them"
+        );
+    }
+
+    /// The documented example `demographics.birthDate` used to look for a
+    /// nested `demographics` object that no entity has, so the birth date
+    /// it names was always sent.
+    #[test]
+    fn a_type_prefixed_exclusion_strips_that_type_only() {
+        let scoping = WebhookScoping {
+            excluded_fields: vec!["demographics.birthDate".to_string(), "user.familyName".to_string()],
+            ..WebhookScoping::default()
+        };
+        let mut user = make_user_change("u1", "student", vec!["org-1"]);
+        user.entity["birthDate"] = serde_json::json!("2010-01-01");
+        let result = apply_scoping(&scoping, &[make_demographics_change("u1"), user]);
+        assert!(result[0].entity.get("birthDate").is_none());
+        assert!(result[0].entity.get("sex").is_some());
+        assert!(result[1].entity.get("familyName").is_none());
+        assert!(
+            result[1].entity.get("birthDate").is_some(),
+            "a demographics-only exclusion leaves other types alone"
+        );
+    }
+
+    #[test]
+    fn exclusion_targets_parse_type_prefixes() {
+        assert_eq!(
+            exclusion_target("demographics.birthDate"),
+            (Some(EntityType::Demographics), "birthDate")
+        );
+        assert_eq!(
+            exclusion_target("academic_session.title"),
+            (Some(EntityType::AcademicSession), "title")
+        );
+        assert_eq!(exclusion_target("email"), (None, "email"));
+        assert_eq!(exclusion_target("metadata.custom"), (None, "metadata.custom"));
+        assert_eq!(exclusion_target("user."), (None, "user."));
+    }
+
+    #[test]
+    fn conforms_to_tla_webhook_scoping() {
+        let spec = chalk_formal::Spec::load("WebhookScoping");
+        spec.assert_strings("EntityTypes", EntityType::ALL.iter().map(|t| t.as_str()));
+        let org_fields: Vec<EntityType> = EntityType::ALL
+            .into_iter()
+            .filter(|t| matches!(org_association(t), OrgAssociation::Field(_)))
+            .collect();
+        spec.assert_mapping("OrgFields", org_fields, |t| t.as_str(), |t| match org_association(t) {
+            OrgAssociation::Field(f) => f,
+            _ => unreachable!(),
+        });
+        spec.assert_predicate("OrgAgnostic", EntityType::ALL, |t| t.as_str(), |t| {
+            org_association(t) == OrgAssociation::Agnostic
+        });
+        spec.assert_predicate("OrgUnknown", EntityType::ALL, |t| t.as_str(), |t| {
+            org_association(t) == OrgAssociation::Unknown
+        });
+        let role_fields: Vec<EntityType> = EntityType::ALL
+            .into_iter()
+            .filter(|t| matches!(role_association(t), RoleAssociation::Field(_)))
+            .collect();
+        spec.assert_mapping("RoleFields", role_fields, |t| t.as_str(), |t| match role_association(t) {
+            RoleAssociation::Field(f) => f,
+            _ => unreachable!(),
+        });
+        spec.assert_predicate("RoleAgnostic", EntityType::ALL, |t| t.as_str(), |t| {
+            role_association(t) == RoleAssociation::Agnostic
+        });
+        spec.assert_predicate("RoleUnknown", EntityType::ALL, |t| t.as_str(), |t| {
+            role_association(t) == RoleAssociation::Unknown
+        });
+        // Each type is named by its serde spelling, which is what a TOML
+        // `entity_types` entry and an exclusion prefix are matched against.
+        for t in EntityType::ALL {
+            assert_eq!(serde_json::to_value(&t).unwrap(), t.as_str());
+            assert_eq!(EntityType::parse(t.as_str()), Some(t));
+        }
     }
 
     // --- Field exclusions ---

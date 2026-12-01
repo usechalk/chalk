@@ -11,11 +11,68 @@ use std::sync::Arc;
 use chalk_core::error::{ChalkError, Result};
 use serde::de::DeserializeOwned;
 
-use crate::backoff::{GoogleErrorClass, OperationKind, RateLimiter, RetryExecutor, RetryPolicy};
+use crate::backoff::{
+    GoogleApiError, GoogleErrorClass, OperationKind, RateLimiter, RetryExecutor, RetryPolicy,
+};
 use crate::models::{GoogleOrgUnit, GoogleOrgUnitList, GoogleUser, GoogleUserList};
 use crate::token::{StaticTokenProvider, TokenProvider};
 
 const GOOGLE_ADMIN_API_BASE: &str = "https://admin.googleapis.com";
+
+/// Every Directory API operation [`GoogleAdminClient`] issues, and the retry
+/// budget each runs under. One table, so no call site picks its kind ad hoc
+/// and `formal/tla/GoogleApiBackoff.tla` (`AdminOpKinds`) can check it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminOp {
+    CreateUser,
+    UpdateUser,
+    GetUser,
+    ListUsers,
+    SuspendUser,
+    ListOrgUnits,
+    CreateOrgUnit,
+}
+
+impl AdminOp {
+    pub const ALL: [AdminOp; 7] = [
+        Self::CreateUser,
+        Self::UpdateUser,
+        Self::GetUser,
+        Self::ListUsers,
+        Self::SuspendUser,
+        Self::ListOrgUnits,
+        Self::CreateOrgUnit,
+    ];
+
+    /// The operation name carried into errors and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CreateUser => "create user",
+            Self::UpdateUser => "update user",
+            Self::GetUser => "get user",
+            Self::ListUsers => "list users",
+            Self::SuspendUser => "suspend user",
+            Self::ListOrgUnits => "list OUs",
+            Self::CreateOrgUnit => "create OU",
+        }
+    }
+
+    /// Whether the operation mutates Google, which selects its retry budget.
+    pub fn kind(self) -> OperationKind {
+        match self {
+            Self::GetUser | Self::ListUsers | Self::ListOrgUnits => OperationKind::Read,
+            Self::CreateUser | Self::UpdateUser | Self::SuspendUser | Self::CreateOrgUnit => {
+                OperationKind::Write
+            }
+        }
+    }
+}
+
+/// The body that suspends a user: `suspended: true` and nothing else, so a
+/// suspension can never clobber the name or OU.
+pub fn suspend_payload() -> serde_json::Value {
+    serde_json::json!({ "suspended": true })
+}
 
 /// HTTP client for Google Admin Directory API operations.
 #[derive(Debug, Clone)]
@@ -92,6 +149,18 @@ impl GoogleAdminClient {
         )
     }
 
+    /// Run one operation through the retry executor under its own budget.
+    async fn send<F>(
+        &self,
+        op: AdminOp,
+        build: F,
+    ) -> std::result::Result<reqwest::Response, GoogleApiError>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        self.retry.execute(op.kind(), op.name(), build).await
+    }
+
     /// Deserialize a successful response body, naming the operation on failure.
     async fn parse_json<T: DeserializeOwned>(
         resp: reqwest::Response,
@@ -105,37 +174,27 @@ impl GoogleAdminClient {
     /// Create a new Google Workspace user.
     pub async fn create_user(&self, user: &GoogleUser) -> Result<GoogleUser> {
         let url = self.users_url();
-        let resp = self
-            .retry
-            .execute(OperationKind::Write, "create user", || {
-                self.http.post(&url).json(user)
-            })
-            .await?;
-        Self::parse_json(resp, "create user").await
+        let op = AdminOp::CreateUser;
+        let resp = self.send(op, || self.http.post(&url).json(user)).await?;
+        Self::parse_json(resp, op.name()).await
     }
 
     /// Update an existing Google Workspace user by email.
     pub async fn update_user(&self, email: &str, user: &GoogleUser) -> Result<GoogleUser> {
         let url = self.user_url(email);
-        let resp = self
-            .retry
-            .execute(OperationKind::Write, "update user", || {
-                self.http.put(&url).json(user)
-            })
-            .await?;
-        Self::parse_json(resp, "update user").await
+        let op = AdminOp::UpdateUser;
+        let resp = self.send(op, || self.http.put(&url).json(user)).await?;
+        Self::parse_json(resp, op.name()).await
     }
 
     /// Get a Google Workspace user by email. Returns None if 404.
     pub async fn get_user(&self, email: &str) -> Result<Option<GoogleUser>> {
         let url = self.user_url(email);
-        let resp = self
-            .retry
-            .execute(OperationKind::Read, "get user", || self.http.get(&url))
-            .await;
+        let op = AdminOp::GetUser;
+        let resp = self.send(op, || self.http.get(&url)).await;
 
         match resp {
-            Ok(resp) => Ok(Some(Self::parse_json(resp, "get user").await?)),
+            Ok(resp) => Ok(Some(Self::parse_json(resp, op.name()).await?)),
             Err(e) if e.class == GoogleErrorClass::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -144,9 +203,9 @@ impl GoogleAdminClient {
     /// List Google Workspace users with optional pagination.
     pub async fn list_users(&self, page_token: Option<&str>) -> Result<GoogleUserList> {
         let url = self.users_url();
+        let op = AdminOp::ListUsers;
         let resp = self
-            .retry
-            .execute(OperationKind::Read, "list users", || {
+            .send(op, || {
                 let mut req = self
                     .http
                     .get(&url)
@@ -157,17 +216,14 @@ impl GoogleAdminClient {
                 req
             })
             .await?;
-        Self::parse_json(resp, "list users").await
+        Self::parse_json(resp, op.name()).await
     }
 
     /// Suspend a Google Workspace user by email.
     pub async fn suspend_user(&self, email: &str) -> Result<()> {
         let url = self.user_url(email);
-        let body = serde_json::json!({ "suspended": true });
-        self.retry
-            .execute(OperationKind::Write, "suspend user", || {
-                self.http.put(&url).json(&body)
-            })
+        let body = suspend_payload();
+        self.send(AdminOp::SuspendUser, || self.http.put(&url).json(&body))
             .await?;
         Ok(())
     }
@@ -175,26 +231,20 @@ impl GoogleAdminClient {
     /// List all Organizational Units for this customer.
     pub async fn list_org_units(&self) -> Result<Vec<GoogleOrgUnit>> {
         let url = self.orgunits_url();
+        let op = AdminOp::ListOrgUnits;
         let resp = self
-            .retry
-            .execute(OperationKind::Read, "list OUs", || {
-                self.http.get(&url).query(&[("type", "all")])
-            })
+            .send(op, || self.http.get(&url).query(&[("type", "all")]))
             .await?;
-        let list: GoogleOrgUnitList = Self::parse_json(resp, "list OUs").await?;
+        let list: GoogleOrgUnitList = Self::parse_json(resp, op.name()).await?;
         Ok(list.organization_units.unwrap_or_default())
     }
 
     /// Create a new Organizational Unit.
     pub async fn create_org_unit(&self, ou: &GoogleOrgUnit) -> Result<GoogleOrgUnit> {
         let url = self.orgunits_url();
-        let resp = self
-            .retry
-            .execute(OperationKind::Write, "create OU", || {
-                self.http.post(&url).json(ou)
-            })
-            .await?;
-        Self::parse_json(resp, "create OU").await
+        let op = AdminOp::CreateOrgUnit;
+        let resp = self.send(op, || self.http.post(&url).json(ou)).await?;
+        Self::parse_json(resp, op.name()).await
     }
 }
 
@@ -607,5 +657,24 @@ mod tests {
 
         let result = client.list_org_units().await.unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn conforms_to_tla_google_api_backoff_operation_kinds() {
+        let spec = chalk_formal::Spec::load("GoogleApiBackoff");
+        let actual: std::collections::BTreeSet<(String, String)> = AdminOp::ALL
+            .iter()
+            .map(|op| (op.name().to_string(), op.kind().name().to_string()))
+            .collect();
+        assert_eq!(spec.pairs("AdminOpKinds"), actual);
+        spec.assert_strings(
+            "OpKinds",
+            [OperationKind::Read, OperationKind::Write].map(OperationKind::name),
+        );
+    }
+
+    #[test]
+    fn the_suspend_body_carries_only_the_suspended_flag() {
+        assert_eq!(suspend_payload(), serde_json::json!({"suspended": true}));
     }
 }

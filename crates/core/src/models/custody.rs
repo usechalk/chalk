@@ -9,6 +9,19 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::asset::AssetStatus;
+
+/// The statuses a device may be handed out from. A device in repair, lost,
+/// retired or deprovisioned is not on the desk to give anyone; the check-out
+/// enforces this as a compare-and-set on the asset row, inside the same
+/// transaction that opens the loan.
+pub const CHECKOUT_STATUSES: &[AssetStatus] = &[AssetStatus::Active, AssetStatus::Storage];
+
+/// Whether a device in `status` may be checked out.
+pub fn can_check_out(status: AssetStatus) -> bool {
+    CHECKOUT_STATUSES.contains(&status)
+}
+
 /// One loan of one device to one person.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +86,16 @@ mod tests {
             signature_png: None,
             signed_at: None,
         }
+    }
+
+    #[test]
+    fn only_a_device_on_the_shelf_or_in_service_is_handed_out() {
+        let allowed: Vec<AssetStatus> = AssetStatus::ALL
+            .iter()
+            .copied()
+            .filter(|s| can_check_out(*s))
+            .collect();
+        assert_eq!(allowed, vec![AssetStatus::Active, AssetStatus::Storage]);
     }
 
     #[test]
