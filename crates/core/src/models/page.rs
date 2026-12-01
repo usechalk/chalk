@@ -36,7 +36,10 @@ impl PageRequest {
     /// A page window from a 1-based page number.
     pub fn from_page_number(page: i64, per_page: i64) -> Self {
         let per_page = per_page.clamp(1, MAX_PAGE_LIMIT);
-        Self::new(per_page, (page.max(1) - 1) * per_page)
+        // Saturating: `?page=` is caller text, and a huge page number must
+        // land on an empty page past the end, not overflow (a panic in debug,
+        // a wrapped negative offset clamped back to page one in release).
+        Self::new(per_page, (page.max(1) - 1).saturating_mul(per_page))
     }
 
     pub fn limit(&self) -> i64 {
@@ -134,6 +137,13 @@ mod tests {
         assert_eq!(PageRequest::from_page_number(3, 20).offset(), 40);
         // Page 0 and page 1 are the same page rather than an error.
         assert_eq!(PageRequest::from_page_number(0, 20).offset(), 0);
+    }
+
+    #[test]
+    fn a_huge_page_number_saturates_instead_of_overflowing() {
+        let p = PageRequest::from_page_number(i64::MAX, MAX_PAGE_LIMIT);
+        assert_eq!(p.offset(), i64::MAX, "past the end, not back to page one");
+        assert_eq!(p.limit(), MAX_PAGE_LIMIT);
     }
 
     #[test]

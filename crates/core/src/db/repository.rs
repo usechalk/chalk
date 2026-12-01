@@ -617,7 +617,7 @@ pub trait ChalkRepository:
 
 use crate::models::asset::{
     Asset, AssetEvent, AssetEventFilter, AssetFilter, AssetGroupCount, AssetPatch, AssetRow,
-    NewAssetEvent,
+    MatchState, NewAssetEvent,
 };
 use crate::models::canned_response::CannedResponse;
 use crate::models::change_set::{
@@ -631,11 +631,56 @@ use crate::models::device_sync::{
     DeviceSyncRunStatus,
 };
 use crate::models::job::{Job, JobFilter, JobStatus, NewJob};
-use crate::models::page::{Page, PageRequest};
+use crate::models::page::{Page, PageRequest, MAX_PAGE_LIMIT};
 use crate::models::ticket::{
     NewTicketComment, Ticket, TicketAttachment, TicketComment, TicketFilter, TicketPatch,
     TicketScope,
 };
+
+/// Up to `limit` rows starting at `offset`, read through a lister whose every
+/// call is clamped to [`MAX_PAGE_LIMIT`].
+///
+/// [`PageRequest::new`] clamps rather than rejects, so a caller that asks a
+/// repository for "50,000 rows" or "everything" silently receives the first
+/// 500 and nothing says so. That has shipped as a truncated CSV export, an API
+/// that answered `limit=1000` with 500 rows (so a client stopping at the first
+/// short page lost the rest), and an MDM sync that indexed only the first 500
+/// assets and then duplicated every device past them. Anything that wants
+/// more than one page goes through here, which walks the windows until it has
+/// `limit` rows or the result set ends.
+///
+/// The returned page reports the caller's `offset` and `limit`, not the
+/// clamped ones, and the total from the first window.
+pub async fn fetch_window<T, F, Fut>(offset: i64, limit: i64, mut fetch: F) -> Result<Page<T>>
+where
+    F: FnMut(PageRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Page<T>>>,
+{
+    let offset = offset.max(0);
+    let limit = limit.max(1);
+    let mut items: Vec<T> = Vec::new();
+    let mut total = 0;
+    loop {
+        let fetched_so_far = items.len() as i64;
+        let want = (limit - fetched_so_far).min(MAX_PAGE_LIMIT);
+        let page = fetch(PageRequest::new(want, offset + fetched_so_far)).await?;
+        if fetched_so_far == 0 {
+            total = page.total;
+        }
+        let got = page.items.len() as i64;
+        items.extend(page.items);
+        // A short window is the end of the result set; an exact one may not be.
+        if got < want || items.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(Page {
+        items,
+        total,
+        limit,
+        offset,
+    })
+}
 
 /// Asset inventory (`assets`, migration 019).
 ///
@@ -741,6 +786,38 @@ pub trait AssetRepository: Send + Sync {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool>;
+
+    /// [`apply_patch_with_event`](Self::apply_patch_with_event), guarded:
+    /// the patch and every event land in one transaction **only while the
+    /// row's `match_state` is one of `expected`**. Returns `false`, writing
+    /// nothing, when the row is gone or its state has moved on.
+    ///
+    /// This is the compare-and-set that keeps "a human always wins" true under
+    /// concurrency. A sync run reads the fleet once and walks it for minutes;
+    /// an operator who resolves or ignores a device in that window has made a
+    /// decision the run's snapshot has never seen. An unguarded write from the
+    /// stale snapshot would silently overwrite it. Likewise two console tabs:
+    /// ignoring a device that another tab (or a sync) has just matched must
+    /// not leave a "shared" device with an owner.
+    async fn apply_patch_if_match_state(
+        &self,
+        id: &str,
+        expected: &[MatchState],
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool>;
+
+    /// Up to `limit` rows from `offset`, across as many
+    /// [`MAX_PAGE_LIMIT`]-row windows as it takes. See [`fetch_window`] for
+    /// why a plain [`list_assets`](Self::list_assets) cannot be asked for more.
+    async fn list_assets_window(
+        &self,
+        filter: &AssetFilter,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Page<Asset>> {
+        fetch_window(offset, limit, |page| self.list_assets(filter, page)).await
+    }
 }
 
 /// Immutable asset history (`asset_events`, migration 019).

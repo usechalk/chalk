@@ -55,6 +55,41 @@ pub struct Item {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Item {
+    /// Stock on the shelf: the total less what is out with people and what
+    /// repairs consumed. The one formula the items page, the dashboard and
+    /// every stock movement share.
+    pub fn available(&self, issued: i64, consumed: i64) -> i64 {
+        self.quantity_total - issued - consumed
+    }
+
+    /// At or under the alert threshold.
+    pub fn is_low(&self, available: i64) -> bool {
+        self.low_stock_threshold.is_some_and(|t| available <= t)
+    }
+}
+
+/// Available stock either side of one stock movement, read inside the same
+/// transaction that made the movement.
+///
+/// Returned by the repository rather than recomputed by the caller with
+/// fresh reads afterwards: two movements racing each other would each read
+/// the *other's* result, and the low-stock alert would fire twice or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StockLevel {
+    pub before: i64,
+    pub after: i64,
+}
+
+impl StockLevel {
+    /// True when this movement took available stock from above `threshold`
+    /// to at-or-below it — the one moment the low-stock email is sent, so a
+    /// shelf that stays low does not mail on every issue.
+    pub fn crossed_low(&self, threshold: Option<i64>) -> bool {
+        threshold.is_some_and(|t| self.before > t && self.after <= t)
+    }
+}
+
 /// One issue of some quantity to one person.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemHolding {
@@ -86,6 +121,37 @@ mod tests {
             assert_eq!(ItemType::parse(t.as_str()), Some(t));
         }
         assert_eq!(ItemType::parse("device"), None);
+    }
+
+    #[test]
+    fn the_low_stock_alert_fires_on_the_crossing_only() {
+        let t = Some(5);
+        assert!(StockLevel { before: 6, after: 5 }.crossed_low(t));
+        assert!(StockLevel { before: 9, after: 0 }.crossed_low(t));
+        assert!(!StockLevel { before: 5, after: 4 }.crossed_low(t), "already low");
+        assert!(!StockLevel { before: 8, after: 6 }.crossed_low(t), "still above");
+        assert!(!StockLevel { before: 4, after: 7 }.crossed_low(t), "a return");
+        assert!(!StockLevel { before: 6, after: 5 }.crossed_low(None));
+    }
+
+    #[test]
+    fn availability_subtracts_holdings_and_repair_use() {
+        let now = Utc::now();
+        let item = Item {
+            id: "i".into(),
+            name: "Charger".into(),
+            item_type: ItemType::Accessory,
+            notes: None,
+            quantity_total: 10,
+            unit_cost_cents: None,
+            low_stock_threshold: Some(3),
+            school_org_sourced_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert_eq!(item.available(4, 3), 3);
+        assert!(item.is_low(3));
+        assert!(!item.is_low(4));
     }
 }
 

@@ -47,6 +47,62 @@ str_enum! {
 }
 
 str_enum! {
+    /// A lifecycle move the device page's buttons make, as opposed to the
+    /// edit form, which may set any status by hand.
+    ///
+    /// Each action names the statuses it may start from. The move is applied
+    /// as a compare-and-set ([`AssetPatch::require_status`]), so a stale tab,
+    /// a double-click or a second technician cannot, say, mark a *retired*
+    /// device found and put it back into service, or mark a lost device lost
+    /// twice and assess the replacement fee twice.
+    pub enum DeskAction {
+        OpenRepair => "open_repair",
+        CloseRepair => "close_repair",
+        MarkLost => "mark_lost",
+        MarkFound => "mark_found",
+    }
+}
+
+impl DeskAction {
+    /// The statuses this action may start from.
+    pub fn from_statuses(self) -> &'static [AssetStatus] {
+        use AssetStatus as S;
+        match self {
+            // A retired, deprovisioned or lost device is not repaired back
+            // into service by opening a repair on it.
+            DeskAction::OpenRepair => &[S::Active, S::Storage],
+            DeskAction::CloseRepair => &[S::Repair],
+            DeskAction::MarkLost => &[S::Active, S::Repair, S::Storage, S::Retired, S::Deprovisioned],
+            DeskAction::MarkFound => &[S::Lost],
+        }
+    }
+
+    /// The status the action leaves the device in.
+    pub fn to_status(self) -> AssetStatus {
+        match self {
+            DeskAction::OpenRepair => AssetStatus::Repair,
+            DeskAction::CloseRepair | DeskAction::MarkFound => AssetStatus::Active,
+            DeskAction::MarkLost => AssetStatus::Lost,
+        }
+    }
+
+    /// Whether the action may start from `status`.
+    pub fn allowed_from(self, status: AssetStatus) -> bool {
+        self.from_statuses().contains(&status)
+    }
+
+    /// The compare-and-set patch that performs this move: the new status,
+    /// guarded by the statuses the move may start from.
+    pub fn patch(self) -> AssetPatch {
+        AssetPatch {
+            status: Some(self.to_status()),
+            require_status: self.from_statuses().to_vec(),
+            ..AssetPatch::default()
+        }
+    }
+}
+
+str_enum! {
     /// Where the row came from. Governs which fields a sync may overwrite.
     pub enum AssetSource {
         Google => "google",
@@ -274,6 +330,16 @@ pub struct AssetPatch {
     pub po_number: Patch<String>,
     pub location: Patch<String>,
     pub notes: Patch<String>,
+
+    /// Compare-and-set guard, not a column: when non-empty, the update
+    /// applies only if the row's *current* status is one of these. Otherwise
+    /// nothing is written and the update reports `false`, exactly as for a
+    /// missing row — so `apply_patch_with_event` writes no event either.
+    ///
+    /// Checked inside the `UPDATE`'s own `WHERE`, so the read and the write
+    /// are one statement and two racing requests cannot both pass it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub require_status: Vec<AssetStatus>,
 }
 
 /// Push one nullable column into the change list if it is not `Unchanged`.
@@ -377,6 +443,31 @@ impl AssetPatch {
     /// True when applying this patch would change nothing.
     pub fn is_empty(&self) -> bool {
         self.changes().is_empty()
+    }
+
+    /// The `WHERE` suffix for [`require_status`](Self::require_status):
+    /// `" AND status IN ('repair', 'active')"`, or `""` with no guard.
+    ///
+    /// Interpolated rather than bound because every part is a closed enum's
+    /// literal — the same reasoning as [`AssetFilter::order_by_sql`] — and it
+    /// lives here so SQLite and Postgres cannot disagree about the guard.
+    pub fn status_guard_sql(&self) -> String {
+        if self.require_status.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = self
+            .require_status
+            .iter()
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect();
+        format!(" AND status IN ({})", list.join(", "))
+    }
+
+    /// Whether a row currently in `status` passes the guard. The in-memory
+    /// twin of [`status_guard_sql`](Self::status_guard_sql), for test doubles
+    /// and for handlers that want to explain a refusal before trying.
+    pub fn guard_admits(&self, status: AssetStatus) -> bool {
+        self.require_status.is_empty() || self.require_status.contains(&status)
     }
 }
 

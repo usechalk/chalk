@@ -11,12 +11,43 @@ pub enum WebhookMode {
     PerEntity,
 }
 
+impl WebhookMode {
+    pub const ALL: [WebhookMode; 2] = [WebhookMode::Batched, WebhookMode::PerEntity];
+
+    /// The serde / form / database spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Batched => "batched",
+            Self::PerEntity => "per_entity",
+        }
+    }
+}
+
 /// Security mode for webhook payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebhookSecurityMode {
     SignOnly,
     Encrypted,
+}
+
+impl WebhookSecurityMode {
+    pub const ALL: [WebhookSecurityMode; 2] =
+        [WebhookSecurityMode::SignOnly, WebhookSecurityMode::Encrypted];
+
+    /// The serde spelling, also sent as the `X-Chalk-Security-Mode` header.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SignOnly => "sign_only",
+            Self::Encrypted => "encrypted",
+        }
+    }
+
+    /// Whether deliveries in this mode carry an `X-Chalk-Signature` header.
+    /// Encrypted bodies are authenticated by the AES-GCM tag instead.
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Self::SignOnly)
+    }
 }
 
 /// Where the webhook endpoint configuration originated.
@@ -26,6 +57,31 @@ pub enum WebhookSource {
     Toml,
     Database,
     Marketplace,
+}
+
+impl WebhookSource {
+    pub const ALL: [WebhookSource; 3] = [
+        WebhookSource::Toml,
+        WebhookSource::Database,
+        WebhookSource::Marketplace,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Toml => "toml",
+            Self::Database => "database",
+            Self::Marketplace => "marketplace",
+        }
+    }
+
+    /// Whether the admin console may edit, delete, or re-key an endpoint
+    /// from this source. TOML endpoints belong to `chalk.toml` and
+    /// marketplace endpoints to the marketplace that provisioned them (it
+    /// holds the partner's secret), so only console-created ones are
+    /// console-managed. Every handler and template asks this one question.
+    pub fn is_ui_managed(&self) -> bool {
+        matches!(self, Self::Database)
+    }
 }
 
 /// OneRoster entity types that can trigger webhook events.
@@ -39,6 +95,37 @@ pub enum EntityType {
     Class,
     Enrollment,
     Demographics,
+}
+
+impl EntityType {
+    pub const ALL: [EntityType; 7] = [
+        EntityType::Org,
+        EntityType::AcademicSession,
+        EntityType::User,
+        EntityType::Course,
+        EntityType::Class,
+        EntityType::Enrollment,
+        EntityType::Demographics,
+    ];
+
+    /// The serde spelling used in TOML, forms, and payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Org => "org",
+            Self::AcademicSession => "academic_session",
+            Self::User => "user",
+            Self::Course => "course",
+            Self::Class => "class",
+            Self::Enrollment => "enrollment",
+            Self::Demographics => "demographics",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`]; `None` for anything else, so a typo is
+    /// reported rather than silently widening a filter.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
 }
 
 /// The action that occurred on an entity.
@@ -130,6 +217,11 @@ pub struct EncryptedPayload {
 }
 
 /// Delivery status for a webhook event.
+///
+/// `Pending` is the outbox row written *before* the first send; `Retrying`
+/// is a delivery waiting for its next attempt; `Delivered` and `Failed` are
+/// terminal and never change again (the repository refuses to overwrite
+/// them, so a slow concurrent worker cannot undo a recorded outcome).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
@@ -137,6 +229,50 @@ pub enum DeliveryStatus {
     Delivered,
     Failed,
     Retrying,
+}
+
+impl DeliveryStatus {
+    pub const ALL: [DeliveryStatus; 4] = [
+        DeliveryStatus::Pending,
+        DeliveryStatus::Delivered,
+        DeliveryStatus::Failed,
+        DeliveryStatus::Retrying,
+    ];
+
+    /// The serde / database spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+            Self::Retrying => "retrying",
+        }
+    }
+
+    /// No further attempt will be made.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Delivered | Self::Failed)
+    }
+
+    /// The legal status changes. Every move starts from a non-terminal
+    /// status; `Pending` is only ever a starting point.
+    pub fn can_transition_to(&self, to: &DeliveryStatus) -> bool {
+        !self.is_terminal() && *to != Self::Pending
+    }
+}
+
+/// What to write when an attempt (or a decision not to attempt) concludes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeliveryOutcome {
+    pub status: DeliveryStatus,
+    pub http_status: Option<i32>,
+    pub response_body: Option<String>,
+    /// When the next attempt is due; `None` for a terminal status.
+    pub next_retry_at: Option<DateTime<Utc>>,
+    /// Whether an HTTP request was actually sent. A delivery failed because
+    /// its endpoint is gone or disabled made no attempt and must not count
+    /// one.
+    pub attempted: bool,
 }
 
 /// A record of a webhook delivery attempt.
@@ -151,6 +287,11 @@ pub struct WebhookDelivery {
     pub response_body: Option<String>,
     pub attempt_count: i32,
     pub next_retry_at: Option<DateTime<Utc>>,
+    /// The event JSON exactly as first sent (before signing or encryption),
+    /// so a retry redelivers the event itself. `None` only for rows written
+    /// before payloads were stored; those cannot be redelivered.
+    #[serde(default)]
+    pub payload: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -403,6 +544,7 @@ mod tests {
             response_body: None,
             attempt_count: 0,
             next_retry_at: None,
+            payload: Some("{}".into()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
