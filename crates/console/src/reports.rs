@@ -166,12 +166,27 @@ const WARRANTY_NOTES: &[&str] = &[
 /// boundary device gets counted twice. Testable without a database or a
 /// rendered page.
 fn bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBand> {
+    bands_over(cumulative, AUE_BOUNDS)
+}
+
+/// The inventory query keys that bound one band, `[from, before)`.
+type BandKeys = (&'static str, &'static str);
+const AUE_BOUNDS: BandKeys = ("aue_from", "aue_before");
+const WARRANTY_BOUNDS: BandKeys = ("warranty_from", "warranty_before");
+
+/// The bands over one date column. Each band's link carries both edges: the
+/// previous boundary as its lower bound and its own as the upper, so it opens
+/// exactly the devices its count covers. Linking the upper edge alone opened
+/// every device expiring before it — "within 24 months: 30" opened 80.
+fn bands_over(cumulative: &[(NaiveDate, i64)], (from_key, before_key): BandKeys) -> Vec<AueBand> {
     let mut bands = Vec::new();
     let mut previous = 0i64;
+    let mut lower = String::new();
     for (i, (months, label, note)) in BAND_MONTHS.iter().enumerate() {
         let Some((boundary, running)) = cumulative.get(i) else {
             break;
         };
+        let upper = boundary.to_string();
         bands.push(AueBand {
             label: (*label).to_string(),
             note: (*note).to_string(),
@@ -180,10 +195,11 @@ fn bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBand> {
             // later total smaller. A negative band would be nonsense on a page
             // someone reads to a superintendent.
             count: (running - previous).max(0),
-            href: href(&[("aue_before", &boundary.to_string())]),
+            href: href(&[(before_key, &upper), (from_key, &lower)]),
             overdue: *months == 0,
         });
         previous = *running;
+        lower = upper;
     }
     bands
 }
@@ -191,9 +207,8 @@ fn bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBand> {
 /// The warranty runway: the same bands over `warranty_expires`, linking to
 /// the warranty filter and explained in warranty words.
 fn warranty_bands_from_cumulative(cumulative: &[(NaiveDate, i64)]) -> Vec<AueBand> {
-    let mut bands = bands_from_cumulative(cumulative);
+    let mut bands = bands_over(cumulative, WARRANTY_BOUNDS);
     for (band, note) in bands.iter_mut().zip(WARRANTY_NOTES) {
-        band.href = band.href.replace("aue_before", "warranty_before");
         band.note = (*note).to_string();
     }
     bands
@@ -356,7 +371,8 @@ pub async fn reports_page(
             aue_bands,
             warranty_bands,
             aue_unknown,
-            aue_unknown_href: href(&[]),
+            // Exactly the devices with no AUE date, not the whole fleet.
+            aue_unknown_href: href(&[("aue", "unknown")]),
             schools,
             statuses: statuses
                 .iter()

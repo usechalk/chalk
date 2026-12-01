@@ -451,6 +451,21 @@ async fn console_account(
 }
 
 async fn ticket_at(f: &Fx, id: &str, requester: &str, school: &str) {
+    use chalk_core::db::repository::OrgRepository;
+    f.repo
+        .upsert_org(&chalk_core::models::org::Org {
+            sourced_id: school.into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            name: format!("School {school}"),
+            org_type: chalk_core::models::common::OrgType::School,
+            identifier: None,
+            parent: None,
+            children: vec![],
+        })
+        .await
+        .unwrap();
     let mut t = Ticket::new(id, "Broken thing");
     t.requester_user_sourced_id = Some(requester.into());
     t.school_org_sourced_id = Some(school.into());

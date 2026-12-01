@@ -548,6 +548,16 @@ pub struct AssetFilter {
     /// Only devices whose `warranty_expires` is strictly before this date —
     /// the warranty runway report's counting filter (GP-3).
     pub warranty_before: Option<NaiveDate>,
+    /// Only devices whose `aue_date` is on or after this date. With
+    /// `aue_before` it is one runway band, `[from, before)`, so a band's link
+    /// opens exactly the devices the band counted rather than everything
+    /// expiring before its upper edge.
+    pub aue_from: Option<NaiveDate>,
+    /// The same lower bound over `warranty_expires`.
+    pub warranty_from: Option<NaiveDate>,
+    /// Only devices with no `aue_date` recorded: the reports page's "No
+    /// expiry recorded" row.
+    pub aue_unknown: bool,
     /// Case-insensitive substring over asset tag, serial, annotated user and
     /// annotated asset id.
     pub search: Option<String>,

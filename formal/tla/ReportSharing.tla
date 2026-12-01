@@ -31,14 +31,18 @@
 (*                                                                         *)
 (* History: the dashboard's "Warranty ends within 90 days" card counted   *)
 (* every device whose warranty ended before today + 90, so warranties     *)
-(* that lapsed years ago kept it in alarm forever (WarrantyCardIsUpcoming).*)
+(* that lapsed years ago kept it in alarm forever (WarrantyCardIsUpcoming);*)
+(* each runway band linked only its upper edge, so "within 24 months: 30" *)
+(* opened 80 devices and "no expiry recorded" opened the whole fleet      *)
+(* (BandLinksOpenWhatTheyCount: the links now carry aue_from / aue=unknown);*)
+(* the share form rendered for principals it would not mint for.          *)
 (***************************************************************************)
 \* @covers crates/core/src/models/report.rs
 \* @covers crates/core/src/models/saved_view.rs
 \* @covers crates/console/src/report_builder.rs
 \* @covers crates/console/src/reports.rs
 \* @covers crates/console/src/dashboard.rs
-EXTENDS Integers, FiniteSets
+EXTENDS Integers, FiniteSets, Sequences
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------
 \* ReportDimension::ALL and the whitelisted column each groups on.
@@ -54,6 +58,10 @@ MayManageShares  == [build_district |-> TRUE, build_site |-> FALSE,
                      view_district |-> FALSE, view_site |-> FALSE]
 \* dashboard::WARRANTY_SOON_DAYS.
 WarrantySoonDays == 90
+\* reports::BAND_MONTHS: the runway boundaries, in months from today. A
+\* band counts cumulative(i) - cumulative(i-1); its link is the range
+\* [boundary(i-1), boundary(i)) (aue_from, aue_before).
+BandMonths == <<0, 12, 24, 36>>
 \* SavedView's wire shape: the query string travels as-is beside its name.
 SavedViewJsonKeys == {"id", "name", "queryString", "createdAt"}
 
@@ -63,6 +71,9 @@ Devices  == {"d1", "d2", "d3"}
 School   == [d1 |-> "A", d2 |-> "B", d3 |-> "none"]
 Status   == [d1 |-> "active", d2 |-> "repair", d3 |-> "repair"]
 Warranty == [d1 |-> -400, d2 |-> 30, d3 |-> 120]
+\* AUE in months from today; d3 has none recorded.
+AueMonths == [d1 |-> -6, d2 |-> 18]
+Dated == DOMAIN AueMonths
 SchoolName == [A |-> "Alpha High", B |-> "Beta Middle", none |-> "No school"]
 \* The dimensions and filters the model's reports use.
 ModelDims    == {"school", "status"}
@@ -228,6 +239,22 @@ WidgetsAddUp ==
             RECURSIVE Sum(_)
             Sum(S) == IF S = {} THEN 0 ELSE LET x == CHOOSE x \in S : TRUE IN x.count + Sum(S \ {x})
         IN Sum(rows) = Cardinality(Matching(r, who))
+
+\* ---- The reports page's runway --------------------------------------------
+Cum(who, i) == Cardinality({d \in Dated \cap Visible(who) : AueMonths[d] < BandMonths[i]})
+BandCount(who, i) == Cum(who, i) - (IF i = 1 THEN 0 ELSE Cum(who, i - 1))
+\* What a band's link opens: the inventory's own range filter.
+Opened(who, i) == {d \in Dated \cap Visible(who) :
+                     /\ AueMonths[d] < BandMonths[i]
+                     /\ (i = 1 \/ AueMonths[d] >= BandMonths[i - 1])}
+
+\* Every band's link opens exactly the devices its count covers, and the
+\* "no expiry recorded" link (aue=unknown) exactly the undated ones.
+BandLinksOpenWhatTheyCount ==
+    \A who \in Principals \cup {District} :
+        /\ \A i \in 1..Len(BandMonths) : Cardinality(Opened(who, i)) = BandCount(who, i)
+        /\ Cardinality(Visible(who) \ Dated) =
+               Cardinality(Visible(who)) - Cardinality(Dated \cap Visible(who))
 
 \* The warranty card counts warranties that end within the window, not ones
 \* that already ended.

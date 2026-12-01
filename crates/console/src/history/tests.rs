@@ -796,3 +796,86 @@ fn a_scoped_history_stays_inside_the_grant() {
     assert!(scope_history_query(&district, &mut q));
     assert_eq!(q.school, "", "the district is not narrowed");
 }
+
+// ---------------------------------------------------------------------------
+// Desk notices
+// ---------------------------------------------------------------------------
+
+/// Every notice code a desk handler redirects to the device page with,
+/// read from the handlers' own source rather than from a list someone has
+/// to remember to extend: each `back(&id, "...")`, each `notice = "..."`,
+/// each `Err("...")` a parser hands to `back`, and the shared
+/// `WRONG_STATUS`.
+fn desk_notice_codes() -> std::collections::BTreeSet<String> {
+    let sources = [include_str!("../fees.rs"), include_str!("../custody.rs")];
+    let mut codes = std::collections::BTreeSet::new();
+    for src in sources {
+        for marker in ["back(&id, \"", "notice = \"", "Err(\""] {
+            for (at, _) in src.match_indices(marker) {
+                let rest = &src[at + marker.len()..];
+                if let Some(end) = rest.find('"') {
+                    let code = &rest[..end];
+                    if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    {
+                        codes.insert(code.to_string());
+                    }
+                }
+            }
+        }
+    }
+    codes.insert(crate::fees::WRONG_STATUS.to_string());
+    codes
+}
+
+/// Regression: `marked_lost`, `marked_lost_fee`, `marked_found` and
+/// `wrong_status` were redirected with but had no message, so the desk's
+/// answer to "Mark lost" was a page that said nothing.
+#[test]
+fn every_desk_notice_has_a_message() {
+    let codes = desk_notice_codes();
+    for expected in [
+        "marked_lost",
+        "marked_lost_fee",
+        "marked_found",
+        "wrong_status",
+    ] {
+        assert!(
+            codes.contains(expected),
+            "the scan missed {expected}: {codes:?}"
+        );
+    }
+    for code in &codes {
+        let q = DeviceNoticeQuery {
+            notice: code.clone(),
+        };
+        assert!(
+            !q.message(AssetStatus::Active).is_empty(),
+            "notice `{code}` is redirected with but renders nothing"
+        );
+    }
+    let junk = DeviceNoticeQuery {
+        notice: "<script>".into(),
+    };
+    assert!(
+        junk.message(AssetStatus::Active).is_empty(),
+        "unknown codes render nothing"
+    );
+}
+
+/// Regression: "Repair closed — the device is Active again" was shown even
+/// when the device had been retired or marked lost while in repair, which
+/// the close leaves exactly as it is.
+#[test]
+fn closing_a_repair_says_what_the_device_is_now() {
+    let closed = DeviceNoticeQuery {
+        notice: "repair_closed".into(),
+    };
+    assert!(closed.message(AssetStatus::Active).contains("Active again"));
+    let lost = closed.message(AssetStatus::Lost);
+    assert!(!lost.contains("Active again"), "{lost}");
+    assert!(lost.contains("Lost"), "{lost}");
+    let fee = DeviceNoticeQuery {
+        notice: "repair_closed_fee".into(),
+    };
+    assert!(fee.message(AssetStatus::Retired).contains("Retired"));
+}

@@ -550,11 +550,16 @@ impl AppState {
 /// Lowercase label for the configured SIS provider, used for both display
 /// and `sync_runs.provider` querying. Returns `"none"` when the tenant has
 /// not chosen a provider (the 1.4+ default — see CHANGELOG breaking change).
+///
+/// The provider's wire name, the label the CLI sync and `chalk status` write
+/// and query. It used to be the lowercased Debug name ("infinitecampus",
+/// "onerostercsv"), so a console run and a CLI run of the same provider were
+/// filed under two labels and the dashboard missed one of them.
 fn sis_provider_label(cfg: &ChalkConfig) -> String {
     cfg.sis
         .provider
         .as_ref()
-        .map(|p| format!("{p:?}").to_lowercase())
+        .map(|p| p.wire_name().to_string())
         .unwrap_or_else(|| "none".to_string())
 }
 
@@ -1913,10 +1918,7 @@ pub async fn run_admin_console_sync(
     };
     use chalk_core::error::ChalkError;
     use chalk_core::models::sync::SyncStatus;
-    use chalk_core::webhooks::{
-        delivery::{load_all_endpoints, WebhookDeliveryEngine},
-        models::{ChangeAction, EntityChange, EntityType, SyncChangeset},
-    };
+    use chalk_core::webhooks::delivery::{load_all_endpoints, WebhookDeliveryEngine};
 
     // The run row comes first, so EVERY failure, including one before the
     // connector exists, lands on a row that reaches a terminal status. A
@@ -2006,33 +2008,7 @@ pub async fn run_admin_console_sync(
         }
     };
 
-    let mut changes: Vec<EntityChange> =
-        Vec::with_capacity(payload.users.len() + payload.classes.len() + payload.enrollments.len());
-    let entity = |t: EntityType, id: &str, json: serde_json::Value| EntityChange {
-        entity_type: t,
-        action: ChangeAction::Updated,
-        sourced_id: id.to_string(),
-        entity: json,
-    };
-    for u in &payload.users {
-        let json =
-            serde_json::to_value(u).map_err(|e| ChalkError::Serialization(format!("user: {e}")))?;
-        changes.push(entity(EntityType::User, &u.sourced_id, json));
-    }
-    for c in &payload.classes {
-        let json = serde_json::to_value(c)
-            .map_err(|e| ChalkError::Serialization(format!("class: {e}")))?;
-        changes.push(entity(EntityType::Class, &c.sourced_id, json));
-    }
-    for e in &payload.enrollments {
-        let json = serde_json::to_value(e)
-            .map_err(|err| ChalkError::Serialization(format!("enrollment: {err}")))?;
-        changes.push(entity(EntityType::Enrollment, &e.sourced_id, json));
-    }
-    let changeset = SyncChangeset {
-        changes,
-        sync_run_id: sync_run.id,
-    };
+    let changeset = full_sync_changeset(&payload, sync_run.id)?;
 
     let delivery = WebhookDeliveryEngine::new();
     if let Err(e) = delivery.deliver_all(&endpoints, &changeset, repo).await {
@@ -2041,6 +2017,42 @@ pub async fn run_admin_console_sync(
         tracing::info!(count = endpoints.len(), "Webhooks delivered after sync");
     }
     Ok(())
+}
+
+/// The webhook changeset for a full console sync: every synced row of every
+/// entity type, in the engine's dependency order, as `Updated` (a full sync
+/// has no per-row diff, so that is the conservative reading). The same seven
+/// types the CLI sync sends; this used to send only users, classes and
+/// enrollments, so subscribers never heard about orgs, terms, courses or
+/// demographics changed from the console.
+fn full_sync_changeset(
+    payload: &chalk_core::connectors::SyncPayload,
+    sync_run_id: i64,
+) -> Result<chalk_core::webhooks::models::SyncChangeset, chalk_core::error::ChalkError> {
+    use chalk_core::webhooks::changeset::ChangesetBuilder;
+    use chalk_core::webhooks::models::{ChangeAction, EntityType};
+    let mut builder = ChangesetBuilder::new(sync_run_id);
+    macro_rules! each {
+        ($entity:expr, $rows:expr) => {
+            for row in &$rows {
+                builder.add_change($entity, ChangeAction::Updated, &row.sourced_id, row)?;
+            }
+        };
+    }
+    for entity in chalk_core::sync::PERSIST_ORDER {
+        match entity {
+            EntityType::Org => each!(EntityType::Org, payload.orgs),
+            EntityType::AcademicSession => {
+                each!(EntityType::AcademicSession, payload.academic_sessions)
+            }
+            EntityType::User => each!(EntityType::User, payload.users),
+            EntityType::Course => each!(EntityType::Course, payload.courses),
+            EntityType::Class => each!(EntityType::Class, payload.classes),
+            EntityType::Enrollment => each!(EntityType::Enrollment, payload.enrollments),
+            EntityType::Demographics => each!(EntityType::Demographics, payload.demographics),
+        }
+    }
+    Ok(builder.build())
 }
 
 /// Drive a Google Workspace sync end-to-end against the given tenant
@@ -6577,6 +6589,159 @@ pub(crate) mod tests {
             let html = get_body(res).await;
             assert!(html.contains("already running"), "{uri}: {html}");
         }
+    }
+
+    /// Regression: console runs were filed under the lowercased Debug name
+    /// ("infinitecampus") while the CLI and `chalk status` use the wire name
+    /// ("infinite_campus"), so the dashboard missed one or the other.
+    #[test]
+    fn console_sync_runs_are_filed_under_the_wire_name() {
+        let mut config = default_config();
+        for provider in chalk_core::config::SisProvider::ALL {
+            let wire = provider.wire_name();
+            config.sis.provider = Some(provider);
+            assert_eq!(sis_provider_label(&config), wire);
+        }
+        config.sis.provider = None;
+        assert_eq!(sis_provider_label(&config), "none");
+    }
+
+    /// Regression: the console's full-sync webhook carried only users,
+    /// classes and enrollments; the CLI sync sends all seven types. Every
+    /// type is sent now, in the engine's dependency order.
+    #[test]
+    fn a_console_sync_webhook_carries_every_entity_type() {
+        use chalk_core::models::academic_session::AcademicSession;
+        use chalk_core::models::class::Class;
+        use chalk_core::models::common::{ClassType, EnrollmentRole, OrgType, SessionType, Status};
+        use chalk_core::models::course::Course;
+        use chalk_core::models::demographics::Demographics;
+        use chalk_core::models::enrollment::Enrollment;
+        use chalk_core::models::org::Org;
+        use chalk_core::webhooks::models::EntityType;
+        let empty = chalk_core::connectors::SyncPayload::default();
+        assert!(full_sync_changeset(&empty, 7).unwrap().changes.is_empty());
+
+        let at = chrono::Utc::now();
+        let day = chrono::NaiveDate::from_ymd_opt(2025, 8, 15).unwrap();
+        let payload = chalk_core::connectors::SyncPayload {
+            orgs: vec![Org {
+                sourced_id: "org-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                name: "District".into(),
+                org_type: OrgType::District,
+                identifier: None,
+                parent: None,
+                children: vec![],
+            }],
+            academic_sessions: vec![AcademicSession {
+                sourced_id: "term-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                title: "Fall".into(),
+                start_date: day,
+                end_date: day,
+                session_type: SessionType::Term,
+                parent: None,
+                school_year: "2025".into(),
+                children: vec![],
+            }],
+            users: vec![chalk_core::models::user::User {
+                sourced_id: "user-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                username: "u1".into(),
+                user_ids: vec![],
+                enabled_user: true,
+                given_name: "A".into(),
+                family_name: "B".into(),
+                middle_name: None,
+                role: RoleType::Student,
+                identifier: None,
+                email: None,
+                sms: None,
+                phone: None,
+                agents: vec![],
+                orgs: vec!["org-1".into()],
+                grades: vec![],
+            }],
+            courses: vec![Course {
+                sourced_id: "course-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                title: "Algebra".into(),
+                school_year: None,
+                course_code: None,
+                grades: vec![],
+                subjects: vec![],
+                org: "org-1".into(),
+            }],
+            classes: vec![Class {
+                sourced_id: "class-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                title: "Algebra P1".into(),
+                class_code: None,
+                class_type: ClassType::Scheduled,
+                location: None,
+                grades: vec![],
+                subjects: vec![],
+                course: "course-1".into(),
+                school: "org-1".into(),
+                terms: vec!["term-1".into()],
+                periods: vec![],
+            }],
+            enrollments: vec![Enrollment {
+                sourced_id: "enr-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                user: "user-1".into(),
+                class: "class-1".into(),
+                school: "org-1".into(),
+                role: EnrollmentRole::Student,
+                primary: None,
+                begin_date: None,
+                end_date: None,
+            }],
+            demographics: vec![Demographics {
+                sourced_id: "user-1".into(),
+                status: Status::Active,
+                date_last_modified: at,
+                metadata: None,
+                birth_date: None,
+                sex: None,
+                american_indian_or_alaska_native: None,
+                asian: None,
+                black_or_african_american: None,
+                native_hawaiian_or_other_pacific_islander: None,
+                white: None,
+                demographic_race_two_or_more_races: None,
+                hispanic_or_latino_ethnicity: None,
+                country_of_birth_code: None,
+                state_of_birth_abbreviation: None,
+                city_of_birth: None,
+                public_school_residence_status: None,
+            }],
+        };
+        let changeset = full_sync_changeset(&payload, 7).unwrap();
+        assert_eq!(changeset.sync_run_id, 7);
+        let kinds: Vec<EntityType> = changeset
+            .changes
+            .iter()
+            .map(|c| c.entity_type.clone())
+            .collect();
+        assert_eq!(
+            kinds,
+            chalk_core::sync::PERSIST_ORDER.to_vec(),
+            "all seven, in order"
+        );
     }
 
     /// A crashed sync's Running row is settled by the watcher.

@@ -212,6 +212,10 @@ pub struct DashboardTemplate {
     /// False on the tokened share: no nav links, no manage forms.
     pub console: bool,
     pub shares: Vec<String>,
+    /// The "Create a share link" form: [`may_manage_shares`] only.
+    pub can_share: bool,
+    /// The "Email the digest now" form: reports.build, as its route requires.
+    pub can_email: bool,
     pub public_base: String,
     pub csrf_token: String,
 }
@@ -249,6 +253,8 @@ pub async fn dashboard_page(
         widgets: data.widgets,
         console: true,
         shares,
+        can_share: state.dashboard_shares.is_some() && may_manage_shares(&principal),
+        can_email: principal.allows(chalk_core::models::permission::Permission::ReportsBuild),
         public_base: state.config.chalk.public_url.clone().unwrap_or_default(),
         csrf_token: csrf.0,
     }

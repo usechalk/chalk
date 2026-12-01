@@ -183,7 +183,10 @@ async fn the_edit_form_carries_its_version() {
     let (status, body) = get(f.state.clone(), "/kb/kb-1").await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body.contains(&format!("name=\"version\" value=\"{}\"", a.updated_at.to_rfc3339())),
+        body.contains(&format!(
+            "name=\"version\" value=\"{}\"",
+            a.updated_at.to_rfc3339()
+        )),
         "{body}"
     );
 }
@@ -224,13 +227,21 @@ async fn a_stale_edit_is_refused_instead_of_overwriting() {
         .await
         .unwrap();
     assert_eq!(res.status(), STALE_EDIT_STATUS, "the stale save is refused");
-    let page = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let page = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let page = String::from_utf8_lossy(&page);
     assert!(page.contains("Someone else saved this article"), "{page}");
-    assert!(page.contains("Second editor"), "what they typed is not thrown away");
+    assert!(
+        page.contains("Second editor"),
+        "what they typed is not thrown away"
+    );
 
     let stored = f.repo.get_kb_article("kb-1").await.unwrap().unwrap();
-    assert_eq!(stored.body, "First editor's fix.", "nothing was overwritten");
+    assert_eq!(
+        stored.body, "First editor's fix.",
+        "nothing was overwritten"
+    );
 
     // A missing version is refused too, never treated as "overwrite".
     let (status, _) = post(f.state.clone(), "/kb/kb-1", "title=Printers&body=Blind.").await;

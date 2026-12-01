@@ -16,7 +16,7 @@
 (* clickers hit rating links concurrently (the requester and a mail       *)
 (* scanner prefetching links). Whether mail can go at all (a mailer, an   *)
 (* absolute public_url and a requester address) is fixed per run. A send  *)
-(* can fail after the survey row exists.                                   *)
+(* can fail after the survey row exists; the row is then withdrawn.      *)
 (*                                                                         *)
 (* Properties: at most one survey row and one survey email per ticket,    *)
 (* however many times or tabs resolve it; the first recorded score never  *)
@@ -50,7 +50,7 @@ CONSTANTS Techs, Clickers, MaxReplies
 VARIABLES
     canMail,        \* mailer + absolute public_url + an address, fixed per run
     status,         \* "open" | "resolved"
-    tpc,            \* per technician: "idle" | "surveying" (resolve done, survey step next)
+    tpc,            \* per technician: "idle" | "surveying" (resolve done) | "sending" (row made)
     surveyRows,     \* rows in csat_responses for the ticket
     surveyMails,    \* survey emails handed to the transport
     score,          \* 0 = unanswered
@@ -65,7 +65,7 @@ Scale == CsatMin..CsatMax
 TypeOK ==
     /\ canMail \in BOOLEAN
     /\ status \in {"open", "resolved"}
-    /\ tpc \in [Techs -> {"idle", "surveying"}]
+    /\ tpc \in [Techs -> {"idle", "surveying", "sending"}]
     /\ surveyRows \in 0..2 /\ surveyMails \in 0..2
     /\ score \in {0} \cup Scale
     /\ cpc \in [Clickers -> {"idle", "clicked", "done"}]
@@ -93,15 +93,26 @@ Resolve(x) ==
 
 \* send_survey_on_resolve: nothing without mail; otherwise create_csat is
 \* INSERT OR IGNORE / ON CONFLICT (ticket_id) DO NOTHING, and only the
-\* request whose insert landed sends. The send may fail; the row stays.
+\* request whose insert landed goes on to send.
 Survey(x) ==
     /\ tpc[x] = "surveying"
-    /\ tpc' = [tpc EXCEPT ![x] = "idle"]
     /\ IF canMail /\ surveyRows = 0
        THEN /\ surveyRows' = 1
-            /\ \/ surveyMails' = surveyMails + 1
-               \/ UNCHANGED surveyMails       \* the transport failed
-       ELSE UNCHANGED <<surveyRows, surveyMails>>
+            /\ tpc' = [tpc EXCEPT ![x] = "sending"]
+       ELSE /\ tpc' = [tpc EXCEPT ![x] = "idle"]
+            /\ UNCHANGED surveyRows
+    /\ UNCHANGED <<canMail, status, surveyMails, score, cpc, cscore, publicReplies,
+                   replyMails, internalMailed>>
+
+\* The transport takes the email, or refuses it and the row is withdrawn
+\* (withdraw_csat), so the next resolve asks again. (The row used to stay:
+\* counted as sent, blocking every later attempt, its links in nobody's
+\* inbox.)
+Send(x) ==
+    /\ tpc[x] = "sending"
+    /\ tpc' = [tpc EXCEPT ![x] = "idle"]
+    /\ \/ surveyMails' = surveyMails + 1 /\ UNCHANGED surveyRows
+       \/ surveyRows' = 0 /\ UNCHANGED surveyMails     \* refused; withdrawn
     /\ UNCHANGED <<canMail, status, score, cpc, cscore, publicReplies, replyMails,
                    internalMailed>>
 
@@ -126,9 +137,9 @@ InternalNote ==
 
 \* GET /csat/{token}/{score}: valid_score first, then one UPDATE ... WHERE
 \* responded_at IS NULL; a loser reads the row back and is told it was
-\* already recorded.
+\* already recorded. Only a delivered email puts a token in anyone's hands.
 Click(c, s) ==
-    /\ cpc[c] = "idle" /\ surveyRows = 1
+    /\ cpc[c] = "idle" /\ surveyMails = 1
     /\ cpc' = [cpc EXCEPT ![c] = "clicked"] /\ cscore' = [cscore EXCEPT ![c] = s]
     /\ UNCHANGED <<canMail, status, tpc, surveyRows, surveyMails, score, publicReplies,
                    replyMails, internalMailed>>
@@ -141,20 +152,24 @@ Record(c) ==
                    replyMails, internalMailed>>
 
 Next ==
-    \/ \E x \in Techs : Resolve(x) \/ Survey(x)
+    \/ \E x \in Techs : Resolve(x) \/ Survey(x) \/ Send(x)
     \/ Reopen \/ PublicReply \/ InternalNote
     \/ \E c \in Clickers : Record(c) \/ \E s \in Scale \cup {0, CsatMax + 1} : Click(c, s)
 
-Spec == Init /\ [][Next]_vars /\ \A x \in Techs : WF_vars(Survey(x))
+Spec == Init /\ [][Next]_vars /\ \A x \in Techs : WF_vars(Survey(x)) /\ WF_vars(Send(x))
 
 \* ---- Properties -----------------------------------------------------------
 OneSurveyPerTicket == surveyRows <= 1 /\ surveyMails <= surveyRows
+\* Outside a send in flight, a survey row exists exactly when its email went:
+\* nothing is counted as sent that nobody received, and nothing received
+\* lacks its row.
+RowMeansSent == (\A x \in Techs : tpc[x] # "sending") => surveyRows = surveyMails
 NoMailWithoutMail  == ~canMail => surveyMails = 0 /\ replyMails = 0
 ScoreOnScale       == score = 0 \/ score \in Scale
 InternalNeverMailed == ~internalMailed
 RepliesNotified    == canMail => replyMails = publicReplies
 FirstScoreWins     == [][score # 0 => score' = score]_vars
-SurveyStepFinishes == \A x \in Techs : tpc[x] = "surveying" ~> tpc[x] = "idle"
+SurveyStepFinishes == \A x \in Techs : tpc[x] # "idle" ~> tpc[x] = "idle"
 
 \* Outbound subjects are "[#N] ..." and ticket_number_in_subject reads N
 \* back, for every number a ticket can have (abstracted to a few).

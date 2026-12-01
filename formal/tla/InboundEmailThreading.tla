@@ -27,8 +27,9 @@
 (* become tickets; a reply whose parent is already stored (as the ticket  *)
 (* or as an earlier reply) is never split into a new ticket; replies land *)
 (* on tickets; ticket numbers are unique; a roster user is never          *)
-(* attributed from a spoofed From; with the endpoint enabled every        *)
-(* message is eventually acknowledged.                                     *)
+(* attributed from a spoofed From; a message's attachments sit on the     *)
+(* row it became (the ticket, or the reply's comment); with the endpoint  *)
+(* enabled every message is eventually acknowledged.                       *)
 (***************************************************************************)
 \* @covers crates/console/src/inbound.rs
 \* @covers crates/core/src/inbound_email.rs
@@ -55,6 +56,8 @@ ASSUME Msgs = {"m1", "m2", "m3", "m4"}
 \* The mail itself: who answers whom, and which one is an out-of-office.
 Parent    == [m1 |-> "none", m2 |-> "m1", m3 |-> "m2", m4 |-> "none"]
 Automatic == {"m4"}
+\* Messages that arrive with a photo: a first message and a reply.
+WithAttachments == {"m1", "m2"}
 
 AckOutcomes == {o \in DOMAIN OutcomeStatus : OutcomeStatus[o] \in 200..299}
 
@@ -66,10 +69,12 @@ VARIABLES
     acked,                      \* the provider got a 2xx for it
     wpc, wmsg, wdec, wsaw,      \* per worker: step, message, decision, parent-was-stored
     strangerIn,                 \* a POST without the secret got past the door
-    failures
+    failures,
+    filedTo                     \* per message: where its attachments were filed:
+                                \* "none", "ticket" (comment_id NULL) or "comment"
 
 vars == <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, acked, wpc, wmsg, wdec, wsaw,
-          strangerIn, failures>>
+          strangerIn, failures, filedTo>>
 
 Raisers == Msgs \cup {"portal"}
 
@@ -93,6 +98,7 @@ TypeOK ==
     /\ wsaw \in [Workers -> BOOLEAN]
     /\ strangerIn \in BOOLEAN
     /\ failures \in 0..MaxFailures
+    /\ filedTo \in [Msgs -> {"none", "ticket", "comment"}]
 
 Init ==
     /\ cfgProvider \in BOOLEAN /\ cfgSecret \in {"unset", "", "s"}
@@ -103,6 +109,7 @@ Init ==
     /\ wdec = [w \in Workers |-> "none"] /\ wsaw = [w \in Workers |-> FALSE]
     /\ strangerIn = FALSE
     /\ failures = 0
+    /\ filedTo = [m \in Msgs |-> "none"]
 
 InFlight(m) == \E w \in Workers : wmsg[w] = m
 
@@ -117,7 +124,7 @@ StrangerPost ==
     /\ Door("")
     /\ strangerIn' = TRUE
     /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, acked, wpc, wmsg,
-                   wdec, wsaw, failures>>
+                   wdec, wsaw, failures, filedTo>>
 
 \* The provider delivers (or redelivers) a message it has not had a 2xx
 \* for. Through the door, ingest drops auto-replies and answers a message
@@ -130,7 +137,8 @@ Deliver(w, m) ==
             /\ UNCHANGED <<wpc, wmsg, wdec, wsaw>>
        ELSE /\ wpc' = [wpc EXCEPT ![w] = "checked"] /\ wmsg' = [wmsg EXCEPT ![w] = m]
             /\ UNCHANGED <<acked, wdec, wsaw>>
-    /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, strangerIn, failures>>
+    /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, strangerIn, failures,
+                   filedTo>>
 
 \* find_thread: the direct parent is looked up as the mail that raised a
 \* ticket *and* as an earlier mailed reply on one.
@@ -145,7 +153,7 @@ FindThread(w) ==
          /\ wsaw' = [wsaw EXCEPT ![w] = ParentStored(m)]
     /\ wpc' = [wpc EXCEPT ![w] = "decided"]
     /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, acked, wmsg,
-                   strangerIn, failures>>
+                   strangerIn, failures, filedTo>>
 
 \* create_ticket allocates the number inside the insert transaction.
 Write(w) ==
@@ -160,6 +168,12 @@ Write(w) ==
                  /\ UNCHANGED <<numOf, nextNum>>
          /\ acked' = [acked EXCEPT ![m] = (IF wdec[w] = "raise" THEN "raised" ELSE "replied")
                                             \in AckOutcomes]
+         \* store_attachments: Raised files them on the ticket, Replied(ticket,
+         \* comment) on the comment the reply became. (Replies' files used to
+         \* be filed with no comment, detached from their message.)
+         /\ filedTo' = [filedTo EXCEPT ![m] =
+                          IF m \notin WithAttachments THEN "none"
+                          ELSE IF wdec[w] = "raise" THEN "ticket" ELSE "comment"]
     /\ Finish(w)
     /\ UNCHANGED <<cfgProvider, cfgSecret, strangerIn, failures>>
 
@@ -169,14 +183,15 @@ WriteFails(w) ==
     /\ "write_failed" \notin AckOutcomes
     /\ failures' = failures + 1
     /\ Finish(w)
-    /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, acked, strangerIn>>
+    /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, numOf, nextNum, acked, strangerIn,
+                   filedTo>>
 
 \* A teacher raises a ticket in the portal at the same time.
 PortalRaise ==
     /\ numOf["portal"] = 0
     /\ numOf' = [numOf EXCEPT !["portal"] = nextNum] /\ nextNum' = nextNum + 1
     /\ UNCHANGED <<cfgProvider, cfgSecret, stored, root, acked, wpc, wmsg, wdec, wsaw,
-                   strangerIn, failures>>
+                   strangerIn, failures, filedTo>>
 
 \* Nothing left to do: every message answered, or the door is shut.
 Done ==
@@ -225,6 +240,10 @@ NoSpoofedAttribution == \A sc \in AuthScenarios : Attributed(sc) => sc.from = sc
 GenuineSendersAttributed ==
     \A sc \in AuthScenarios :
         sc.from = sc.controls /\ (sc.env = sc.from \/ sc.sig) => Attributed(sc)
+
+\* A message's attachments sit on the row the message became.
+AttachmentsFollowTheirMessage ==
+    \A m \in Msgs : filedTo[m] # "none" => filedTo[m] = stored[m]
 
 EventuallyAcked == Enabled => \A m \in Msgs : <>acked[m]
 =============================================================================

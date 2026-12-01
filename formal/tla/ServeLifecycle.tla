@@ -17,7 +17,8 @@
 (* container runtime sends a stop signal at any moment, startup included   *)
 (* (`chalk` is PID 1 in the image, where a signal with no handler is       *)
 (* IGNORED; elsewhere it kills); any background worker can panic at any    *)
-(* point; any startup step that touches the outside world can fail.        *)
+(* point; any startup step that touches the outside world can fail; an    *)
+(* admin changes SSO partners while requests rebuild the IdP routes.       *)
 (*                                                                         *)
 (* Abstractions: startup is the sequence StartupSteps; requests are model  *)
 (* values; a worker is off, running or crashed (panicked or returned). The *)
@@ -33,7 +34,8 @@
 (* one; startup ends serving or exiting; every stop signal ends the        *)
 (* process (it used to be lost on PID 1 when it came before the handler    *)
 (* was installed, after bind); every request is answered; and a crashed    *)
-(* worker comes back while serving (they used to die silently, forever).   *)
+(* worker comes back while serving (they used to die silently, forever);   *)
+(* and an SSO partner change reaches the IdP's routes without a restart.   *)
 (***************************************************************************)
 \* @covers crates/cli/src/main.rs
 \* @covers crates/cli/src/commands/serve.rs
@@ -59,8 +61,12 @@ StopSignals == {"SIGINT", "SIGTERM"}
 ConfigFreeCommands == {"init", "update", "passwords admin-hash"}
 \* Process exit status by outcome.
 ExitCodes == [ok |-> 0, error |-> 1]
+\* TRUE: a rebuild of the IdP routes notes the partner-change count BEFORE
+\* it reads the partners, so a change landing mid-rebuild leaves the new
+\* routes marked stale instead of being lost.
+ChangeCountReadFirst == TRUE
 
-CONSTANTS Reqs, MaxCrashes
+CONSTANTS Reqs, MaxCrashes, MaxPartnerEdits
 
 N == Len(StartupSteps)
 Pos(s) == CHOOSE i \in 1..N : StartupSteps[i] = s
@@ -76,13 +82,23 @@ VARIABLES
     enabled,     \* BackgroundTasks -> started by this config
     task,        \* BackgroundTasks -> "off" | "running" | "crashed"
     inflight, answered, cut,
-    crashes
+    crashes,
+    partners,    \* version of the SSO partner rows in the database
+    changes,     \* partner changes announced through the invalidator hook
+    editing,     \* a console handler wrote a partner, hook not called yet
+    built,       \* [changes, version] the live IdP routes were built from
+    rb           \* the rebuild in progress: [stage, changes, version]
+
+idpVars == <<partners, changes, editing, built, rb>>
 
 \* Startup step s has completed.
 Done(s) == step > Pos(s)
 
-vars == <<step, phase, exit, handler, pid1, configFound, signal, enabled, task,
-          inflight, answered, cut, crashes>>
+coreVars == <<step, phase, exit, handler, pid1, configFound, signal, enabled, task,
+              inflight, answered, cut, crashes>>
+vars == <<coreVars, idpVars>>
+
+NoRebuild == [stage |-> "idle", changes |-> 0, version |-> 0]
 
 TypeOK ==
     /\ step \in 1..(N + 1)
@@ -94,6 +110,11 @@ TypeOK ==
     /\ task \in [BackgroundTasks -> {"off", "running", "crashed"}]
     /\ inflight \subseteq Reqs /\ answered \subseteq Reqs /\ cut \subseteq Reqs
     /\ crashes \in 0..MaxCrashes
+    /\ partners \in 0..MaxPartnerEdits /\ changes \in 0..MaxPartnerEdits
+    /\ editing \in BOOLEAN
+    /\ built \in [changes : 0..MaxPartnerEdits, version : 0..MaxPartnerEdits]
+    /\ rb \in [stage : {"idle", "noted", "read", "ready"},
+              changes : 0..MaxPartnerEdits, version : 0..MaxPartnerEdits]
 
 Init ==
     /\ step = 1
@@ -107,6 +128,9 @@ Init ==
     /\ task = [t \in BackgroundTasks |-> "off"]
     /\ inflight = {} /\ answered = {} /\ cut = {}
     /\ crashes = 0
+    /\ partners = 0 /\ changes = 0 /\ editing = FALSE
+    /\ built = [changes |-> 0, version |-> 0]
+    /\ rb = NoRebuild
 
 \* The next startup step runs. Without a config file `serve` cannot go on:
 \* resolve_config returns the error that lists where it looked.
@@ -117,7 +141,7 @@ Step ==
        IF s = "resolve_config" /\ "serve" \notin ConfigFreeCommands /\ ~configFound
        THEN /\ phase' = "exited"
             /\ exit' = "error"
-            /\ UNCHANGED <<step, handler, task>>
+            /\ UNCHANGED <<idpVars, step, handler, task>>
        ELSE /\ handler' = (handler \/ s = "install_signals")
             /\ task' = IF s = "spawn_workers"
                        THEN [t \in BackgroundTasks |-> IF enabled[t] THEN "running" ELSE "off"]
@@ -125,7 +149,7 @@ Step ==
             /\ phase' = IF s = "serve" THEN "serving" ELSE phase
             /\ step' = step + 1
             /\ UNCHANGED exit
-    /\ UNCHANGED <<pid1, configFound, signal, enabled, inflight, answered, cut, crashes>>
+    /\ UNCHANGED <<idpVars, pid1, configFound, signal, enabled, inflight, answered, cut, crashes>>
 
 \* A fallible step fails: the error reaches main, which exits non-zero.
 Fail ==
@@ -134,7 +158,7 @@ Fail ==
     /\ StartupSteps[step] \in FallibleSteps
     /\ phase' = "exited"
     /\ exit' = "error"
-    /\ UNCHANGED <<step, handler, pid1, configFound, signal, enabled, task,
+    /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, signal, enabled, task,
                    inflight, answered, cut, crashes>>
 
 \* `docker stop` / systemd / Ctrl-C. Caught once a handler exists; before
@@ -147,22 +171,22 @@ SendSignal ==
     /\ phase # "exited"
     /\ IF handler
        THEN /\ signal' = "caught"
-            /\ UNCHANGED <<phase, exit, inflight, cut>>
+            /\ UNCHANGED <<idpVars, phase, exit, inflight, cut>>
        ELSE IF pid1
        THEN /\ signal' = "ignored"
-            /\ UNCHANGED <<phase, exit, inflight, cut>>
+            /\ UNCHANGED <<idpVars, phase, exit, inflight, cut>>
        ELSE /\ signal' = "fatal"
             /\ phase' = "exited"
             /\ exit' = "killed"
             /\ cut' = cut \cup inflight
             /\ inflight' = {}
-    /\ UNCHANGED <<step, handler, pid1, configFound, enabled, task, answered, crashes>>
+    /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, enabled, task, answered, crashes>>
 
 Arrive(r) ==
     /\ phase = "serving"
     /\ r \notin inflight \cup answered \cup cut
     /\ inflight' = inflight \cup {r}
-    /\ UNCHANGED <<step, phase, exit, handler, pid1, configFound, signal, enabled, task,
+    /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled, task,
                    answered, cut, crashes>>
 
 Answer(r) ==
@@ -170,7 +194,7 @@ Answer(r) ==
     /\ phase \in {"serving", "draining"}
     /\ inflight' = inflight \ {r}
     /\ answered' = answered \cup {r}
-    /\ UNCHANGED <<step, phase, exit, handler, pid1, configFound, signal, enabled, task,
+    /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled, task,
                    cut, crashes>>
 
 \* The graceful-shutdown future resolves: stop accepting, keep answering.
@@ -178,7 +202,7 @@ BeginDrain ==
     /\ phase = "serving"
     /\ signal = "caught"
     /\ phase' = "draining"
-    /\ UNCHANGED <<step, exit, handler, pid1, configFound, signal, enabled, task,
+    /\ UNCHANGED <<idpVars, step, exit, handler, pid1, configFound, signal, enabled, task,
                    inflight, answered, cut, crashes>>
 
 \* axum::serve returns once every connection is done; main returns Ok.
@@ -187,7 +211,7 @@ Exit ==
     /\ inflight = {}
     /\ phase' = "exited"
     /\ exit' = "ok"
-    /\ UNCHANGED <<step, handler, pid1, configFound, signal, enabled, task,
+    /\ UNCHANGED <<idpVars, step, handler, pid1, configFound, signal, enabled, task,
                    inflight, answered, cut, crashes>>
 
 \* A worker panics, or its loop returns.
@@ -197,7 +221,7 @@ Crash(t) ==
     /\ crashes < MaxCrashes
     /\ task' = [task EXCEPT ![t] = "crashed"]
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<step, phase, exit, handler, pid1, configFound, signal, enabled,
+    /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled,
                    inflight, answered, cut>>
 
 \* The supervisor sees the task end and starts it again after a delay.
@@ -206,18 +230,64 @@ Restart(t) ==
     /\ task[t] = "crashed"
     /\ phase # "exited"
     /\ task' = [task EXCEPT ![t] = "running"]
-    /\ UNCHANGED <<step, phase, exit, handler, pid1, configFound, signal, enabled,
+    /\ UNCHANGED <<idpVars, step, phase, exit, handler, pid1, configFound, signal, enabled,
                    inflight, answered, cut, crashes>>
+
+\* ---- SSO partners and the live IdP routes ----------------------------------
+
+\* An admin adds, edits, disables or deletes a partner: the row is written...
+EditPartner ==
+    /\ phase = "serving"
+    /\ ~editing
+    /\ partners < MaxPartnerEdits
+    /\ partners' = partners + 1
+    /\ editing' = TRUE
+    /\ UNCHANGED <<coreVars, changes, built, rb>>
+
+\* ...then the handler calls the SSO invalidator hook.
+Announce ==
+    /\ editing
+    /\ editing' = FALSE
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<coreVars, partners, built, rb>>
+
+\* A request finds the routes built from an older change count and rebuilds
+\* them before it is answered (requests keep arriving: weak fairness). The
+\* count and the partner rows are read in two steps, in either order.
+RebuildBegin ==
+    /\ phase \in {"serving", "draining"}
+    /\ rb.stage = "idle"
+    /\ built.changes # changes
+    /\ rb' = IF ChangeCountReadFirst
+             THEN [stage |-> "noted", changes |-> changes, version |-> 0]
+             ELSE [stage |-> "read", changes |-> 0, version |-> partners]
+    /\ UNCHANGED <<coreVars, partners, changes, editing, built>>
+
+RebuildRead ==
+    /\ rb.stage \in {"noted", "read"}
+    /\ rb' = IF rb.stage = "noted"
+             THEN [rb EXCEPT !.stage = "ready", !.version = partners]
+             ELSE [rb EXCEPT !.stage = "ready", !.changes = changes]
+    /\ UNCHANGED <<coreVars, partners, changes, editing, built>>
+
+RebuildInstall ==
+    /\ rb.stage = "ready"
+    /\ built' = [changes |-> rb.changes, version |-> rb.version]
+    /\ rb' = NoRebuild
+    /\ UNCHANGED <<coreVars, partners, changes, editing>>
 
 Next ==
     \/ Step \/ Fail \/ SendSignal \/ BeginDrain \/ Exit
     \/ \E r \in Reqs : Arrive(r) \/ Answer(r)
     \/ \E t \in BackgroundTasks : Crash(t) \/ Restart(t)
+    \/ EditPartner \/ Announce \/ RebuildBegin \/ RebuildRead \/ RebuildInstall
 
 Fairness ==
     /\ WF_vars(Step) /\ WF_vars(BeginDrain) /\ WF_vars(Exit)
     /\ \A r \in Reqs : WF_vars(Answer(r))
     /\ \A t \in BackgroundTasks : WF_vars(Restart(t))
+    /\ WF_vars(Announce) /\ WF_vars(RebuildBegin) /\ WF_vars(RebuildRead)
+    /\ WF_vars(RebuildInstall)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -243,6 +313,12 @@ StartupResolves == <>(phase \in {"serving", "exited"})
 SignalHonoured == (signal # "none") ~> (phase = "exited")
 
 EveryRequestAnswered == \A r \in Reqs : (r \in inflight) ~> (r \in answered)
+
+\* A partner change reaches SAML, OIDC, Clever and ClassLink without a
+\* restart (they used to keep the boot-time list until one).
+PartnerChangesReachTheIdp ==
+    (phase = "serving" /\ built.version # partners)
+        ~> (built.version = partners \/ phase # "serving")
 
 \* A crashed worker is running again while the server is up.
 WorkersRecover ==

@@ -620,6 +620,10 @@ async fn a_scoped_upload_refuses_other_schools_devices_by_line() {
     );
     assert_eq!(set.summary["updatedCount"], 1, "only their own device");
     assert_eq!(
+        set.created_by, "alpha-tech",
+        "the plan records the person who uploaded it, not a shared label"
+    );
+    assert_eq!(
         repo.get_asset("b").await.unwrap().unwrap().status,
         AssetStatus::Active,
         "and nothing was written"

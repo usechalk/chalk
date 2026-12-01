@@ -34,7 +34,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use chalk_core::models::asset::{
-    Asset, AssetEvent, AssetEventFilter, AssetEventType, AssetSource, MatchState,
+    Asset, AssetEvent, AssetEventFilter, AssetEventType, AssetSource, AssetStatus, MatchState,
 };
 use chalk_core::models::page::PageRequest;
 use serde::Deserialize;
@@ -694,7 +694,12 @@ pub struct DeviceNoticeQuery {
 impl DeviceNoticeQuery {
     /// A closed set of codes rather than reflected text, matching the ticket
     /// page's rule: a crafted link cannot put arbitrary words on the page.
-    fn message(&self) -> String {
+    ///
+    /// `status` is the device's status as the page renders it, so a message
+    /// can say what actually happened: closing a repair returns a device to
+    /// Active only if it was still in repair (the desk's compare-and-set
+    /// leaves a device retired or marked lost meanwhile exactly as it is).
+    fn message(&self, status: AssetStatus) -> String {
         match self.notice.as_str() {
             "checked_out" => "Checked out.".to_string(),
             "checked_in" => "Checked in.".to_string(),
@@ -708,10 +713,11 @@ impl DeviceNoticeQuery {
                 "That signature did not come through — try drawing it again.".to_string()
             }
             "repair_opened" => "Repair opened — the device is marked In repair.".to_string(),
-            "repair_closed" => "Repair closed — the device is Active again.".to_string(),
-            "repair_closed_fee" => {
-                "Repair closed, and the cost was assessed as a fee to the holder.".to_string()
-            }
+            "repair_closed" => format!("Repair closed — {}", after_repair(status)),
+            "repair_closed_fee" => format!(
+                "Repair closed, and the cost was assessed as a fee to the holder — {}",
+                after_repair(status)
+            ),
             "repair_open" => "A repair is already open — close it first.".to_string(),
             "repair_none" => "There is no open repair on this device.".to_string(),
             "part_added" => "Part recorded against the repair.".to_string(),
@@ -725,10 +731,30 @@ impl DeviceNoticeQuery {
                 "Nobody holds this device — name the person the fee is for.".to_string()
             }
             "fee_no_cost" => "The repair closed, but there was no cost to assess.".to_string(),
-            "fee_failed" => "The repair closed, but the fee could not be saved.".to_string(),
+            // Shared by closing a repair and marking a device lost: the
+            // change itself was saved either way.
+            "fee_failed" => "The change was saved, but the fee could not be.".to_string(),
+            "marked_lost" => "Marked lost.".to_string(),
+            "marked_lost_fee" => {
+                "Marked lost, and a replacement fee was assessed to the holder.".to_string()
+            }
+            "marked_found" => "Marked found — the device is Active again.".to_string(),
+            "wrong_status" => "That does not apply to a device in its current status.".to_string(),
             "failed" => "That could not be saved. Check the server log.".to_string(),
             _ => String::new(),
         }
+    }
+}
+
+/// What closing a repair left the device as, in words.
+fn after_repair(status: AssetStatus) -> String {
+    if status == AssetStatus::Active {
+        "the device is Active again.".to_string()
+    } else {
+        format!(
+            "the device stays {}, as it was marked while the repair was open.",
+            crate::devices::status_label(status)
+        )
     }
 }
 
@@ -850,7 +876,7 @@ pub async fn device_detail(
         tickets: device_tickets(&state, &id).await,
         custody: open_custody_view(&state, &id).await,
         custody_wired: state.custody.is_some(),
-        notice: notice.message(),
+        notice: notice.message(asset.status),
         csrf_token: csrf.0,
         repair: open_repair_view(&state, &id).await,
         repairs_wired: state.repairs.is_some(),

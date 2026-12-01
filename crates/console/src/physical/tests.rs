@@ -660,3 +660,18 @@ fn conforms_to_tla_physical_audit() {
         assert!(index.resolve(&payload).iter().any(|a| a.id == d.id));
     }
 }
+
+/// Scanning a device's tag sticker and the serial on its underside is one
+/// device found, not one found plus a "not in this scope" stray.
+#[test]
+fn a_devices_tag_and_serial_are_one_find() {
+    let expected = vec![
+        asset("d", Some("CB-9"), Some("SER-9")),
+        asset("e", Some("CB-8"), None),
+    ];
+    let codes = vec!["CB-9".to_string(), "SER-9".to_string()];
+    let rec = reconcile(&expected, &codes);
+    assert_eq!(rec.found.len(), 1);
+    assert_eq!(rec.missing.len(), 1);
+    assert!(rec.unmatched_codes.is_empty(), "neither code is a stray");
+}

@@ -1,7 +1,9 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::http::HeaderValue;
+use axum::Router;
 use chalk_core::config::{ChalkConfig, DatabaseDriver};
 use chalk_core::db::postgres::PostgresRepository;
 use chalk_core::db::repository::ChalkRepository;
@@ -14,6 +16,7 @@ use chalk_idp::oidc::{oidc_router, OidcState};
 use chalk_idp::routes::{router as idp_router, IdpState};
 use chrono::Utc;
 use tokio::net::TcpListener;
+use tower::ServiceExt;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{info, warn};
 
@@ -391,6 +394,16 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
         state = state.with_console_sso(sso.clone());
         info!("Console SSO via the local IdP is available on the login page");
     }
+    // Every SSO-partner change the console makes (and every settings save)
+    // calls this hook; the IdP routes are rebuilt on the next request.
+    let partner_changes = Arc::new(AtomicU64::new(0));
+    let changes = partner_changes.clone();
+    state = state.with_sso_invalidator(
+        String::new(),
+        Arc::new(move |_tenant: &str| {
+            changes.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
     let state = Arc::new(state);
 
     // The daily fleet digest (GP-5): one email a day to [chalk] alerts_email
@@ -458,8 +471,6 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
     });
     info!("Webhook retry worker started");
 
-    let mut app = chalk_console::router(state);
-
     // Serving SAML, OIDC, the launcher portal and the Clever/ClassLink compat
     // endpoints is Chalk acting as an identity provider *for the rest of the
     // district* — the `roster_sso` module. `idp.enabled` remains the operator's
@@ -469,147 +480,21 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
     if !config.modules.roster_sso && config.idp.enabled {
         info!("IDP configured but the roster/SSO module is off — not mounting it");
     }
-    if config.modules.roster_sso && config.idp.enabled {
-        // Resolve SSO partners from all sources
-        let mut partners = resolve_sso_partners(&config, repo.as_ref()).await;
-        info!("Loaded {} SSO partners", partners.len());
-
-        // First-party console SSO client (SS-6): register the per-boot
-        // partner computed before the state was built, so the IdP and the
-        // console agree on the secret.
-        if let Some(sso) = &console_sso {
-            partners.push(chalk_core::models::sso::SsoPartner {
-                id: "chalk-console".to_string(),
-                name: "Chalk Console".to_string(),
-                logo_url: None,
-                protocol: chalk_core::models::sso::SsoProtocol::Oidc,
-                enabled: true,
-                source: chalk_core::models::sso::SsoPartnerSource::Toml,
-                tenant_id: None,
-                roles: Vec::new(),
-                audience: None,
-                saml_entity_id: None,
-                saml_acs_url: None,
-                oidc_client_id: Some(sso.client_id.clone()),
-                oidc_client_secret: Some(sso.client_secret.clone()),
-                oidc_redirect_uris: vec![sso.redirect_uri.clone()],
-                launch_url: None,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            });
-            info!("Console SSO client registered against the local IdP");
-        }
-
-        // Load signing key from disk
-        let signing_key = load_signing_key(&config);
-        let signing_cert = load_signing_cert(&config);
-
-        let idp_state = Arc::new(IdpState::new(
-            repo.clone(),
-            config.clone(),
-            partners.clone(),
-            signing_key.clone(),
-            signing_cert.clone(),
-        ));
-        app = app.nest("/idp", idp_router(idp_state));
-        info!("IDP routes mounted at /idp");
-
-        // Mount OIDC provider if we have a signing key
-        if let Some(ref key) = signing_key {
-            let public_url = config
-                .chalk
-                .public_url
-                .clone()
-                .unwrap_or_else(|| "https://chalk.local".to_string());
-            let oidc_state = Arc::new(OidcState::new(
-                repo.clone(),
-                partners.clone(),
-                key.clone(),
-                public_url,
-            ));
-            app = app.nest("/idp/oidc", oidc_router(oidc_state));
-            info!("OIDC provider mounted at /idp/oidc");
-        }
-
-        // Mount Clever-compatible routes at root level
-        let has_clever_partners = partners
-            .iter()
-            .any(|p| p.protocol == SsoProtocol::CleverCompat && p.enabled);
-        if has_clever_partners {
-            if let Some(ref key) = signing_key {
-                let public_url = config
-                    .chalk
-                    .public_url
-                    .clone()
-                    .unwrap_or_else(|| "https://chalk.local".to_string());
-
-                let district_id = config.chalk.instance_name.replace(' ', "-").to_lowercase();
-                let clever_state = Arc::new(CleverCompatState::new(
-                    repo.clone(),
-                    partners
-                        .iter()
-                        .filter(|p| p.protocol == SsoProtocol::CleverCompat)
-                        .cloned()
-                        .collect(),
-                    key.clone(),
-                    public_url.clone(),
-                    district_id,
-                    config.chalk.instance_name.clone(),
-                ));
-                app = app.merge(clever_compat_router(clever_state));
-                info!("Clever-compatible SSO routes mounted");
-            } else {
-                warn!("Clever-compatible partners configured but no signing key available");
-            }
-        }
-
-        // Mount ClassLink-compatible routes at root level
-        let has_classlink_partners = partners
-            .iter()
-            .any(|p| p.protocol == SsoProtocol::ClassLinkCompat && p.enabled);
-        if has_classlink_partners {
-            if let Some(ref key) = signing_key {
-                let public_url = config
-                    .chalk
-                    .public_url
-                    .clone()
-                    .unwrap_or_else(|| "https://chalk.local".to_string());
-                let classlink_state = Arc::new(ClassLinkCompatState::new(
-                    repo.clone(),
-                    partners
-                        .iter()
-                        .filter(|p| p.protocol == SsoProtocol::ClassLinkCompat)
-                        .cloned()
-                        .collect(),
-                    key.clone(),
-                    public_url,
-                ));
-                app = app.merge(classlink_compat_router(classlink_state));
-                info!("ClassLink-compatible SSO routes mounted");
-            } else {
-                warn!("ClassLink-compatible partners configured but no signing key available");
-            }
-        }
-
-        // Mount portal at /portal (student-friendly URL)
-        let portal_state = Arc::new(IdpState::new(
-            repo.clone(),
-            config.clone(),
-            partners,
-            signing_key,
-            signing_cert,
-        ));
-        app = app.nest("/portal", chalk_idp::portal::portal_router(portal_state));
-        info!("Student portal mounted at /portal");
-
-        // Log deprecation notice for legacy [idp.google] config
-        if config.idp.google.is_some() {
-            warn!(
-                "The [idp.google] config section is deprecated. \
-                 Consider migrating to [[sso_partners]] format for Google SSO."
-            );
-        }
+    let idp = IdpRoutes {
+        config: config.clone(),
+        repo: repo.clone(),
+        console_sso: console_sso.clone(),
+        signing_key: load_signing_key(&config),
+        signing_cert: load_signing_cert(&config),
+    };
+    if idp.mounted() && config.idp.google.is_some() {
+        warn!(
+            "The [idp.google] config section is deprecated. \
+             Consider migrating to [[sso_partners]] format for Google SSO."
+        );
     }
+    let app = Arc::new(LiveApp::new(chalk_console::router(state), idp, partner_changes).await)
+        .into_router();
 
     // Add security headers
     let app = app
@@ -641,6 +526,207 @@ pub async fn run(config_path: &str, port: u16, shutdown: ShutdownSignals) -> any
 
     info!("Server shut down gracefully");
     Ok(())
+}
+
+/// Everything the IdP's routes are built from, besides the partner list.
+struct IdpRoutes {
+    config: ChalkConfig,
+    repo: Arc<dyn ChalkRepository>,
+    console_sso: Option<Arc<chalk_console::ConsoleSso>>,
+    signing_key: Option<Vec<u8>>,
+    signing_cert: Option<String>,
+}
+
+impl IdpRoutes {
+    /// Whether this install serves the IdP at all.
+    fn mounted(&self) -> bool {
+        self.config.modules.roster_sso && self.config.idp.enabled
+    }
+
+    /// The SSO partners as they are now: TOML, database, legacy Google, and
+    /// the per-boot console client (SS-6), whose secret lives only in this
+    /// process so the IdP and the console agree on it.
+    async fn partners(&self) -> Vec<SsoPartner> {
+        let mut partners = resolve_sso_partners(&self.config, self.repo.as_ref()).await;
+        if let Some(sso) = &self.console_sso {
+            partners.push(SsoPartner {
+                id: "chalk-console".to_string(),
+                name: "Chalk Console".to_string(),
+                logo_url: None,
+                protocol: SsoProtocol::Oidc,
+                enabled: true,
+                source: SsoPartnerSource::Toml,
+                tenant_id: None,
+                roles: Vec::new(),
+                audience: None,
+                saml_entity_id: None,
+                saml_acs_url: None,
+                oidc_client_id: Some(sso.client_id.clone()),
+                oidc_client_secret: Some(sso.client_secret.clone()),
+                oidc_redirect_uris: vec![sso.redirect_uri.clone()],
+                launch_url: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            });
+        }
+        partners
+    }
+
+    /// SAML and the login pages at /idp, OIDC at /idp/oidc (with a signing
+    /// key), the Clever and ClassLink compat routes at the root (while an
+    /// enabled partner of that kind exists), and the portal at /portal.
+    async fn build(&self) -> Router {
+        if !self.mounted() {
+            return Router::new();
+        }
+        let partners = self.partners().await;
+        let (config, repo) = (&self.config, &self.repo);
+        let public_url = config
+            .chalk
+            .public_url
+            .clone()
+            .unwrap_or_else(|| "https://chalk.local".to_string());
+        let of_kind = |protocol: SsoProtocol| -> Vec<SsoPartner> {
+            partners
+                .iter()
+                .filter(|p| p.protocol == protocol)
+                .cloned()
+                .collect()
+        };
+        let any_enabled =
+            |protocol: SsoProtocol| partners.iter().any(|p| p.protocol == protocol && p.enabled);
+
+        let idp_state = Arc::new(IdpState::new(
+            repo.clone(),
+            config.clone(),
+            partners.clone(),
+            self.signing_key.clone(),
+            self.signing_cert.clone(),
+        ));
+        let mut app = Router::new().nest("/idp", idp_router(idp_state));
+
+        if let Some(key) = &self.signing_key {
+            let oidc_state = Arc::new(OidcState::new(
+                repo.clone(),
+                partners.clone(),
+                key.clone(),
+                public_url.clone(),
+            ));
+            app = app.nest("/idp/oidc", oidc_router(oidc_state));
+        }
+
+        if any_enabled(SsoProtocol::CleverCompat) {
+            match &self.signing_key {
+                Some(key) => {
+                    let clever_state = Arc::new(CleverCompatState::new(
+                        repo.clone(),
+                        of_kind(SsoProtocol::CleverCompat),
+                        key.clone(),
+                        public_url.clone(),
+                        config.chalk.instance_name.replace(' ', "-").to_lowercase(),
+                        config.chalk.instance_name.clone(),
+                    ));
+                    app = app.merge(clever_compat_router(clever_state));
+                }
+                None => warn!("Clever-compatible partners configured but no signing key available"),
+            }
+        }
+
+        if any_enabled(SsoProtocol::ClassLinkCompat) {
+            match &self.signing_key {
+                Some(key) => {
+                    let classlink_state = Arc::new(ClassLinkCompatState::new(
+                        repo.clone(),
+                        of_kind(SsoProtocol::ClassLinkCompat),
+                        key.clone(),
+                        public_url,
+                    ));
+                    app = app.merge(classlink_compat_router(classlink_state));
+                }
+                None => {
+                    warn!("ClassLink-compatible partners configured but no signing key available")
+                }
+            }
+        }
+
+        let partner_count = partners.len();
+        let portal_state = Arc::new(IdpState::new(
+            repo.clone(),
+            config.clone(),
+            partners,
+            self.signing_key.clone(),
+            self.signing_cert.clone(),
+        ));
+        info!("IdP routes built for {partner_count} SSO partner(s)");
+        app.nest("/portal", chalk_idp::portal::portal_router(portal_state))
+    }
+}
+
+/// The app every request is answered by, with the IdP's routes kept in step
+/// with the SSO partners.
+///
+/// They used to be built once, at boot. A partner added, edited, disabled
+/// or deleted in the console afterwards changed the portal at once (it reads
+/// the database) while SAML, OIDC, Clever and ClassLink kept answering from
+/// the boot-time list until a restart: a new app's sign-ins were refused, a
+/// disabled one kept working, and the Clever/ClassLink routes did not exist
+/// at all unless such a partner did at boot. Now each change the console
+/// makes bumps `changes` (the SSO invalidator hook, which the hosted runtime
+/// uses for the same purpose), and the next request rebuilds the routes
+/// before it is answered. A rebuild starts a fresh login throttle, as a
+/// hosted tenant's does.
+struct LiveApp {
+    console: Router,
+    idp: IdpRoutes,
+    changes: Arc<AtomicU64>,
+    current: tokio::sync::RwLock<(u64, Router)>,
+    rebuilding: tokio::sync::Mutex<()>,
+}
+
+impl LiveApp {
+    async fn new(console: Router, idp: IdpRoutes, changes: Arc<AtomicU64>) -> Self {
+        let seen = changes.load(Ordering::SeqCst);
+        let router = console.clone().merge(idp.build().await);
+        Self {
+            console,
+            idp,
+            changes,
+            current: tokio::sync::RwLock::new((seen, router)),
+            rebuilding: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The current app, if no partner changed since it was built.
+    async fn fresh(&self) -> Option<Router> {
+        let current = self.current.read().await;
+        (current.0 == self.changes.load(Ordering::SeqCst)).then(|| current.1.clone())
+    }
+
+    /// The app to answer a request with, rebuilt first if it is stale.
+    async fn router(&self) -> Router {
+        if let Some(router) = self.fresh().await {
+            return router;
+        }
+        let _one_rebuild_at_a_time = self.rebuilding.lock().await;
+        if let Some(router) = self.fresh().await {
+            return router;
+        }
+        // The change count is read BEFORE the partners are: a change that
+        // lands while they are being read leaves this build marked stale,
+        // so the next request builds again rather than losing the change.
+        let seen = self.changes.load(Ordering::SeqCst);
+        let router = self.console.clone().merge(self.idp.build().await);
+        *self.current.write().await = (seen, router.clone());
+        router
+    }
+
+    /// One router that hands each request to the current app.
+    fn into_router(self: Arc<Self>) -> Router {
+        Router::new().fallback_service(tower::service_fn(move |req: axum::extract::Request| {
+            let live = self.clone();
+            async move { live.router().await.oneshot(req).await }
+        }))
+    }
 }
 
 /// Keep a background task running for the life of the server.
@@ -1116,6 +1202,101 @@ mod tests {
 
         #[cfg(unix)]
         spec.assert_strings("StopSignals", ShutdownSignals::NAMES);
+
+        // The live IdP routes: the console's hook is wired, and a rebuild
+        // reads the change count before the partners.
+        let rebuild = fn_body(shipped, "    async fn router(&self) -> Router {");
+        let read_first = run.contains(".with_sso_invalidator(")
+            && rebuild.find("self.changes.load(") < rebuild.find("self.idp.build()")
+            && rebuild.contains("self.changes.load(");
+        spec.assert_value("ChangeCountReadFirst", read_first);
+    }
+
+    /// A partner added after boot used to be refused by OIDC, Clever and
+    /// ClassLink (whose routes did not even exist without one at boot) until
+    /// a restart, and a disabled one kept working. The routes now follow the
+    /// partner rows as soon as the console announces a change.
+    #[tokio::test]
+    async fn sso_partner_changes_reach_the_idp_without_a_restart() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let repo: Arc<dyn ChalkRepository> = match pool {
+            DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let mut config = ChalkConfig::generate_default();
+        config.modules.roster_sso = true;
+        config.idp.enabled = true;
+        config.chalk.public_url = Some("https://chalk.example".into());
+        let (_, key_pem) = chalk_idp::certs::generate_saml_keypair("Chalk IDP").unwrap();
+        let idp = IdpRoutes {
+            config,
+            repo: repo.clone(),
+            console_sso: None,
+            signing_key: Some(key_pem.into_bytes()),
+            signing_cert: None,
+        };
+        let changes = Arc::new(AtomicU64::new(0));
+        let app = Arc::new(LiveApp::new(Router::new(), idp, changes.clone()).await).into_router();
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let cb = "https%3A%2F%2Fapp.example%2Fcb";
+        let clever = format!("/oauth/authorize?client_id=late-clever&redirect_uri={cb}");
+        let oidc = format!(
+            "/idp/oidc/authorize?client_id=late-oidc&redirect_uri={cb}&response_type=code&scope=openid"
+        );
+        let partner = |id: &str, protocol: SsoProtocol, enabled: bool| SsoPartner {
+            id: id.to_string(),
+            name: id.to_string(),
+            logo_url: None,
+            protocol,
+            enabled,
+            source: SsoPartnerSource::Database,
+            tenant_id: None,
+            roles: Vec::new(),
+            audience: None,
+            saml_entity_id: None,
+            saml_acs_url: None,
+            oidc_client_id: Some(id.to_string()),
+            oidc_client_secret: Some("s".into()),
+            oidc_redirect_uris: vec!["https://app.example/cb".into()],
+            launch_url: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        assert_eq!(get(clever.clone()).await, StatusCode::NOT_FOUND);
+        assert!(get(oidc.clone()).await.is_client_error());
+
+        repo.upsert_sso_partner(&partner("late-clever", SsoProtocol::CleverCompat, true))
+            .await
+            .unwrap();
+        repo.upsert_sso_partner(&partner("late-oidc", SsoProtocol::Oidc, true))
+            .await
+            .unwrap();
+        // What the console's invalidator hook does after a partner write.
+        changes.fetch_add(1, Ordering::SeqCst);
+        // Known client, no session: off to the login page.
+        assert!(get(clever.clone()).await.is_redirection());
+        assert!(get(oidc.clone()).await.is_redirection());
+
+        repo.upsert_sso_partner(&partner("late-oidc", SsoProtocol::Oidc, false))
+            .await
+            .unwrap();
+        changes.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            get(oidc).await.is_client_error(),
+            "a disabled partner must stop working without a restart"
+        );
     }
 
     /// The analytics seam from the binary's side: serve wires no sink, and

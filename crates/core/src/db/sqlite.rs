@@ -4631,6 +4631,15 @@ fn asset_filter_sql(filter: &AssetFilter) -> FilterSql {
     if let Some(d) = filter.warranty_before {
         f.text_cmp("warranty_expires", "<", naive_date_to_str(&d));
     }
+    if let Some(d) = filter.aue_from {
+        f.text_cmp("aue_date", ">=", naive_date_to_str(&d));
+    }
+    if let Some(d) = filter.warranty_from {
+        f.text_cmp("warranty_expires", ">=", naive_date_to_str(&d));
+    }
+    if filter.aue_unknown {
+        f.bare("aue_date IS NULL");
+    }
     if let Some(term) = &filter.search {
         // SQLite's LIKE is already case-insensitive for ASCII.
         f.text_custom(format!("%{}%", escape_like(term)), |n| {
@@ -7487,7 +7496,8 @@ impl ChangeSetRepository for SqliteRepository {
         if let (true, Some(_), Some(column), Some(asset_id)) =
             (local, asset_patch, column, asset_id.as_deref())
         {
-            let current: Option<String> = sqlx::query(&format!(
+            // `column` comes from DRIFT_CHECKED_COLUMNS, never from the row.
+            let current: Option<String> = super::dyn_query(&format!(
                 "SELECT CAST({column} AS TEXT) AS v FROM assets WHERE id = ?1"
             ))
             .bind(asset_id)

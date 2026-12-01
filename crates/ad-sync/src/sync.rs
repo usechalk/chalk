@@ -532,6 +532,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             .collect();
 
         let birth_years = self.birth_years().await?;
+        let school_names = school_names(self.repo.list_orgs().await?);
         let mut taken = TakenNames {
             sams: sync_states
                 .iter()
@@ -544,7 +545,7 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
         // Active users: create, update, move, re-enable.
         for user in &active_users {
             let field_hash = compute_field_hash(user);
-            let desired_ou = template_to_dn(&self.resolve_user_ou(user), &base_dn);
+            let desired_ou = template_to_dn(&self.resolve_user_ou(user, &school_names), &base_dn);
             let state = state_map.get(user.sourced_id.as_str()).copied();
             let situation = classify_active(
                 state,
@@ -859,7 +860,10 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             .collect())
     }
 
-    fn resolve_user_ou(&self, user: &User) -> String {
+    /// The OU path for a user: their role's template with `{school}` as the
+    /// NAME of their first org (it used to be the org's sourcedId, so OUs
+    /// were named after opaque ids) and `{grade}` as their first grade.
+    fn resolve_user_ou(&self, user: &User, school_names: &HashMap<String, String>) -> String {
         let ou_mapping = match self.config.ou_mapping.as_ref() {
             Some(m) => m,
             None => return "/Users".to_string(),
@@ -871,7 +875,11 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
             _ => &ou_mapping.staff,
         };
 
-        let school_name = user.orgs.first().map(|s| s.as_str()).unwrap_or("Default");
+        let school_name = user
+            .orgs
+            .first()
+            .map(|id| school_names.get(id).map_or(id.as_str(), String::as_str))
+            .unwrap_or("Default");
         let grade = user.grades.first().map(|s| s.as_str()).unwrap_or("");
 
         resolve_ou_path(template, school_name, grade)
@@ -992,6 +1000,15 @@ impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
 
         Ok((groups_created, groups_updated))
     }
+}
+
+/// Org sourcedId -> display name, for `{school}`. An org with a blank name
+/// is left out, so its id is used rather than an empty OU level.
+fn school_names(orgs: Vec<chalk_core::models::org::Org>) -> HashMap<String, String> {
+    orgs.into_iter()
+        .filter(|o| !o.name.trim().is_empty())
+        .map(|o| (o.sourced_id, o.name))
+        .collect()
 }
 
 /// Why a step failed: the directory refusing it is a per-user error; the

@@ -317,7 +317,10 @@ async fn the_number_in_the_subject_threads_when_the_header_is_missing() {
         &format!("Re: [#{number}] Broken screen"),
         "Still broken.",
     );
-    assert_eq!(replied_to(ing.ingest(reply).await.unwrap()), Some(id.clone()));
+    assert_eq!(
+        replied_to(ing.ingest(reply).await.unwrap()),
+        Some(id.clone())
+    );
 }
 
 #[test]
@@ -347,7 +350,10 @@ async fn angle_brackets_do_not_break_threading() {
 
     let mut reply = message("reply-3", "Re: Broken", "still");
     reply.in_reply_to = vec![clean_message_id("<bare-id@example.com>")];
-    assert_eq!(replied_to(ing.ingest(reply).await.unwrap()), Some(id.clone()));
+    assert_eq!(
+        replied_to(ing.ingest(reply).await.unwrap()),
+        Some(id.clone())
+    );
 }
 
 #[test]
@@ -833,7 +839,10 @@ async fn a_reply_to_an_earlier_mailed_reply_threads_onto_the_same_ticket() {
     // References trimmed to the direct parent only, and no [#N] in the subject.
     let mut third = message("third@x", "Wifi", "It is back now, thanks.");
     third.in_reply_to = vec!["second@x".into()];
-    assert_eq!(replied_to(ing.ingest(third).await.unwrap()), Some(id.clone()));
+    assert_eq!(
+        replied_to(ing.ingest(third).await.unwrap()),
+        Some(id.clone())
+    );
     assert_eq!(
         repo.count_tickets(
             &Default::default(),
@@ -950,7 +959,11 @@ fn every_outbound_subject_threads_back_to_its_ticket() {
 async fn a_reply_reports_the_comment_it_became() {
     let repo = repo().await;
     let ing = ingestor(repo.clone());
-    let Ingested::Raised(id) = ing.ingest(message("c1@x", "Mouse", "Broken.")).await.unwrap() else {
+    let Ingested::Raised(id) = ing
+        .ingest(message("c1@x", "Mouse", "Broken."))
+        .await
+        .unwrap()
+    else {
         panic!("raised");
     };
     let mut reply = message("c2@x", "Re: Mouse", "Photo attached.");
@@ -961,5 +974,11 @@ async fn a_reply_reports_the_comment_it_became() {
     assert_eq!(ticket, id);
     let stored = repo.list_comments(&id, true).await.unwrap();
     assert_eq!(stored.last().map(|c| c.id), Some(comment));
-    assert_eq!(stored.last().and_then(|c| c.email_message_id.clone()).as_deref(), Some("c2@x"));
+    assert_eq!(
+        stored
+            .last()
+            .and_then(|c| c.email_message_id.clone())
+            .as_deref(),
+        Some("c2@x")
+    );
 }

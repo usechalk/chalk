@@ -4,14 +4,26 @@
 ///
 /// Characters `,`, `+`, `"`, `\`, `<`, `>`, and `;` are escaped with a backslash
 /// per RFC 4514 to prevent DN injection or malformed distinguished names.
+///
+/// RFC 4514 also requires a leading `#` or space and a trailing space to be
+/// escaped (a leading `#` otherwise reads as a hex-encoded value).
 pub fn escape_dn_value(val: &str) -> String {
-    val.replace('\\', "\\\\")
+    let mut escaped = val
+        .replace('\\', "\\\\")
         .replace(',', "\\,")
         .replace('+', "\\+")
         .replace('"', "\\\"")
         .replace('<', "\\<")
         .replace('>', "\\>")
-        .replace(';', "\\;")
+        .replace(';', "\\;");
+    if escaped.starts_with('#') || escaped.starts_with(' ') {
+        escaped.insert(0, '\\');
+    }
+    // A lone space was already escaped as a leading one.
+    if val.len() > 1 && val.ends_with(' ') {
+        escaped.insert(escaped.len() - 1, '\\');
+    }
+    escaped
 }
 
 /// Resolve an OU path template by replacing `{school}` and `{grade}` placeholders.
@@ -28,8 +40,11 @@ pub fn resolve_ou_path(template: &str, school_name: &str, grade: &str) -> String
         .replace("{grade}", &path_component(grade))
 }
 
+/// A placeholder value made safe for the slash path: a `/` becomes `-` (it
+/// would add an OU level) and surrounding whitespace goes (`Lincoln HS ` and
+/// `Lincoln HS` are one school, not two OUs).
 fn path_component(value: &str) -> String {
-    value.replace('/', "-")
+    value.trim().replace('/', "-")
 }
 
 /// Split a DN into its first RDN and the parent DN, honouring RFC 4514
@@ -305,6 +320,25 @@ mod tests {
             template_to_dn(&path, "DC=x"),
             "OU=K-8-Middle,OU=Students,DC=x"
         );
+    }
+
+    #[test]
+    fn a_missing_grade_adds_no_empty_level_and_whitespace_is_trimmed() {
+        let path = resolve_ou_path("/Students/{school}/{grade}", " Lincoln HS ", "");
+        assert_eq!(
+            template_to_dn(&path, "DC=x"),
+            "OU=Lincoln HS,OU=Students,DC=x"
+        );
+    }
+
+    #[test]
+    fn leading_hash_and_edge_spaces_are_escaped() {
+        assert_eq!(escape_dn_value("#1 School"), "\\#1 School");
+        assert_eq!(escape_dn_value(" a "), "\\ a\\ ");
+        assert_eq!(escape_dn_value("a"), "a");
+        for raw in ["#1 School", " a ", "x ", "#"] {
+            assert_eq!(unescape_dn_value(&escape_dn_value(raw)), raw);
+        }
     }
 
     #[test]

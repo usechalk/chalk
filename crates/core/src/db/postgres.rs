@@ -4416,6 +4416,17 @@ fn asset_where(filter: &AssetFilter) -> PgWhere {
         let i = w.next_idx();
         w.raw(format!("warranty_expires < ${i}"), vec![PgBind::Date(d)]);
     }
+    if let Some(d) = filter.aue_from {
+        let i = w.next_idx();
+        w.raw(format!("aue_date >= ${i}"), vec![PgBind::Date(d)]);
+    }
+    if let Some(d) = filter.warranty_from {
+        let i = w.next_idx();
+        w.raw(format!("warranty_expires >= ${i}"), vec![PgBind::Date(d)]);
+    }
+    if filter.aue_unknown {
+        w.raw("aue_date IS NULL".to_string(), vec![]);
+    }
     if let Some(q) = &filter.search {
         // ILIKE, not LIKE: Postgres `LIKE` is case-sensitive and the filter is
         // documented case-insensitive. SQLite's `LIKE` is already ASCII
@@ -5979,7 +5990,8 @@ impl ChangeSetRepository for PostgresRepository {
         if let (true, Some(_), Some(column), Some(asset_id)) =
             (local, asset_patch, column, asset_id.as_deref())
         {
-            let current: Option<String> = sqlx::query(&format!(
+            // `column` comes from DRIFT_CHECKED_COLUMNS, never from the row.
+            let current: Option<String> = super::dyn_query(&format!(
                 "SELECT {column}::text AS v FROM assets WHERE id = $1 FOR UPDATE"
             ))
             .bind(asset_id)

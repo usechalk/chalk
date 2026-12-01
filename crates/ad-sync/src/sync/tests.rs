@@ -329,21 +329,25 @@ async fn repo() -> Arc<SqliteRepository> {
         DatabasePool::Sqlite(p) => Arc::new(SqliteRepository::new(p)),
         DatabasePool::Postgres(_) => unreachable!("tests use sqlite memory"),
     };
-    // The school the fixtures' users belong to ({school} is its sourcedId).
-    repo.upsert_org(&Org {
-        sourced_id: "Lincoln HS".into(),
+    // The school the fixtures' users belong to: {school} is its name.
+    repo.upsert_org(&school("org-lincoln", "Lincoln HS"))
+        .await
+        .unwrap();
+    repo
+}
+
+fn school(id: &str, name: &str) -> Org {
+    Org {
+        sourced_id: id.into(),
         status: Status::Active,
         date_last_modified: Utc::now(),
         metadata: None,
-        name: "Lincoln High School".into(),
+        name: name.into(),
         org_type: OrgType::School,
         identifier: None,
         parent: None,
         children: vec![],
-    })
-    .await
-    .unwrap();
-    repo
+    }
 }
 
 fn student(id: &str, given: &str, family: &str) -> User {
@@ -364,7 +368,7 @@ fn student(id: &str, given: &str, family: &str) -> User {
         sms: None,
         phone: None,
         agents: vec![],
-        orgs: vec!["Lincoln HS".into()],
+        orgs: vec!["org-lincoln".into()],
         grades: vec!["09".into()],
     }
 }
@@ -832,6 +836,43 @@ async fn a_name_with_a_comma_moves_intact() {
         "CN=Sam Hill\\, Jr.,OU=10,OU=Lincoln HS,OU=Students,DC=example,DC=com"
     );
     assert!(dir.entry(&st.ad_dn).is_some());
+}
+
+/// Regression: `{school}` was filled with the org's sourcedId, so OUs were
+/// named after opaque ids. It is the school's name now; an org with no name
+/// falls back to its id, and a `/` in a name cannot add an OU level.
+#[tokio::test]
+async fn the_school_placeholder_is_the_school_name() {
+    let repo = repo().await;
+    let dir = FakeDir::new();
+    repo.upsert_org(&school("org-k8", "K-8/Middle"))
+        .await
+        .unwrap();
+    repo.upsert_org(&school("org-blank", "  ")).await.unwrap();
+    let ann = student("u1", "Ann", "Lee");
+    let mut ben = student("u2", "Ben", "Ode");
+    ben.orgs = vec!["org-k8".into()];
+    let mut cy = student("u3", "Cy", "Ray");
+    cy.orgs = vec!["org-blank".into()];
+    cy.grades = vec![];
+    for u in [&ann, &ben, &cy] {
+        repo.upsert_user(u).await.unwrap();
+    }
+    let summary = engine(&repo, &dir, config())
+        .run_sync(false, false)
+        .await
+        .unwrap();
+    assert_eq!(summary.errors, 0, "{:?}", summary.error_details);
+    assert_eq!(state(&repo, "u1").await.unwrap().ad_ou, STUDENT_OU);
+    assert_eq!(
+        state(&repo, "u2").await.unwrap().ad_ou,
+        "OU=09,OU=K-8-Middle,OU=Students,DC=example,DC=com"
+    );
+    assert_eq!(
+        state(&repo, "u3").await.unwrap().ad_ou,
+        "OU=org-blank,OU=Students,DC=example,DC=com",
+        "no name: the id; no grade: no empty level"
+    );
 }
 
 // ---------------------------------------------------------------------------

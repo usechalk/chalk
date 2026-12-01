@@ -17,11 +17,21 @@ use crate::router;
 #[derive(Default)]
 struct CapturingNotifier {
     sent: std::sync::Mutex<Vec<EmailMessage>>,
+    /// How many of the next sends the "transport" refuses.
+    refuse: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl chalk_core::mail::Notifier for CapturingNotifier {
     async fn send_email(&self, message: &EmailMessage) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self
+            .refuse
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("relay refused the message");
+        }
         self.sent.lock().unwrap().push(message.clone());
         Ok(())
     }
@@ -303,4 +313,135 @@ async fn resubmitting_resolved_keeps_the_original_resolution_time() {
         .resolved_at;
     assert_eq!(again, first, "when it was fixed does not move");
     assert_eq!(f.notifier.sent.lock().unwrap().len(), 1);
+}
+
+/// Regression: when the transport refused the survey email, the row stayed —
+/// counted as sent on the analytics page and blocking every later attempt,
+/// with nobody holding its links. Now it is withdrawn and the next resolve
+/// asks again, still exactly once.
+#[tokio::test]
+async fn a_survey_the_transport_refused_is_asked_again_on_the_next_resolve() {
+    let f = fixture().await;
+    let t = ticket(&f, "t-retry").await;
+    let uri = format!("/tickets/{}/status", t.id);
+    f.notifier
+        .refuse
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    post(f.state.clone(), &uri, "status=resolved").await;
+    assert!(
+        f.notifier.sent.lock().unwrap().is_empty(),
+        "the send failed"
+    );
+    let stats = f
+        .repo
+        .csat_stats(&chalk_core::models::ticket::TicketScope::Unrestricted)
+        .await
+        .unwrap();
+    assert_eq!(
+        stats.sent, 0,
+        "an email nobody received is not a survey sent"
+    );
+
+    post(f.state.clone(), &uri, "status=open").await;
+    post(f.state.clone(), &uri, "status=resolved").await;
+    assert_eq!(f.notifier.sent.lock().unwrap().len(), 1, "asked again");
+    post(f.state.clone(), &uri, "status=open").await;
+    post(f.state.clone(), &uri, "status=resolved").await;
+    assert_eq!(
+        f.notifier.sent.lock().unwrap().len(),
+        1,
+        "and once delivered, never a second time"
+    );
+    let stats = f
+        .repo
+        .csat_stats(&chalk_core::models::ticket::TicketScope::Unrestricted)
+        .await
+        .unwrap();
+    assert_eq!(stats.sent, 1);
+}
+
+/// An answered survey is never withdrawn.
+#[tokio::test]
+async fn only_an_unanswered_survey_can_be_withdrawn() {
+    let f = fixture().await;
+    let t = ticket(&f, "t-w").await;
+    post(
+        f.state.clone(),
+        &format!("/tickets/{}/status", t.id),
+        "status=resolved",
+    )
+    .await;
+    let token = token_from(&f.notifier);
+    assert!(f.repo.record_csat_score(&token, 4).await.unwrap());
+    assert!(!f.repo.withdraw_csat(&token).await.unwrap());
+    assert!(f.repo.get_csat_by_token(&token).await.unwrap().is_some());
+}
+
+/// Regression: the analytics page's CSAT card read the whole district's
+/// surveys, so a site-scoped account saw every school's satisfaction. The
+/// figures now come from the same boundary as the ticket counts.
+#[tokio::test]
+async fn csat_figures_are_scoped_to_the_callers_schools() {
+    use chalk_core::db::repository::OrgRepository;
+    use chalk_core::models::common::{OrgType, Status};
+    use chalk_core::models::org::Org;
+    use chalk_core::models::ticket::TicketScope;
+    use chrono::TimeZone;
+
+    let f = fixture().await;
+    for (id, name) in [("org-a", "Alpha"), ("org-b", "Beta")] {
+        f.repo
+            .upsert_org(&Org {
+                sourced_id: id.into(),
+                status: Status::Active,
+                date_last_modified: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                metadata: None,
+                name: name.into(),
+                org_type: OrgType::School,
+                identifier: None,
+                parent: None,
+                children: vec![],
+            })
+            .await
+            .unwrap();
+    }
+    for (id, school, score) in [("ta", "org-a", 5), ("tb", "org-b", 1)] {
+        let mut t = Ticket::new(id, "Subject");
+        t.requester_email = Some("parent@family.test".into());
+        t.school_org_sourced_id = Some(school.into());
+        f.repo.create_ticket(&t).await.unwrap();
+        post(
+            f.state.clone(),
+            &format!("/tickets/{id}/status"),
+            "status=resolved",
+        )
+        .await;
+        let token = token_from(&f.notifier);
+        assert!(f.repo.record_csat_score(&token, score).await.unwrap());
+    }
+
+    let all = f.repo.csat_stats(&TicketScope::Unrestricted).await.unwrap();
+    assert_eq!((all.sent, all.responded), (2, 2));
+    let alpha = f
+        .repo
+        .csat_stats(&TicketScope::Schools(vec!["org-a".into()]))
+        .await
+        .unwrap();
+    assert_eq!((alpha.sent, alpha.responded), (1, 1));
+    assert_eq!(
+        alpha.average,
+        Some(5.0),
+        "Beta's 1/5 is not Alpha's business"
+    );
+    let none = f
+        .repo
+        .csat_stats(&TicketScope::Schools(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (none.sent, none.average),
+        (0, None),
+        "a grant of nothing sees nothing"
+    );
 }

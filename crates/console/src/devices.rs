@@ -87,6 +87,14 @@ pub struct DevicesQuery {
     /// ISO date; matches devices whose AUE falls strictly before it.
     pub aue_before: String,
     pub warranty_before: String,
+    /// ISO dates, inclusive lower bounds: with the `_before` bounds they make
+    /// one band of the reports page's runways, so a band's link opens
+    /// exactly the devices it counted.
+    pub aue_from: String,
+    pub warranty_from: String,
+    /// `"unknown"`: devices with no AUE date recorded. Anything else means no
+    /// constraint.
+    pub aue: String,
     /// `assets.source` — which console or import a row came from.
     pub source: String,
     /// Free-text search over tag, serial and the Google annotations.
@@ -140,6 +148,15 @@ impl DevicesQuery {
         if let Some(w) = f.warranty_before {
             push("warranty_before", w.to_string());
         }
+        if let Some(aue) = f.aue_from {
+            push("aue_from", aue.to_string());
+        }
+        if let Some(w) = f.warranty_from {
+            push("warranty_from", w.to_string());
+        }
+        if f.aue_unknown {
+            push("aue", "unknown".to_string());
+        }
         if let Some(q) = f.search {
             push("q", q);
         }
@@ -180,6 +197,11 @@ impl DevicesQuery {
                 .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
             warranty_before: non_empty(&self.warranty_before)
                 .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok()),
+            aue_from: non_empty(&self.aue_from)
+                .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok()),
+            warranty_from: non_empty(&self.warranty_from)
+                .and_then(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").ok()),
+            aue_unknown: self.aue.trim() == "unknown",
             search: non_empty(&self.q),
             sort: self.sort_column(),
             direction: self.sort_direction(),

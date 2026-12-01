@@ -289,3 +289,94 @@ async fn a_scoped_dashboard_counts_its_schools_and_the_share_the_district() {
     assert!(text.contains("Beta Middle: 2"));
     assert!(!text.contains("TAG-"), "counts only, never device rows");
 }
+
+/// The "Create a share link" form used to render for everyone who could open
+/// the dashboard, and did nothing for anyone but a share manager. It renders
+/// only for a principal the handler will mint for; the digest button only
+/// for reports.build, which its route requires.
+#[tokio::test]
+async fn the_share_form_renders_only_for_share_managers() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    let site = crate::physical::tests::scoped_session(&repo, "alpha-tech", &["org-a"], false).await;
+    let (status, _, html) =
+        crate::physical::tests::as_session(state.clone(), "GET", DASHBOARD_PATH, &site, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !html.contains("Create a share link"),
+        "a scoped builder cannot mint"
+    );
+    assert!(
+        html.contains("Email the digest now"),
+        "but may send the digest"
+    );
+
+    let district = crate::physical::tests::scoped_session(&repo, "district", &[], false).await;
+    let (_, _, html) =
+        crate::physical::tests::as_session(state, "GET", DASHBOARD_PATH, &district, "").await;
+    assert!(html.contains("Create a share link"));
+    assert!(html.contains("Email the digest now"));
+}
+
+/// The loans figures are counts of devices, so they obey the site boundary
+/// like the device counts beside them.
+#[tokio::test]
+async fn a_scoped_dashboard_counts_only_loans_at_its_schools() {
+    use chalk_core::db::repository::{CustodyRepository, UserRepository};
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    repo.upsert_user(&chalk_core::models::user::User {
+        sourced_id: "u-1".into(),
+        status: chalk_core::models::common::Status::Active,
+        date_last_modified: Utc::now(),
+        metadata: None,
+        username: "u1".into(),
+        user_ids: vec![],
+        enabled_user: true,
+        given_name: "U".into(),
+        family_name: "One".into(),
+        middle_name: None,
+        role: chalk_core::models::common::RoleType::Student,
+        identifier: None,
+        email: None,
+        sms: None,
+        phone: None,
+        agents: vec![],
+        orgs: vec![],
+        grades: vec![],
+    })
+    .await
+    .unwrap();
+    for (id, school, overdue) in [("d-a", "org-a", false), ("d-b", "org-b", true)] {
+        let mut a = chalk_core::models::asset::Asset::new(id);
+        a.school_org_sourced_id = Some(school.into());
+        repo.create_asset(&a).await.unwrap();
+        repo.create_custody(&chalk_core::models::custody::CustodyRecord {
+            id: format!("c-{id}"),
+            asset_id: id.into(),
+            user_sourced_id: "u-1".into(),
+            checked_out_at: Utc::now() - Duration::days(10),
+            due_at: Some(Utc::now() + Duration::days(if overdue { -1 } else { 5 })),
+            checked_in_at: None,
+            condition_out: None,
+            condition_in: None,
+            agreement_acknowledged: true,
+            actor: "test".into(),
+            signature_png: None,
+            signed_at: None,
+            loaner: false,
+        })
+        .await
+        .unwrap();
+    }
+    let stat =
+        |d: &DashboardData, label: &str| d.stats.iter().find(|s| s.label == label).unwrap().value;
+    let scoped = collect(&state, Some(&principal(false, false))).await;
+    assert_eq!(stat(&scoped, "Devices out"), 1);
+    assert_eq!(
+        stat(&scoped, "Overdue"),
+        0,
+        "the overdue loan is another school's"
+    );
+    let district = collect(&state, None).await;
+    assert_eq!(stat(&district, "Devices out"), 2);
+    assert_eq!(stat(&district, "Overdue"), 1);
+}
