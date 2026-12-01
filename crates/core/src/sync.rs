@@ -15,7 +15,7 @@ use crate::connectors::{SisConnector, SyncPayload};
 use crate::db::repository::ChalkRepository;
 use crate::error::{ChalkError, Result};
 use crate::models::sync::{SyncRun, SyncStatus};
-use crate::passwords::PasswordGenerator;
+use crate::passwords::{needs_default_password, ExistingPassword, PasswordGenerator};
 use crate::webhooks::changeset::ChangesetBuilder;
 use crate::webhooks::models::{ChangeAction, EntityType, SyncChangeset};
 
@@ -361,19 +361,27 @@ impl<R: ChalkRepository> SyncEngine<R> {
             }
 
             // Skip users who already have a password
-            if let Some(existing) = self.repo.get_password_hash(&user.sourced_id).await? {
-                if !existing.is_empty() {
-                    skipped_count += 1;
-                    continue;
-                }
+            let existing = self.repo.get_password_hash(&user.sourced_id).await?;
+            if !needs_default_password(ExistingPassword::of(existing.as_deref()), false) {
+                skipped_count += 1;
+                continue;
             }
 
             let demographics = demo_map.get(user.sourced_id.as_str()).copied();
             match generator.generate_for_user(user, demographics) {
                 Ok(password) => {
                     let hash = (config.hash_fn)(&password)?;
-                    self.repo.set_password_hash(&user.sourced_id, &hash).await?;
-                    generated_count += 1;
+                    // Conditional: a password the user chose since the read
+                    // above (hashing is slow on purpose) wins over this one.
+                    if self
+                        .repo
+                        .set_password_hash_if_absent(&user.sourced_id, &hash)
+                        .await?
+                    {
+                        generated_count += 1;
+                    } else {
+                        skipped_count += 1;
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -1089,6 +1097,58 @@ mod tests {
             .unwrap();
         let student = engine.repo.get_user("user-001").await.unwrap().unwrap();
         assert_eq!(student.agents, vec!["guardian-001".to_string()]);
+    }
+
+    /// The regression: generation read "no password", hashed (slow on
+    /// purpose), then wrote unconditionally — so a password the user chose in
+    /// that window was overwritten with the default. The hash function runs
+    /// exactly in that window, so the user "chooses" theirs from inside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_password_chosen_mid_run_is_not_overwritten() {
+        use crate::db::repository::PasswordRepository;
+
+        let repo = setup_repo().await;
+        let user_side = SqliteRepository::new(repo.pool().clone());
+        let engine = SyncEngine::new(repo);
+        engine
+            .run(&MockConnector {
+                payload: full_payload(),
+                should_fail: false,
+            })
+            .await
+            .unwrap();
+
+        let pw_config = PasswordGenConfig {
+            pattern: "{lastName}{birthYear}".to_string(),
+            roles: vec!["student".to_string()],
+            hash_fn: Box::new(move |password: &str| {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(user_side.set_password_hash("user-001", "chosen-by-user"))
+                })?;
+                Ok(format!("hashed:{password}"))
+            }),
+        };
+        engine
+            .run_with_passwords(
+                &MockConnector {
+                    payload: full_payload(),
+                    should_fail: false,
+                },
+                Some(&pw_config),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            engine
+                .repo
+                .get_password_hash("user-001")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("chosen-by-user")
+        );
     }
 
     #[tokio::test]

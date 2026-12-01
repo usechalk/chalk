@@ -2163,7 +2163,20 @@ pub async fn run_ad_sync_for_tenant(
         .run_sync(config.ad_sync.options.dry_run, false)
         .await
         .map(|_| ())
-        .map_err(|e| ChalkError::Sync(format!("ad sync: {e}")))
+        .map_err(|e| match e {
+            // Passed through untouched, so a caller can tell the engine's
+            // "another run holds the claim" refusal from a failure.
+            refusal @ ChalkError::AdSync(_) if is_concurrent_run_refusal(&refusal) => refusal,
+            other => ChalkError::Sync(format!("ad sync: {other}")),
+        })
+}
+
+/// Is this the directory engine refusing to start because another run
+/// holds its atomic claim (`claim_ad_sync_run` / `claim_entra_sync_run`)?
+/// That is not a failure of this run — there was no run — so callers must
+/// not record one.
+pub(crate) fn is_concurrent_run_refusal(e: &chalk_core::error::ChalkError) -> bool {
+    matches!(e, chalk_core::error::ChalkError::AdSync(m) if m.contains("already running"))
 }
 
 // -- Cron validation --
@@ -6742,6 +6755,48 @@ pub(crate) mod tests {
             chalk_core::sync::PERSIST_ORDER.to_vec(),
             "all seven, in order"
         );
+    }
+
+    /// The engine's "already running" refusal is recognised, and nothing
+    /// else is mistaken for it.
+    #[test]
+    fn a_concurrent_run_refusal_is_told_apart_from_a_failure() {
+        use chalk_core::error::ChalkError;
+        assert!(is_concurrent_run_refusal(&ChalkError::AdSync(
+            "an AD sync is already running; try again when it has finished".into()
+        )));
+        assert!(is_concurrent_run_refusal(&ChalkError::AdSync(
+            "an Entra sync is already running; try again when it has finished".into()
+        )));
+        assert!(!is_concurrent_run_refusal(&ChalkError::AdSync(
+            "bind failed".into()
+        )));
+        assert!(!is_concurrent_run_refusal(&ChalkError::Sync(
+            "already running".into()
+        )));
+    }
+
+    /// Regression: when the AD engine refused to start because another run
+    /// held its claim (cron, CLI, another replica), the console recorded a
+    /// spurious Failed row beside the run that was going fine. A refusal is
+    /// not a run, so nothing is recorded.
+    #[tokio::test]
+    async fn an_ad_sync_refused_for_a_running_one_records_no_failure() {
+        use chalk_core::models::ad_sync::AdSyncRunStatus;
+        let state = test_state().await;
+        let mut config = state.config.clone();
+        config.ad_sync.enabled = true;
+        let running = state
+            .repo
+            .claim_ad_sync_run(false, chrono::Utc::now() - chrono::Duration::hours(1))
+            .await
+            .unwrap()
+            .expect("the first claim wins");
+        sync_settings::run_ad_sync_from_console(state.repo.clone(), &config).await;
+        let runs = state.repo.list_ad_sync_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 1, "no second row: {runs:?}");
+        assert_eq!(runs[0].id, running.id);
+        assert_eq!(runs[0].status, AdSyncRunStatus::Running);
     }
 
     /// A crashed sync's Running row is settled by the watcher.

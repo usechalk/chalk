@@ -1020,33 +1020,49 @@ pub async fn ad_sync_trigger(State(state): State<Arc<AppState>>) -> AdSyncResult
     let config = state.config.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        tracing::info!("Background AD sync started");
-        match crate::run_ad_sync_for_tenant(repo.clone(), &config).await {
-            Ok(()) => tracing::info!("Background AD sync finished"),
-            Err(e) => {
-                tracing::error!("Background AD sync failed before the engine ran: {e}");
-                if let Ok(run) = repo.create_ad_sync_run(false).await {
-                    let _ = repo
-                        .update_ad_sync_run(
-                            &run.id,
-                            AdSyncRunStatus::Failed,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            1,
-                            Some(&e.to_string()),
-                        )
-                        .await;
-                }
-            }
-        }
+        run_ad_sync_from_console(repo, &config).await;
     });
     AdSyncResultTemplate {
         message: "AD sync started in the background. Refresh the history below to follow it."
             .to_string(),
+    }
+}
+
+/// The background half of [`ad_sync_trigger`]: run the sync and, when it
+/// fails before the engine recorded anything, leave a Failed row so the
+/// history shows why. The engine's refusal because another run (the cron
+/// loop, the CLI, another replica) holds the claim is not a failure: no run
+/// happened, so none is recorded — that used to add a spurious Failed row
+/// beside the run that was in fact going fine.
+pub(crate) async fn run_ad_sync_from_console(
+    repo: Arc<dyn chalk_core::db::repository::ChalkRepository>,
+    config: &chalk_core::config::ChalkConfig,
+) {
+    tracing::info!("Background AD sync started");
+    match crate::run_ad_sync_for_tenant(repo.clone(), config).await {
+        Ok(()) => tracing::info!("Background AD sync finished"),
+        Err(e) if crate::is_concurrent_run_refusal(&e) => {
+            tracing::info!("AD sync not started: {e}");
+        }
+        Err(e) => {
+            tracing::error!("Background AD sync failed before the engine ran: {e}");
+            if let Ok(run) = repo.create_ad_sync_run(false).await {
+                let _ = repo
+                    .update_ad_sync_run(
+                        &run.id,
+                        AdSyncRunStatus::Failed,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        1,
+                        Some(&e.to_string()),
+                    )
+                    .await;
+            }
+        }
     }
 }
 
