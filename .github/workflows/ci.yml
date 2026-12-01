@@ -164,8 +164,11 @@ jobs:
       # Dependencies change rarely, so most runs compile only our crates.
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release
-        run: cargo build --release
+      # The `dist` profile is what release.yml and the Dockerfile ship
+      # (Cargo.toml explains it), so CI builds exactly that, not a profile
+      # nobody runs. It also compiles faster than plain --release.
+      - name: Build release (dist profile)
+        run: cargo build -p chalk-cli --profile dist --locked
 
   # TLA+ formal verification (formal/README.md). Its own job so TLC runs in
   # parallel with the Rust build instead of behind it. The conformance tests

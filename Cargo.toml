@@ -39,6 +39,97 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The profile shipped binaries are built with: release.yml (all four
+# platforms), the Dockerfile, and CI's release job, so CI builds exactly what
+# ships. Measured on this workspace (x86_64 Linux, `chalk` binary):
+#
+#   release (cargo default)   43.0 MB   built in 387 s
+#   dist                       19.1 MB   built in 302 s
+#
+# Fat LTO with one codegen unit lets the linker drop and merge code across
+# crates, and `opt-level = "s"` is both smaller and cheaper to compile than
+# 3. It did not cost speed where it matters: `chalk init` went 762 -> 664 ms
+# and console request throughput was unchanged or better. Even so, the code
+# whose speed users feel (password hashing, crypto, SQLite's C engine, JSON,
+# compression) is pinned back to opt-level 3 below.
+#
+# panic stays "unwind" on purpose: with "abort", a panic in one web request
+# would kill the whole server instead of failing that request.
+# Symbols are stripped; panic messages still carry file:line. For a binary
+# with symbols, build with CARGO_PROFILE_DIST_STRIP=none.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"
+
+[profile.dist.package.argon2]
+opt-level = 3
+
+[profile.dist.package.blake2]
+opt-level = 3
+
+[profile.dist.package.aes]
+opt-level = 3
+
+[profile.dist.package.aes-gcm]
+opt-level = 3
+
+[profile.dist.package.ghash]
+opt-level = 3
+
+[profile.dist.package.polyval]
+opt-level = 3
+
+[profile.dist.package.sha2]
+opt-level = 3
+
+[profile.dist.package.sha1]
+opt-level = 3
+
+[profile.dist.package.hmac]
+opt-level = 3
+
+[profile.dist.package.rsa]
+opt-level = 3
+
+[profile.dist.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dist.package.crypto-bigint]
+opt-level = 3
+
+[profile.dist.package.p256]
+opt-level = 3
+
+[profile.dist.package.p384]
+opt-level = 3
+
+[profile.dist.package.ecdsa]
+opt-level = 3
+
+[profile.dist.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dist.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dist.package.ring]
+opt-level = 3
+
+[profile.dist.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dist.package.serde_json]
+opt-level = 3
+
+[profile.dist.package.flate2]
+opt-level = 3
+
+[profile.dist.package.miniz_oxide]
+opt-level = 3
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

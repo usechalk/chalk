@@ -141,6 +141,10 @@ git clone https://github.com/usechalk/chalk.git
 cd chalk
 cargo build --release
 # Binary at target/release/chalk
+
+# Or the smaller binary the releases ship (link-time optimized, ~19 MB):
+cargo build --profile dist
+# Binary at target/dist/chalk
 ```
 
 Docker Compose can build the image from this checkout, which is the working
