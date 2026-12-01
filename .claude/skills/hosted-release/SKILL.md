@@ -18,7 +18,10 @@ to the droplet automatically on tag push.
    `chalk-services`; those come from the same git tag as path dependencies
    inside it, so they need no pin of their own, and every `chalk_core::`
    path (including the repository traits the tenant wrappers implement)
-   still names the same item.
+   still names the same item. The one hosted change the split needs, on the
+   first pin past 1.48.0: `tests/wrapper_forwarding.rs` reads the traits'
+   source by path, which moved from `chalk-core`'s `src/db/repository.rs`
+   to `chalk-model`'s `src/repository.rs` (`package_dir("chalk-model")`).
 2. `cargo update -p chalk-core -p chalk-console -p chalk-idp -p chalk-google-sync`,
    build, test, including the `--ignored` Postgres suites
    (`CHALK_TEST_POSTGRES_URL`).
