@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::Status;
+use super::common::{wire, Status};
 
 /// OneRoster Course entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -13,7 +13,12 @@ pub struct Course {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
     pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// OneRoster 1.1 sends this as a GUIDRef to the school-year session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_ref_id"
+    )]
     pub school_year: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub course_code: Option<String>,
@@ -21,6 +26,7 @@ pub struct Course {
     pub grades: Vec<String>,
     #[serde(default)]
     pub subjects: Vec<String>,
+    #[serde(deserialize_with = "wire::ref_id")]
     pub org: String,
 }
 

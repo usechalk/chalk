@@ -1,7 +1,7 @@
 //! TOML-based configuration system for Chalk.
 
 use crate::error::{ChalkError, Result};
-use crate::webhooks::models::{WebhookMode, WebhookSecurityMode};
+use crate::webhooks::models::{EntityType, WebhookMode, WebhookScoping, WebhookSecurityMode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -919,12 +919,21 @@ fn default_sso_enabled() -> bool {
 }
 
 /// Configuration for a webhook endpoint defined in TOML.
+///
+/// Unknown keys are an error, not ignored. Every key here narrows what a
+/// third party receives or how it is protected, so a misspelt one silently
+/// dropped is a privacy leak: the partner documentation's own example wrote
+/// `security_mode = "encrypted"` and a `[webhooks.scoping]` table, both of
+/// which used to be ignored — PII then went out signed-but-plaintext and
+/// unfiltered. Both spellings are now accepted, and anything else fails
+/// loudly at load.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     pub name: String,
     pub url: String,
     pub secret: String,
-    #[serde(default = "default_webhook_security")]
+    #[serde(default = "default_webhook_security", alias = "security_mode")]
     pub security: WebhookSecurityMode,
     #[serde(default = "default_webhook_mode")]
     pub mode: WebhookMode,
@@ -938,6 +947,131 @@ pub struct WebhookConfig {
     pub excluded_fields: Vec<String>,
     #[serde(default)]
     pub org_sourced_ids: Vec<String>,
+    /// The documented `[webhooks.scoping]` table. Equivalent to the flat
+    /// keys above; using both in one block is rejected as ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoping: Option<WebhookScopingConfig>,
+}
+
+/// `[webhooks.scoping]`: the same four filters as the flat keys.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookScopingConfig {
+    #[serde(default)]
+    pub entity_types: Vec<String>,
+    #[serde(default)]
+    pub org_sourced_ids: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub excluded_fields: Vec<String>,
+}
+
+impl WebhookScopingConfig {
+    fn is_empty(&self) -> bool {
+        self.entity_types.is_empty()
+            && self.org_sourced_ids.is_empty()
+            && self.roles.is_empty()
+            && self.excluded_fields.is_empty()
+    }
+}
+
+/// Lowercase, alphanumeric-and-dash form of a webhook name.
+pub fn webhook_slug(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+impl WebhookConfig {
+    /// The endpoint id this block is stored under. Two blocks with the same
+    /// id would overwrite each other, so [`ChalkConfig::validate`] rejects
+    /// that.
+    pub fn endpoint_id(&self) -> String {
+        format!("toml-{}", webhook_slug(&self.name))
+    }
+
+    /// The filters this block configures, from the flat keys or the nested
+    /// table.
+    ///
+    /// Fails closed: an entity type that is not one Chalk knows is an error.
+    /// It used to be dropped, and dropping the only entry of
+    /// `entity_types = ["users"]` left an empty list — which means *every*
+    /// type, demographics included.
+    pub fn scoping(&self) -> Result<WebhookScoping> {
+        let flat = WebhookScopingConfig {
+            entity_types: self.entity_types.clone(),
+            org_sourced_ids: self.org_sourced_ids.clone(),
+            roles: self.roles.clone(),
+            excluded_fields: self.excluded_fields.clone(),
+        };
+        let chosen = match &self.scoping {
+            Some(nested) if !flat.is_empty() && !nested.is_empty() => {
+                return Err(ChalkError::Config(format!(
+                    "webhook '{}' sets scoping both inline and in [webhooks.scoping]; use one",
+                    self.name
+                )))
+            }
+            Some(nested) if !nested.is_empty() => nested,
+            _ => &flat,
+        };
+        let entity_types = chosen
+            .entity_types
+            .iter()
+            .map(|s| {
+                EntityType::parse(s).ok_or_else(|| {
+                    ChalkError::Config(format!(
+                        "webhook '{}': unknown entity type '{s}' (valid: {})",
+                        self.name,
+                        EntityType::ALL.map(|t| t.as_str()).join(", ")
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(WebhookScoping {
+            entity_types,
+            org_sourced_ids: chosen.org_sourced_ids.clone(),
+            roles: chosen.roles.clone(),
+            excluded_fields: chosen.excluded_fields.clone(),
+        })
+    }
+
+    /// Everything about one block that can be checked without the others.
+    fn validate(&self) -> Result<()> {
+        if webhook_slug(&self.name).is_empty() {
+            return Err(ChalkError::Config(format!(
+                "webhook name '{}' must contain a letter or digit",
+                self.name
+            )));
+        }
+        if !is_http_url(&self.url) {
+            return Err(ChalkError::Config(format!(
+                "webhook '{}': url must be an http:// or https:// URL",
+                self.name
+            )));
+        }
+        if self.secret.trim().is_empty() {
+            return Err(ChalkError::Config(format!(
+                "webhook '{}': secret must not be empty -- an empty HMAC key lets anyone forge deliveries",
+                self.name
+            )));
+        }
+        self.scoping().map(|_| ())
+    }
+}
+
+/// An absolute `http://` or `https://` URL with a host.
+pub fn is_http_url(s: &str) -> bool {
+    let rest = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"));
+    rest.is_some_and(|r| {
+        let host = r.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty() && !r.chars().any(char::is_whitespace)
+    })
 }
 
 fn default_webhook_security() -> WebhookSecurityMode {
@@ -1159,6 +1293,19 @@ impl ChalkConfig {
                          '/': {filter}"
                     )));
                 }
+            }
+        }
+
+        // Webhook validation: each block on its own, then the ids, which
+        // must be unique or one block silently replaces another.
+        let mut webhook_ids = std::collections::BTreeSet::new();
+        for webhook in &self.webhooks {
+            webhook.validate()?;
+            if !webhook_ids.insert(webhook.endpoint_id()) {
+                return Err(ChalkError::Config(format!(
+                    "two [[webhooks]] blocks resolve to the id '{}'; give them distinct names",
+                    webhook.endpoint_id()
+                )));
             }
         }
 

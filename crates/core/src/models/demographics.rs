@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::{Sex, Status};
+use super::common::{wire, Sex, Status};
 
 /// OneRoster Demographics entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -16,19 +16,47 @@ pub struct Demographics {
     pub birth_date: Option<NaiveDate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sex: Option<Sex>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub american_indian_or_alaska_native: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub asian: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub black_or_african_american: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub native_hawaiian_or_other_pacific_islander: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub white: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub demographic_race_two_or_more_races: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_bool"
+    )]
     pub hispanic_or_latino_ethnicity: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country_of_birth_code: Option<String>,

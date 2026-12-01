@@ -62,8 +62,9 @@ ASSUME ModelPriorities \subseteq Priorities /\ ModelPriorities # {}
 CommentKinds  == {"staff", "requester_portal", "requester_email", "third_party_email"}
 CommentSource == [staff |-> "portal", requester_portal |-> "portal",
                   requester_email |-> "email", third_party_email |-> "email"]
-\* How the requester is identified on the row: a roster id, an address, or both.
-ReqKinds == {"roster_only", "roster_and_email", "email_only"}
+\* How the requester is identified on the row: a roster id, or only an
+\* address (mailed in by someone with no roster row, or unauthenticated).
+ReqKinds == {"roster", "email_only"}
 
 VARIABLES
     status, priority, slaFor,       \* the row
@@ -150,12 +151,14 @@ TechFinishReclassify(x, p) ==
 \* carry their own SQL, and disagreed: Postgres' `IS DISTINCT FROM` never
 \* stamped a console reply on an email-only ticket, and both stamped the
 \* requester's own emailed follow-up.)
-\* The requester has roster row "u" and address "u@x"; a console reply has
-\* neither; the portal reply carries the signed-in user's id and address;
-\* an email reply carries its address and, only when the domain
-\* authenticated, the roster id.
+\* The requester has roster row "u" and address "u@x" (the row's
+\* requester_email, else the roster user's own address, so a roster ticket
+\* raised without an address still recognises its requester's mail); a
+\* console reply has neither; the portal reply carries the signed-in user's
+\* id and address; an email reply carries its address and, only when the
+\* domain authenticated, the roster id.
 ReqSid   == IF reqKind = "email_only" THEN "null" ELSE "u"
-ReqEmail == IF reqKind = "roster_only" THEN "null" ELSE "u@x"
+ReqEmail == "u@x"
 AuthorSid(kind, auth) ==
     CASE kind = "staff"             -> "null"
       [] kind = "requester_portal"  -> "u"

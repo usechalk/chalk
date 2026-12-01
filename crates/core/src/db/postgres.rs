@@ -5365,17 +5365,22 @@ impl ChargeRepository for PostgresRepository {
         id: &str,
         status: ChargeStatus,
         insurance_applied: bool,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        // Compare-and-set: only an outstanding charge changes disposition.
+        if !ChargeStatus::Assessed.can_transition_to(status) {
+            return Ok(false);
+        }
+        let result = sqlx::query(
             "UPDATE charges SET status = $1, insurance_applied = $2, updated_at = now() \
-             WHERE id = $3",
+             WHERE id = $3 AND status = $4",
         )
         .bind(status.as_str())
         .bind(insurance_applied)
         .bind(id)
+        .bind(ChargeStatus::Assessed.as_str())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -6040,6 +6045,26 @@ fn ticket_where(filter: &TicketFilter, scope: &TicketScope) -> PgWhere {
     }
     if let Some(v) = &filter.requester_user_sourced_id {
         w.eq("requester_user_sourced_id", PgBind::Text(v.clone()));
+    }
+    if let Some(who) = &filter.requested_by {
+        // Either identity, matching `RequesterMatch::matches` row for row.
+        let n = w.next_idx();
+        match who.email_lowercase() {
+            Some(email) => w.raw(
+                format!(
+                    "(requester_user_sourced_id = ${n} OR LOWER(TRIM(requester_email)) = ${})",
+                    n + 1
+                ),
+                vec![
+                    PgBind::Text(who.user_sourced_id.clone()),
+                    PgBind::Text(email),
+                ],
+            ),
+            None => w.raw(
+                format!("requester_user_sourced_id = ${n}"),
+                vec![PgBind::Text(who.user_sourced_id.clone())],
+            ),
+        }
     }
     if let Some(v) = &filter.school_org_sourced_id {
         w.eq("school_org_sourced_id", PgBind::Text(v.clone()));
@@ -7064,35 +7089,31 @@ impl ItemRepository for PostgresRepository {
         item_id: &str,
         repair_id: &str,
         quantity: i64,
-    ) -> Result<Option<RepairPart>> {
+    ) -> Result<Option<(RepairPart, StockLevel)>> {
         if quantity <= 0 {
             return Ok(None);
         }
         let mut tx = self.pool.begin().await?;
-        let item = sqlx::query("SELECT * FROM items WHERE id = $1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(item) = item else {
+        // Without the row lock, READ COMMITTED lets two repairs read the same
+        // availability and both insert: the shelf overdraws (SQLite's single
+        // writer happened to hide this; Postgres does not).
+        let Some(stock) = pg_lock_item_stock(&mut tx, item_id).await? else {
             return Ok(None);
         };
-        let total: i64 = item.get("quantity_total");
-        let issued: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0) FROM item_holdings \
-             WHERE item_id = $1 AND returned_at IS NULL",
+        // A closed repair's parts list is a record: refuse rather than append
+        // to it. The no-op UPDATE also takes the repair row's lock, so a
+        // concurrent close waits for this consumption or wins outright.
+        let open = sqlx::query(
+            "UPDATE repair_records SET closed_at = closed_at WHERE id = $1 AND closed_at IS NULL",
         )
-        .bind(item_id)
-        .fetch_one(&mut *tx)
+        .bind(repair_id)
+        .execute(&mut *tx)
         .await?;
-        let consumed: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(quantity), 0) FROM repair_parts WHERE item_id = $1",
-        )
-        .bind(item_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if total - issued - consumed < quantity {
+        if open.rows_affected() == 0 || stock.available() < quantity {
+            tx.rollback().await?;
             return Ok(None);
         }
+        let item = &stock.row;
         let part = RepairPart {
             id: uuid::Uuid::new_v4().to_string(),
             repair_id: repair_id.to_string(),
@@ -7116,7 +7137,11 @@ impl ItemRepository for PostgresRepository {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(Some(part))
+        let level = StockLevel {
+            before: stock.available(),
+            after: stock.available() - quantity,
+        };
+        Ok(Some((part, level)))
     }
 
     async fn list_repair_parts(&self, repair_id: &str) -> Result<Vec<RepairPart>> {
@@ -7139,7 +7164,18 @@ impl ItemRepository for PostgresRepository {
             .collect())
     }
 
-    async fn create_holding(&self, holding: &ItemHolding) -> Result<()> {
+    async fn create_holding(&self, holding: &ItemHolding) -> Result<Option<StockLevel>> {
+        if holding.quantity <= 0 {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = pg_lock_item_stock(&mut tx, &holding.item_id).await? else {
+            return Ok(None);
+        };
+        if stock.available() < holding.quantity {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         sqlx::query(
             "INSERT INTO item_holdings (id, item_id, user_sourced_id, quantity, issued_at, returned_at, actor) \
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -7151,17 +7187,22 @@ impl ItemRepository for PostgresRepository {
         .bind(holding.issued_at)
         .bind(holding.returned_at)
         .bind(&holding.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: stock.available() - holding.quantity,
+        }))
     }
 
-    async fn return_holding(&self, id: &str) -> Result<bool> {
+    async fn return_holding(&self, item_id: &str, id: &str) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE item_holdings SET returned_at = $2 \
-             WHERE id = $1 AND returned_at IS NULL",
+            "UPDATE item_holdings SET returned_at = $3 \
+             WHERE id = $1 AND item_id = $2 AND returned_at IS NULL",
         )
         .bind(id)
+        .bind(item_id)
         .bind(Utc::now())
         .execute(&self.pool)
         .await?;
@@ -7189,18 +7230,88 @@ impl ItemRepository for PostgresRepository {
     }
 }
 
+/// One item's stock, read inside a transaction that holds its row lock.
+struct PgLockedStock {
+    row: PgRow,
+    total: i64,
+    issued: i64,
+    consumed: i64,
+}
+
+impl PgLockedStock {
+    fn available(&self) -> i64 {
+        self.total - self.issued - self.consumed
+    }
+}
+
+/// Take the item's row lock, then read its stock. `None` when the item does
+/// not exist. Same shape as the SQLite driver's `lock_item_stock`: the no-op
+/// `UPDATE` comes first so the reads after it cannot interleave with another
+/// stock movement on the same item.
+async fn pg_lock_item_stock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    item_id: &str,
+) -> Result<Option<PgLockedStock>> {
+    let locked = sqlx::query("UPDATE items SET updated_at = updated_at WHERE id = $1")
+        .bind(item_id)
+        .execute(&mut **tx)
+        .await?;
+    if locked.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let row = sqlx::query("SELECT * FROM items WHERE id = $1")
+        .bind(item_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let issued: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM item_holdings \
+         WHERE item_id = $1 AND returned_at IS NULL",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let consumed: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(quantity), 0)::BIGINT FROM repair_parts WHERE item_id = $1",
+    )
+    .bind(item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some(PgLockedStock {
+        total: row.get("quantity_total"),
+        row,
+        issued,
+        consumed,
+    }))
+}
+
 #[async_trait]
 impl AttestationRepository for PostgresRepository {
     async fn create_attestation(&self, a: &Attestation) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the loan row (a no-op write) and learn whether it is still
+        // open: an ask is only ever about an open loan, and under READ
+        // COMMITTED the duplicate check below is only race-free behind it.
+        let open = sqlx::query(
+            "UPDATE custody_records SET checked_in_at = checked_in_at \
+             WHERE id = $1 AND checked_in_at IS NULL",
+        )
+        .bind(&a.custody_id)
+        .execute(&mut *tx)
+        .await?;
+        if open.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         // Nag, never duplicate: an open ask for the same loan wins.
         let existing: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM custody_attestations \
              WHERE custody_id = $1 AND responded_at IS NULL",
         )
         .bind(&a.custody_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         if existing > 0 {
+            tx.rollback().await?;
             return Ok(false);
         }
         sqlx::query(
@@ -7217,8 +7328,9 @@ impl AttestationRepository for PostgresRepository {
         .bind(a.condition.map(|c| c.as_str()))
         .bind(&a.note)
         .bind(&a.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -7324,6 +7436,86 @@ impl CustodyRepository for PostgresRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn check_out_custody(
+        &self,
+        record: &CustodyRecord,
+        patch: &AssetPatch,
+        event: &NewAssetEvent,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // The asset write first: its row lock serializes this with any other
+        // desk's check-out or check-in of the same device, so the open-loan
+        // check below cannot go stale before the insert.
+        if !update_asset_on(&mut *tx, &record.asset_id, patch, &[]).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM custody_records WHERE asset_id = $1 AND checked_in_at IS NULL",
+        )
+        .bind(&record.asset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        super::dyn_query(&format!(
+            "INSERT INTO custody_records ({PG_CUSTODY_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)"
+        ))
+        .bind(&record.id)
+        .bind(&record.asset_id)
+        .bind(&record.user_sourced_id)
+        .bind(record.checked_out_at)
+        .bind(record.due_at)
+        .bind(record.checked_in_at)
+        .bind(&record.condition_out)
+        .bind(&record.condition_in)
+        .bind(record.agreement_acknowledged)
+        .bind(&record.actor)
+        .bind(record.loaner)
+        .bind(&record.signature_png)
+        .bind(record.signed_at)
+        .execute(&mut *tx)
+        .await?;
+        append_event_on(&mut *tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn check_in_custody(
+        &self,
+        custody_id: &str,
+        asset_id: &str,
+        condition_in: Option<&str>,
+        patch: &AssetPatch,
+        event: &NewAssetEvent,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if !update_asset_on(&mut *tx, asset_id, patch, &[]).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let closed = sqlx::query(
+            "UPDATE custody_records SET checked_in_at = $1, condition_in = $2 \
+             WHERE id = $3 AND asset_id = $4 AND checked_in_at IS NULL",
+        )
+        .bind(Utc::now())
+        .bind(condition_in)
+        .bind(custody_id)
+        .bind(asset_id)
+        .execute(&mut *tx)
+        .await?;
+        if closed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        append_event_on(&mut *tx, event).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn custody_history_for_asset(&self, asset_id: &str) -> Result<Vec<CustodyRecord>> {
         let rows = super::dyn_query(&format!(
             "SELECT {PG_CUSTODY_COLUMNS} FROM custody_records \
@@ -7366,7 +7558,24 @@ const PG_REPAIR_COLUMNS: &str =
 
 #[async_trait]
 impl RepairRepository for PostgresRepository {
-    async fn create_repair(&self, record: &RepairRecord) -> Result<()> {
+    async fn create_repair(&self, record: &RepairRecord) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the asset row (a no-op write) before looking for an open
+        // repair, so two "Open repair" posts cannot both see none.
+        let asset = sqlx::query("UPDATE assets SET updated_at = updated_at WHERE id = $1")
+            .bind(&record.asset_id)
+            .execute(&mut *tx)
+            .await?;
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM repair_records WHERE asset_id = $1 AND closed_at IS NULL",
+        )
+        .bind(&record.asset_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if asset.rows_affected() == 0 || open.is_some() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         super::dyn_query(&format!(
             "INSERT INTO repair_records ({PG_REPAIR_COLUMNS}) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
@@ -7380,9 +7589,10 @@ impl RepairRepository for PostgresRepository {
         .bind(record.closed_at)
         .bind(record.cost_cents)
         .bind(&record.actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn open_repair_for_asset(&self, asset_id: &str) -> Result<Option<RepairRecord>> {

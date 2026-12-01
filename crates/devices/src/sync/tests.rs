@@ -16,7 +16,7 @@ use chalk_core::models::asset::{
 };
 use chalk_core::models::common::{RoleType, Status};
 use chalk_core::models::device_sync::{DeviceSyncRun, DeviceSyncRunStatus};
-use chalk_core::models::page::Page;
+use chalk_core::models::page::{Page, PageRequest};
 use chalk_core::models::sync::UserCounts;
 use chalk_core::models::user::User;
 use chalk_google_sync::backoff::{RateLimiter, RetryPolicy};
@@ -201,25 +201,38 @@ impl AssetRepository for FakeAssets {
         }
     }
 
-    /// The sync engine reconciles machine state and never takes this path —
-    /// the compound op exists for operator-initiated changes in the console.
-    /// Recording the event alongside the patch keeps the fake honest if the
-    /// engine ever does start using it.
     async fn apply_patch_with_event(
         &self,
         id: &str,
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
+        self.apply_patch_if_match_state(id, &[], patch, std::slice::from_ref(event))
+            .await
+    }
+
+    /// The engine writes every assignment through here, guarded on the row
+    /// still being in an automatic state. The fake honours the guard exactly
+    /// as the SQL `WHERE match_state IN (...)` does.
+    async fn apply_patch_if_match_state(
+        &self,
+        id: &str,
+        expected: &[MatchState],
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
         let mut rows = self.rows.lock().unwrap();
         match rows.iter_mut().find(|a| a.id == id) {
-            Some(asset) => {
+            Some(asset) if expected.is_empty() || expected.contains(&asset.match_state) => {
                 apply_patch(asset, patch);
                 drop(rows);
-                self.compound_events.lock().unwrap().push(event.clone());
+                self.compound_events
+                    .lock()
+                    .unwrap()
+                    .extend(events.iter().cloned());
                 Ok(true)
             }
-            None => Ok(false),
+            _ => Ok(false),
         }
     }
 }

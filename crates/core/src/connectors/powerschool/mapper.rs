@@ -1,3 +1,4 @@
+use crate::connectors::RosterNormalizer;
 use crate::models::{
     academic_session::AcademicSession, class::Class, course::Course, demographics::Demographics,
     enrollment::Enrollment, org::Org, user::User,
@@ -10,11 +11,6 @@ use crate::models::{
 pub struct PowerSchoolMapper;
 
 impl PowerSchoolMapper {
-    /// Normalize a list of orgs from the API.
-    pub fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org> {
-        orgs.into_iter().map(Self::normalize_org).collect()
-    }
-
     /// Normalize a single org.
     fn normalize_org(mut org: Org) -> Org {
         org.sourced_id = org.sourced_id.trim().to_string();
@@ -28,14 +24,6 @@ impl PowerSchoolMapper {
             .map(|c| c.trim().to_string())
             .collect();
         org
-    }
-
-    /// Normalize a list of academic sessions from the API.
-    pub fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession> {
-        sessions
-            .into_iter()
-            .map(Self::normalize_academic_session)
-            .collect()
     }
 
     /// Normalize a single academic session.
@@ -52,11 +40,6 @@ impl PowerSchoolMapper {
             .map(|c| c.trim().to_string())
             .collect();
         session
-    }
-
-    /// Normalize a list of users from the API.
-    pub fn normalize_users(users: Vec<User>) -> Vec<User> {
-        users.into_iter().map(Self::normalize_user).collect()
     }
 
     /// Normalize a single user.
@@ -84,11 +67,6 @@ impl PowerSchoolMapper {
         user
     }
 
-    /// Normalize a list of courses from the API.
-    pub fn normalize_courses(courses: Vec<Course>) -> Vec<Course> {
-        courses.into_iter().map(Self::normalize_course).collect()
-    }
-
     /// Normalize a single course.
     fn normalize_course(mut course: Course) -> Course {
         course.sourced_id = course.sourced_id.trim().to_string();
@@ -98,11 +76,6 @@ impl PowerSchoolMapper {
             *code = code.trim().to_string();
         }
         course
-    }
-
-    /// Normalize a list of classes from the API.
-    pub fn normalize_classes(classes: Vec<Class>) -> Vec<Class> {
-        classes.into_iter().map(Self::normalize_class).collect()
     }
 
     /// Normalize a single class.
@@ -122,14 +95,6 @@ impl PowerSchoolMapper {
         class
     }
 
-    /// Normalize a list of enrollments from the API.
-    pub fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment> {
-        enrollments
-            .into_iter()
-            .map(Self::normalize_enrollment)
-            .collect()
-    }
-
     /// Normalize a single enrollment.
     fn normalize_enrollment(mut enrollment: Enrollment) -> Enrollment {
         enrollment.sourced_id = enrollment.sourced_id.trim().to_string();
@@ -137,14 +102,6 @@ impl PowerSchoolMapper {
         enrollment.class = enrollment.class.trim().to_string();
         enrollment.school = enrollment.school.trim().to_string();
         enrollment
-    }
-
-    /// Normalize a list of demographics from the API.
-    pub fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics> {
-        demographics
-            .into_iter()
-            .map(Self::normalize_demographic)
-            .collect()
     }
 
     /// Normalize a single demographics record.
@@ -160,6 +117,52 @@ impl PowerSchoolMapper {
             *city = city.trim().to_string();
         }
         demo
+    }
+}
+
+impl RosterNormalizer for PowerSchoolMapper {
+    /// Normalize a list of orgs from the API.
+    fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org> {
+        orgs.into_iter().map(Self::normalize_org).collect()
+    }
+
+    /// Normalize a list of academic sessions from the API.
+    fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession> {
+        sessions
+            .into_iter()
+            .map(Self::normalize_academic_session)
+            .collect()
+    }
+
+    /// Normalize a list of users from the API.
+    fn normalize_users(users: Vec<User>) -> Vec<User> {
+        users.into_iter().map(Self::normalize_user).collect()
+    }
+
+    /// Normalize a list of courses from the API.
+    fn normalize_courses(courses: Vec<Course>) -> Vec<Course> {
+        courses.into_iter().map(Self::normalize_course).collect()
+    }
+
+    /// Normalize a list of classes from the API.
+    fn normalize_classes(classes: Vec<Class>) -> Vec<Class> {
+        classes.into_iter().map(Self::normalize_class).collect()
+    }
+
+    /// Normalize a list of enrollments from the API.
+    fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment> {
+        enrollments
+            .into_iter()
+            .map(Self::normalize_enrollment)
+            .collect()
+    }
+
+    /// Normalize a list of demographics from the API.
+    fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics> {
+        demographics
+            .into_iter()
+            .map(Self::normalize_demographic)
+            .collect()
     }
 }
 

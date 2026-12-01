@@ -63,10 +63,12 @@ VARIABLES
     pc,         \* [Redeemers -> step]
     req,        \* [Redeemers -> what that request presented and read]
     issued,     \* [CodeIds -> Nat]: token responses produced per code
-    redirects,  \* set of <<client, uri>> the IdP sent a browser to
-    grants      \* set of <<protocol, client, partnerEnabled>> bearer accepts
+    redirect,   \* the last <<client, uri>> the IdP sent a browser to, or NONE
+    grant       \* the last <<protocol, client, partnerEnabled>> a bearer API
+                \* accepted, or NONE (the last one suffices: the invariant is
+                \* checked in every state, so every grant is inspected)
 
-vars == <<enabled, active, codes, meta, tokens, pc, req, issued, redirects, grants>>
+vars == <<enabled, active, codes, meta, tokens, pc, req, issued, redirect, grant>>
 
 Row == [client: Clients, user: Users, uri: Uris, expired: BOOLEAN, entitled: BOOLEAN]
 Steps == {"idle", "looked_up", "consumed", "done"}
@@ -78,8 +80,8 @@ TypeOK ==
     /\ \A k \in CodeIds : meta[k] \in Row \cup {NONE}
     /\ pc \in [Redeemers -> Steps]
     /\ issued \in [CodeIds -> Nat]
-    /\ redirects \subseteq (Clients \X Uris)
-    /\ grants \subseteq (TokenProtocols \X Clients \X BOOLEAN)
+    /\ redirect \in (Clients \X Uris) \cup {NONE}
+    /\ grant \in (TokenProtocols \X Clients \X BOOLEAN) \cup {NONE}
 
 Init ==
     /\ enabled = [c \in Clients |-> TRUE]
@@ -90,8 +92,8 @@ Init ==
     /\ pc = [r \in Redeemers |-> "idle"]
     /\ req = [r \in Redeemers |-> [code |-> NONE, client |-> NONE, uri |-> NONE, row |-> NONE]]
     /\ issued = [k \in CodeIds |-> 0]
-    /\ redirects = {}
-    /\ grants = {}
+    /\ redirect = NONE
+    /\ grant = NONE
 
 Fresh == {k \in CodeIds : meta[k] = NONE}
 
@@ -109,16 +111,16 @@ Authorize(u, c, uri) ==
             IN /\ codes' = [codes EXCEPT ![k] = row]
                /\ meta' = [meta EXCEPT ![k] = row]
        ELSE UNCHANGED <<codes, meta>>
-    /\ redirects' = redirects \cup {<<c, uri>>}
-    /\ UNCHANGED <<enabled, active, tokens, pc, req, issued, grants>>
+    /\ redirect' = <<c, uri>>
+    /\ UNCHANGED <<enabled, active, tokens, pc, req, issued, grant>>
 
 (* The consent page's deny button: the client and redirect_uri are         *)
 (* validated exactly as on approve before anything is redirected.          *)
 Deny(c, uri) ==
     /\ enabled[c]
     /\ uri \in Registered
-    /\ redirects' = redirects \cup {<<c, uri>>}
-    /\ UNCHANGED <<enabled, active, codes, meta, tokens, pc, req, issued, grants>>
+    /\ redirect' = <<c, uri>>
+    /\ UNCHANGED <<enabled, active, codes, meta, tokens, pc, req, issued, grant>>
 
 (* Token endpoint step 1: client c authenticated, presents code k with     *)
 (* redirect_uri uri; the row is read.                                      *)
@@ -128,7 +130,7 @@ Lookup(r, k, c, uri) ==
     /\ enabled[c]
     /\ req' = [req EXCEPT ![r] = [code |-> k, client |-> c, uri |-> uri, row |-> codes[k]]]
     /\ pc' = [pc EXCEPT ![r] = IF codes[k] = NONE THEN "done" ELSE "looked_up"]
-    /\ UNCHANGED <<enabled, active, codes, meta, tokens, issued, redirects, grants>>
+    /\ UNCHANGED <<enabled, active, codes, meta, tokens, issued, redirect, grant>>
 
 (* Step 2: DELETE the row. Only the request whose DELETE removed it may go *)
 (* on; one that lost the race is "not_found" (delete_oidc_code's bool).    *)
@@ -136,7 +138,7 @@ Consume(r) ==
     /\ pc[r] = "looked_up"
     /\ codes' = [codes EXCEPT ![req[r].code] = NONE]
     /\ pc' = [pc EXCEPT ![r] = IF codes[req[r].code] # NONE THEN "consumed" ELSE "done"]
-    /\ UNCHANGED <<enabled, active, meta, tokens, req, issued, redirects, grants>>
+    /\ UNCHANGED <<enabled, active, meta, tokens, req, issued, redirect, grant>>
 
 (* Step 3: validate against the row read and the clock now, then issue.    *)
 Issue(r) ==
@@ -151,7 +153,7 @@ Issue(r) ==
                /\ issued' = [issued EXCEPT ![k] = @ + 1]
           ELSE UNCHANGED <<tokens, issued>>
     /\ pc' = [pc EXCEPT ![r] = "done"]
-    /\ UNCHANGED <<enabled, active, codes, meta, req, redirects, grants>>
+    /\ UNCHANGED <<enabled, active, codes, meta, req, redirect, grant>>
 
 (* A protocol's API (userinfo, /v3.0/me, /v2/my/info) accepts bearer t     *)
 (* only if it is an unexpired access_tokens row issued to an enabled       *)
@@ -161,31 +163,31 @@ UseToken(p, t) ==
     /\ ~t.expired
     /\ Proto[t.client] = p
     /\ enabled[t.client]
-    /\ grants' = grants \cup {<<p, t.client, enabled[t.client]>>}
-    /\ UNCHANGED <<enabled, active, codes, meta, tokens, pc, req, issued, redirects>>
+    /\ grant' = <<p, t.client, enabled[t.client]>>
+    /\ UNCHANGED <<enabled, active, codes, meta, tokens, pc, req, issued, redirect>>
 
 ExpireCode(k) ==
     /\ meta[k] # NONE
     /\ ~meta[k].expired
     /\ meta' = [meta EXCEPT ![k].expired = TRUE]
     /\ codes' = IF codes[k] = NONE THEN codes ELSE [codes EXCEPT ![k].expired = TRUE]
-    /\ UNCHANGED <<enabled, active, tokens, pc, req, issued, redirects, grants>>
+    /\ UNCHANGED <<enabled, active, tokens, pc, req, issued, redirect, grant>>
 
 ExpireToken(t) ==
     /\ t \in tokens
     /\ ~t.expired
     /\ tokens' = (tokens \ {t}) \cup {[t EXCEPT !.expired = TRUE]}
-    /\ UNCHANGED <<enabled, active, codes, meta, pc, req, issued, redirects, grants>>
+    /\ UNCHANGED <<enabled, active, codes, meta, pc, req, issued, redirect, grant>>
 
 DisablePartner(c) ==
     /\ enabled[c]
     /\ enabled' = [enabled EXCEPT ![c] = FALSE]
-    /\ UNCHANGED <<active, codes, meta, tokens, pc, req, issued, redirects, grants>>
+    /\ UNCHANGED <<active, codes, meta, tokens, pc, req, issued, redirect, grant>>
 
 DisableUser(u) ==
     /\ active[u]
     /\ active' = [active EXCEPT ![u] = FALSE]
-    /\ UNCHANGED <<enabled, codes, meta, tokens, pc, req, issued, redirects, grants>>
+    /\ UNCHANGED <<enabled, codes, meta, tokens, pc, req, issued, redirect, grant>>
 
 Next ==
     \/ \E u \in Users, c \in Clients, uri \in Uris : Authorize(u, c, uri)
@@ -210,10 +212,10 @@ TokenBoundToCode ==
 CodesOnlyForAdmittedUsers ==
     \A k \in CodeIds : meta[k] # NONE => meta[k].entitled
 \* The IdP never sends a browser to a redirect_uri the client did not register.
-RedirectsOnlyToRegistered == \A x \in redirects : x[2] \in Registered
+RedirectsOnlyToRegistered == redirect # NONE => redirect[2] \in Registered
 \* A protocol's API accepts only tokens issued to an enabled partner of that
 \* protocol: an OIDC client's token is not a Clever API credential.
-ApiIsolation == \A g \in grants : g[1] = Proto[g[2]] /\ g[3]
+ApiIsolation == grant # NONE => grant[1] = Proto[grant[2]] /\ grant[3]
 \* Every token-endpoint request that read a live row finishes.
 RedemptionFinishes == \A r \in Redeemers : (pc[r] = "looked_up") ~> (pc[r] = "done")
 =============================================================================

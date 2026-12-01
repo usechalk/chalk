@@ -229,8 +229,15 @@ Next ==
     \/ \E j \in Jobs : Sweep(j) \/ Retry(j)
     \/ Tick
 
+\* Each step is separately fair: in particular a handler eventually returns
+\* (Succeed or Fail) -- heartbeating forever is not progress.
 Fairness ==
-    /\ \A w \in Workers : WF_vars(WorkerStep(w))
+    /\ \A w \in Workers :
+        /\ WF_vars(Select(w))
+        /\ WF_vars(Claim(w))
+        /\ WF_vars(Heartbeat(w))
+        /\ WF_vars(Succeed(w) \/ Fail(w))
+        /\ WF_vars(Restart(w))
     /\ WF_vars(\E j \in Jobs : Sweep(j))
     /\ WF_vars(Tick)
 
@@ -261,6 +268,13 @@ StatusChangesFollowTable ==
 
 TerminalIsFinal ==
     [][\A j \in Jobs : status[j] \in TerminalStatuses => status'[j] = status[j]]_vars
+
+\* The cfg turns TLC's deadlock check off because a drained queue is the
+\* intended end (the worker then polls an empty table, Tick::Idle). This
+\* puts the check back for every other state: nothing may be stuck short of
+\* every job being terminal.
+Drained == \A j \in Jobs : exists[j] => status[j] \in TerminalStatuses
+OnlyDrainedQueueStops == ~Drained => ENABLED Next
 
 \* ---- Liveness --------------------------------------------------------------
 

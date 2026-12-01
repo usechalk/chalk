@@ -137,13 +137,19 @@ Send(c) ==
     /\ UNCHANGED <<now, cache, minted, expOf, revoked, lockHolder, held,
                    authRetried, servedExpired, needlessExchange, discardedGood>>
 
-\* 401: drop the cached token, then retry once (RetryExecutor).
+\* 401: drop the cached token if it is still the one Google rejected
+\* (TokenProvider::invalidate_rejected), then retry once (RetryExecutor).
+\* History: invalidate() used to clear the cache unconditionally. TLC found
+\* the trace where task 1's token expires in flight, task 2 refreshes, and
+\* task 1's late 401 then throws away task 2's brand-new token, forcing a
+\* second exchange per expiry (NoGoodTokenDiscarded violated).
 OnRejected(c) ==
     /\ pc[c] = "rejected"
     /\ IF ~authRetried[c]
-          THEN /\ cache' = NoToken
+          THEN /\ cache' = IF cache = held[c] THEN NoToken ELSE cache
                /\ discardedGood' = (discardedGood \/
-                      (cache # NoToken /\ cache # held[c] /\ Accepted(cache)))
+                      (cache' = NoToken /\ cache # NoToken /\ cache # held[c]
+                       /\ Accepted(cache)))
                /\ authRetried' = [authRetried EXCEPT ![c] = TRUE]
                /\ pc' = [pc EXCEPT ![c] = "fast"]
                /\ UNCHANGED done

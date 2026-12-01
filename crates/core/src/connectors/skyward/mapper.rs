@@ -1,5 +1,9 @@
+use std::collections::BTreeSet;
+
 use tracing::warn;
 
+use crate::connectors::{normalize_each, RosterNormalizer, SyncPayload};
+use crate::error::Result;
 use crate::models::{
     academic_session::AcademicSession, class::Class, common::RoleType, course::Course,
     demographics::Demographics, enrollment::Enrollment, org::Org, user::User,
@@ -9,13 +13,25 @@ use crate::models::{
 ///
 /// Skyward-specific normalization includes:
 /// - Fallback to `sourced_id` for teachers missing an `identifier`
-/// - Filtering out users missing both `given_name` and `family_name`
+/// - Filtering out users missing both `given_name` and `family_name`, along
+///   with every enrollment, demographics row and agent reference that points
+///   at them (see [`SyncPayload::without_users`])
 /// - Standard whitespace trimming on all string fields
 pub struct SkywardMapper;
 
 impl SkywardMapper {
-    pub fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org> {
-        orgs.into_iter().map(Self::normalize_org).collect()
+    /// Whether Skyward sent this user without any name at all.
+    fn is_nameless(user: &User) -> bool {
+        user.given_name.trim().is_empty() && user.family_name.trim().is_empty()
+    }
+
+    /// Normalized sourcedIds of the users `normalize_users` drops.
+    fn nameless_user_ids(users: &[User]) -> BTreeSet<String> {
+        users
+            .iter()
+            .filter(|u| Self::is_nameless(u))
+            .map(|u| u.sourced_id.trim().to_string())
+            .collect()
     }
 
     fn normalize_org(mut org: Org) -> Org {
@@ -30,13 +46,6 @@ impl SkywardMapper {
             .map(|c| c.trim().to_string())
             .collect();
         org
-    }
-
-    pub fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession> {
-        sessions
-            .into_iter()
-            .map(Self::normalize_academic_session)
-            .collect()
     }
 
     fn normalize_academic_session(mut session: AcademicSession) -> AcademicSession {
@@ -54,27 +63,14 @@ impl SkywardMapper {
         session
     }
 
-    pub fn normalize_users(users: Vec<User>) -> Vec<User> {
-        users
-            .into_iter()
-            .filter_map(|user| {
-                let trimmed_given = user.given_name.trim();
-                let trimmed_family = user.family_name.trim();
-                if trimmed_given.is_empty() && trimmed_family.is_empty() {
-                    warn!(
-                        sourced_id = %user.sourced_id,
-                        "Skipping user with empty given_name and family_name"
-                    );
-                    return None;
-                }
-                Some(Self::normalize_user(user))
-            })
-            .collect()
-    }
-
     fn normalize_user(mut user: User) -> User {
         // For teachers missing an identifier, fall back to sourced_id
-        if user.role == RoleType::Teacher && user.identifier.is_none() {
+        // An empty string is as missing as an absent field.
+        let missing = user
+            .identifier
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty());
+        if user.role == RoleType::Teacher && missing {
             warn!(
                 sourced_id = %user.sourced_id,
                 "Teacher missing identifier, using sourced_id as fallback"
@@ -108,10 +104,6 @@ impl SkywardMapper {
         user
     }
 
-    pub fn normalize_courses(courses: Vec<Course>) -> Vec<Course> {
-        courses.into_iter().map(Self::normalize_course).collect()
-    }
-
     fn normalize_course(mut course: Course) -> Course {
         course.sourced_id = course.sourced_id.trim().to_string();
         course.title = course.title.trim().to_string();
@@ -120,10 +112,6 @@ impl SkywardMapper {
             *code = code.trim().to_string();
         }
         course
-    }
-
-    pub fn normalize_classes(classes: Vec<Class>) -> Vec<Class> {
-        classes.into_iter().map(Self::normalize_class).collect()
     }
 
     fn normalize_class(mut class: Class) -> Class {
@@ -142,26 +130,12 @@ impl SkywardMapper {
         class
     }
 
-    pub fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment> {
-        enrollments
-            .into_iter()
-            .map(Self::normalize_enrollment)
-            .collect()
-    }
-
     fn normalize_enrollment(mut enrollment: Enrollment) -> Enrollment {
         enrollment.sourced_id = enrollment.sourced_id.trim().to_string();
         enrollment.user = enrollment.user.trim().to_string();
         enrollment.class = enrollment.class.trim().to_string();
         enrollment.school = enrollment.school.trim().to_string();
         enrollment
-    }
-
-    pub fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics> {
-        demographics
-            .into_iter()
-            .map(Self::normalize_demographic)
-            .collect()
     }
 
     fn normalize_demographic(mut demo: Demographics) -> Demographics {
@@ -176,6 +150,65 @@ impl SkywardMapper {
             *city = city.trim().to_string();
         }
         demo
+    }
+}
+
+impl RosterNormalizer for SkywardMapper {
+    fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org> {
+        orgs.into_iter().map(Self::normalize_org).collect()
+    }
+
+    fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession> {
+        sessions
+            .into_iter()
+            .map(Self::normalize_academic_session)
+            .collect()
+    }
+
+    fn normalize_users(users: Vec<User>) -> Vec<User> {
+        users
+            .into_iter()
+            .filter_map(|user| {
+                if Self::is_nameless(&user) {
+                    warn!(
+                        sourced_id = %user.sourced_id,
+                        "Skipping user with empty given_name and family_name"
+                    );
+                    return None;
+                }
+                Some(Self::normalize_user(user))
+            })
+            .collect()
+    }
+
+    fn normalize_courses(courses: Vec<Course>) -> Vec<Course> {
+        courses.into_iter().map(Self::normalize_course).collect()
+    }
+
+    fn normalize_classes(classes: Vec<Class>) -> Vec<Class> {
+        classes.into_iter().map(Self::normalize_class).collect()
+    }
+
+    fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment> {
+        enrollments
+            .into_iter()
+            .map(Self::normalize_enrollment)
+            .collect()
+    }
+
+    fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics> {
+        demographics
+            .into_iter()
+            .map(Self::normalize_demographic)
+            .collect()
+    }
+
+    /// Dropping a nameless user also drops what references it, so the payload
+    /// stays referentially intact and its enrollments cannot fail the persist
+    /// on their foreign key.
+    fn normalize(raw: SyncPayload) -> Result<SyncPayload> {
+        let dropped = Self::nameless_user_ids(&raw.users);
+        Ok(normalize_each::<Self>(raw).without_users(&dropped))
     }
 }
 

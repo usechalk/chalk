@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::common::{OrgType, Status};
+use super::common::{wire, OrgType, Status};
 
 /// OneRoster Org (organization) entity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -17,9 +17,13 @@ pub struct Org {
     pub org_type: OrgType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::opt_ref_id"
+    )]
     pub parent: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::ref_ids")]
     pub children: Vec<String>,
 }
 

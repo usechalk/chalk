@@ -31,14 +31,19 @@ use async_trait::async_trait;
 use chalk_core::db::repository::{AssetEventRepository, AssetRepository, UserRepository};
 use chalk_core::error::Result;
 use chalk_core::models::asset::{
-    ActorKind, Asset, AssetEventType, AssetFilter, AssetPatch, AssetSource, AssetStatus, AssetType,
-    MatchState, NewAssetEvent, Patch,
+    ActorKind, Asset, AssetEventType, AssetPatch, AssetSource, AssetStatus, AssetType, MatchState,
+    NewAssetEvent, Patch,
 };
-use chalk_core::models::page::PageRequest;
 use chalk_core::models::sync::UserFilter;
 use chrono::Utc;
 
-use crate::matching::{normalize_asset_tag, RosterIndex};
+use crate::matching::{
+    normalize_asset_tag, plan_assignment, AssignmentChange, MatchRule, RosterIndex,
+};
+use crate::sync::{
+    apply_assignment_locally, load_fleet, set_if_changed, unassigned_event, write_assignment,
+    AssignmentWrite,
+};
 
 /// Who the audit log names for every row this engine writes.
 pub const MDM_SYNC_ACTOR: &str = "system:mdm-sync";
@@ -196,12 +201,11 @@ impl MdmSyncEngine {
         // Roster and fleet, loaded once — the walk makes no per-device query.
         let users = self.roster.list_users(&UserFilter::default()).await?;
         let roster = RosterIndex::build(&users);
+        // The whole fleet, in page-capped windows. A single `list_assets`
+        // call is clamped to 500 rows, and an index missing row 501 onward
+        // re-creates (or trips the serial constraint on) every device there.
         let mut index = MdmAssetIndex::default();
-        let page = self
-            .assets
-            .list_assets(&AssetFilter::default(), PageRequest::new(i64::MAX, 0))
-            .await?;
-        for asset in page.items {
+        for asset in load_fleet(self.assets.as_ref()).await? {
             index.insert(source.asset_source(), asset);
         }
 
@@ -308,7 +312,7 @@ impl MdmSyncEngine {
                 .await?;
             if let Some(sid) = user_sourced_id {
                 self.events
-                    .append_event(&mdm_match_event(&asset.id, device, sid))
+                    .append_event(&mdm_match_event(source, &asset.id, device, sid))
                     .await?;
             }
         }
@@ -333,11 +337,17 @@ impl MdmSyncEngine {
         let mut events: Vec<NewAssetEvent> = Vec::new();
 
         // ---- Fields the console is authoritative for --------------------
-        set_if_changed(
-            &mut patch.external_id,
-            Some(&device.external_id),
-            existing.external_id.as_deref(),
-        );
+        // `external_id` is one column, and each console's ids are their own
+        // namespace. Adopt this console's id into emptiness or onto its own
+        // row, never over another console's: two consoles that both know a
+        // serial would otherwise rewrite each other's id on every run.
+        if may_adopt_external_id(source, &existing) {
+            set_if_changed(
+                &mut patch.external_id,
+                Some(&device.external_id),
+                existing.external_id.as_deref(),
+            );
+        }
         set_if_changed(
             &mut patch.serial_number,
             device.serial_number.as_deref(),
@@ -395,49 +405,45 @@ impl MdmSyncEngine {
         }
 
         // ---- Assignment: a human always wins ----------------------------
-        let human_owned = matches!(
+        let (change, assignment) = plan_assignment(
             existing.match_state,
-            MatchState::Manual | MatchState::Ignored
+            existing.assigned_user_sourced_id.as_deref(),
+            user_sourced_id,
         );
-        if human_owned {
-            // Untouchable, forever. Neither a match nor a queue item.
-        } else if let Some(sid) = user_sourced_id {
-            summary.matched += 1;
-            if existing.assigned_user_sourced_id.as_deref() != Some(sid) {
-                patch.assigned_user_sourced_id = Patch::Set(sid.to_string());
-                events.push(mdm_match_event(&existing.id, device, sid));
+        let mut assignment_events: Vec<NewAssetEvent> = Vec::new();
+        match &change {
+            AssignmentChange::Matched {
+                user,
+                reassigned: true,
+            } => assignment_events.push(mdm_match_event(source, &existing.id, device, user)),
+            AssignmentChange::Unmatched { cleared: true } => {
+                assignment_events.push(unassigned_event(&existing.id, MDM_SYNC_ACTOR));
             }
-            if existing.match_state != MatchState::Matched {
-                patch.match_state = Some(MatchState::Matched);
-            }
-        } else {
-            summary.unmatched += 1;
-            if existing.assigned_user_sourced_id.is_some() {
-                patch.assigned_user_sourced_id = Patch::Clear;
-                events.push(NewAssetEvent {
-                    asset_id: existing.id.clone(),
-                    actor: MDM_SYNC_ACTOR.to_string(),
-                    actor_kind: ActorKind::System,
-                    event_type: AssetEventType::Unassigned,
-                    payload: Some(serde_json::json!({ "reason": "no_rule_matched" })),
-                });
-            }
-            if existing.match_state != MatchState::Unmatched {
-                patch.match_state = Some(MatchState::Unmatched);
-            }
+            _ => {}
         }
 
-        let changed = !patch.is_empty();
-        if changed {
-            summary.updated += 1;
-        }
+        let hardware_changed = !patch.is_empty();
+        let mut applied = AssignmentWrite::Planned;
         if !dry_run {
-            if changed {
+            if hardware_changed {
                 self.assets.update_asset(&existing.id, &patch).await?;
             }
             for event in &events {
                 self.events.append_event(event).await?;
             }
+            applied = write_assignment(
+                self.assets.as_ref(),
+                &existing.id,
+                &assignment,
+                &assignment_events,
+            )
+            .await?;
+        }
+        let (matched, unmatched) = applied.counts(&change);
+        summary.matched += i64::from(matched);
+        summary.unmatched += i64::from(unmatched);
+        if hardware_changed || (applied != AssignmentWrite::Refused && !assignment.is_empty()) {
+            summary.updated += 1;
         }
 
         // Keep the index consistent so a second device with the same serial
@@ -452,46 +458,48 @@ impl MdmSyncEngine {
         if let Patch::Set(v) = &patch.asset_tag {
             merged.asset_tag = Some(v.clone());
         }
-        if !human_owned {
-            match user_sourced_id {
-                Some(sid) => {
-                    merged.assigned_user_sourced_id = Some(sid.to_string());
-                    merged.match_state = MatchState::Matched;
-                }
-                None => {
-                    merged.assigned_user_sourced_id = None;
-                    merged.match_state = MatchState::Unmatched;
-                }
+        if applied == AssignmentWrite::Refused {
+            // A human decided about this row after the snapshot; re-read it.
+            if let Some(fresh) = self.assets.get_asset(&merged.id).await? {
+                merged = fresh;
             }
+        } else {
+            apply_assignment_locally(&mut merged, &assignment);
         }
         index.insert(source.asset_source(), merged);
         Ok(())
     }
 }
 
+/// Whether a console may write its own device id onto `existing`: when the
+/// row has none yet, or when the row is that console's own.
+pub fn may_adopt_external_id(source: MdmSource, existing: &Asset) -> bool {
+    existing.external_id.is_none() || existing.source == source.asset_source()
+}
+
 /// Rule 1 is the only rule that crosses consoles: the MDM names a user email
 /// and the roster has exactly that address.
-fn mdm_match_event(asset_id: &str, device: &MdmDevice, sourced_id: &str) -> NewAssetEvent {
+///
+/// The payload names the console (`source`), because the rule string is
+/// shared with the ChromeOS ladder and the history must not tell an operator
+/// "matched by the Google user" about an iPad Jamf assigned.
+fn mdm_match_event(
+    source: MdmSource,
+    asset_id: &str,
+    device: &MdmDevice,
+    sourced_id: &str,
+) -> NewAssetEvent {
     NewAssetEvent {
         asset_id: asset_id.to_string(),
         actor: MDM_SYNC_ACTOR.to_string(),
         actor_kind: ActorKind::System,
         event_type: AssetEventType::Assigned,
         payload: Some(serde_json::json!({
-            "rule": "annotated_user",
+            "rule": MatchRule::AnnotatedUser.as_str(),
+            "source": source.as_str(),
             "matchedEmail": device.user_email,
             "userSourcedId": sourced_id,
         })),
-    }
-}
-
-/// `Patch::Set` only when the remote has a value and it differs — an absent
-/// remote field never erases a local fact.
-fn set_if_changed(slot: &mut Patch<String>, remote: Option<&str>, local: Option<&str>) {
-    if let Some(value) = remote {
-        if local != Some(value) {
-            *slot = Patch::Set(value.to_string());
-        }
     }
 }
 

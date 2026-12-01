@@ -21,7 +21,7 @@ use chalk_core::config::DeviceSyncConfig;
 use chalk_core::db::repository::{
     AssetEventRepository, AssetRepository, GoogleDeviceSyncRepository, UserRepository,
 };
-use chalk_core::error::Result;
+use chalk_core::error::{ChalkError, Result};
 use chalk_core::models::asset::{
     ActorKind, Asset, AssetEventType, AssetFilter, AssetPatch, AssetSource, AssetStatus, AssetType,
     MatchState, NewAssetEvent, Patch,
@@ -30,14 +30,14 @@ use chalk_core::models::device_sync::{
     DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
     DeviceSyncResource, DeviceSyncRunStatus,
 };
-use chalk_core::models::page::{PageRequest, MAX_PAGE_LIMIT};
 use chalk_core::models::sync::UserFilter;
 use chalk_google_sync::chromeos::{ChromeOsClient, ChromeOsDevice};
 use chrono::Utc;
 use tracing::{info, warn};
 
 use crate::matching::{
-    match_device_to_user, normalize_asset_tag, MatchRule, RosterIndex, UserMatch,
+    match_device_to_user, normalize_asset_tag, plan_assignment, AssignmentChange, MatchRule,
+    RosterIndex, UserMatch, AUTOMATIC_MATCH_STATES,
 };
 
 /// The actor recorded on every row this engine writes.
@@ -147,6 +147,46 @@ struct DeviceOutcome {
     unmatched: bool,
 }
 
+/// Where a run is in its walk, which decides what a failed page fetch does
+/// with the stored resume point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkState {
+    /// The next fetch uses the token an earlier run left behind.
+    Resuming,
+    /// That token was refused, and the run is fetching page one instead.
+    Restarted,
+    /// At least one page of this run has been ingested.
+    Walking,
+}
+
+impl WalkState {
+    fn starting(has_resume_point: bool) -> Self {
+        if has_resume_point {
+            Self::Resuming
+        } else {
+            Self::Walking
+        }
+    }
+
+    /// The token to leave on the cursor when a fetch fails.
+    ///
+    /// Normally the one that failed, so the next run retries that page. The
+    /// exception: the stored resume point was refused *and* the fresh walk
+    /// failed before ingesting anything. Then the token was not the problem
+    /// (Google is down, or the quota is spent) and throwing the resume point
+    /// away would cost the next run the whole fleet — so keep it.
+    fn token_to_keep(
+        self,
+        failed: Option<&String>,
+        resume_point: Option<&String>,
+    ) -> Option<String> {
+        match (self, failed) {
+            (Self::Restarted, None) => resume_point.cloned(),
+            _ => failed.cloned(),
+        }
+    }
+}
+
 impl DeviceSyncEngine {
     pub fn new(
         assets: Arc<dyn AssetRepository>,
@@ -239,34 +279,51 @@ impl DeviceSyncEngine {
             .state
             .get_cursor(DeviceSyncResource::ChromeOsDevices)
             .await?;
-        let mut page_token = prior.as_ref().and_then(|c| c.page_token.clone());
-        if page_token.is_some() {
+        let resume_token = prior.as_ref().and_then(|c| c.page_token.clone());
+        let mut page_token = resume_token.clone();
+        let mut walk = WalkState::starting(resume_token.is_some());
+        if walk == WalkState::Resuming {
             info!(run_id, "resuming device pagination from the stored cursor");
         }
 
         loop {
             let page = match self.client.list_devices(page_token.as_deref(), None).await {
                 Ok(page) => page,
+                Err(e) if walk == WalkState::Resuming => {
+                    // A page token is only good for so long. One that has
+                    // expired (or was mangled) fails identically on every run,
+                    // so keeping it would wedge the sync forever. Walk from
+                    // the start instead: the merge is idempotent, so the only
+                    // cost is time.
+                    warn!(
+                        run_id,
+                        error = %e,
+                        "the stored resume point was refused; walking the fleet from the start"
+                    );
+                    walk = WalkState::Restarted;
+                    page_token = None;
+                    continue;
+                }
                 Err(e) => {
                     // Keep the token we failed on so the next run retries this
                     // page rather than the whole fleet.
-                    if !dry_run {
-                        self.persist_cursor(
-                            prior.as_ref(),
-                            page_token.clone(),
-                            DeviceSyncCursorStatus::Error,
-                            Some(e.to_string()),
-                        )
-                        .await?;
-                    }
-                    return Err(e);
+                    let keep = walk.token_to_keep(page_token.as_ref(), resume_token.as_ref());
+                    return Err(self.fail_at(prior.as_ref(), keep, dry_run, e).await);
                 }
             };
+            walk = WalkState::Walking;
 
             for device in &page.devices {
-                let Some(outcome) = self.process_device(device, &mut context, dry_run).await?
-                else {
-                    continue;
+                let outcome = match self.process_device(device, &mut context, dry_run).await {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        // This page was not finished, so the next run must
+                        // fetch it again: persist the token that fetched it.
+                        return Err(self
+                            .fail_at(prior.as_ref(), page_token.clone(), dry_run, e)
+                            .await);
+                    }
                 };
                 counters.devices_seen += 1;
                 counters.devices_created += i64::from(outcome.created);
@@ -278,11 +335,7 @@ impl DeviceSyncEngine {
             page_token = page.next_page_token.clone();
 
             if !dry_run {
-                let status = if page_token.is_some() {
-                    DeviceSyncCursorStatus::Running
-                } else {
-                    DeviceSyncCursorStatus::Idle
-                };
+                let status = DeviceSyncCursorStatus::after_page(page_token.is_some());
                 self.persist_cursor(prior.as_ref(), page_token.clone(), status, None)
                     .await?;
                 self.absorb_client_counters(counters);
@@ -295,6 +348,32 @@ impl DeviceSyncEngine {
         }
 
         Ok(())
+    }
+
+    /// Record a failed walk on the cursor (status `error`, the token to retry
+    /// from, the message) and hand the error back. A dry run records nothing:
+    /// a preview must never move a real run's resume point.
+    async fn fail_at(
+        &self,
+        prior: Option<&DeviceSyncCursor>,
+        page_token: Option<String>,
+        dry_run: bool,
+        error: ChalkError,
+    ) -> ChalkError {
+        if !dry_run {
+            if let Err(persist) = self
+                .persist_cursor(
+                    prior,
+                    page_token,
+                    DeviceSyncCursorStatus::Error,
+                    Some(error.to_string()),
+                )
+                .await
+            {
+                warn!(error = %persist, "could not record the failed page on the cursor");
+            }
+        }
+        error
     }
 
     /// Write the cursor row, carrying forward the timestamps of the previous
@@ -339,24 +418,8 @@ impl DeviceSyncEngine {
         }
 
         let mut assets = AssetIndex::default();
-        let mut offset = 0_i64;
-        loop {
-            let page = self
-                .assets
-                .list_assets(
-                    &AssetFilter::default(),
-                    PageRequest::new(MAX_PAGE_LIMIT, offset),
-                )
-                .await?;
-            let fetched = page.items.len() as i64;
-            let next = page.next_offset();
-            for asset in page.items {
-                assets.insert(asset);
-            }
-            match next {
-                Some(next) if fetched > 0 => offset = next,
-                _ => break,
-            }
+        for asset in load_fleet(self.assets.as_ref()).await? {
+            assets.insert(asset);
         }
 
         info!(
@@ -635,67 +698,67 @@ impl DeviceSyncEngine {
         }
 
         // ---- Assignment: a human always wins ----------------------------
-        let human_owned = matches!(
+        let verdict = user_match.as_ref().map(|m| m.sourced_id.as_str());
+        let (change, assignment) = plan_assignment(
             existing.match_state,
-            MatchState::Manual | MatchState::Ignored
+            existing.assigned_user_sourced_id.as_deref(),
+            verdict,
         );
-        let mut matched = false;
-        let mut unmatched = false;
-
-        if human_owned {
-            // Manual and ignored devices keep their assignment forever. They
-            // are neither a match nor a queue item.
-        } else if let Some(m) = user_match {
-            matched = true;
-            if existing.assigned_user_sourced_id.as_deref() != Some(m.sourced_id.as_str()) {
-                patch.assigned_user_sourced_id = Patch::Set(m.sourced_id.clone());
-                events.push(match_event(&existing.id, device, m));
+        let mut assignment_events: Vec<NewAssetEvent> = Vec::new();
+        match &change {
+            AssignmentChange::Matched {
+                reassigned: true, ..
+            } => {
+                if let Some(m) = user_match {
+                    assignment_events.push(match_event(&existing.id, device, m));
+                }
             }
-            if existing.match_state != MatchState::Matched {
-                patch.match_state = Some(MatchState::Matched);
+            AssignmentChange::Unmatched { cleared: true } => {
+                assignment_events.push(unassigned_event(&existing.id, SYNC_ACTOR));
             }
-        } else {
-            unmatched = true;
-            if existing.assigned_user_sourced_id.is_some() {
-                patch.assigned_user_sourced_id = Patch::Clear;
-                events.push(NewAssetEvent {
-                    asset_id: existing.id.clone(),
-                    actor: SYNC_ACTOR.to_string(),
-                    actor_kind: ActorKind::System,
-                    event_type: AssetEventType::Unassigned,
-                    payload: Some(serde_json::json!({ "reason": "no_rule_matched" })),
-                });
-            }
-            if existing.match_state != MatchState::Unmatched {
-                patch.match_state = Some(MatchState::Unmatched);
-            }
+            _ => {}
         }
 
-        let changed = !patch.is_empty();
-        if changed && !dry_run {
-            self.assets.update_asset(&existing.id, &patch).await?;
-        }
+        let hardware_changed = !patch.is_empty();
+        let mut applied = AssignmentWrite::Planned;
         if !dry_run {
+            if hardware_changed {
+                self.assets.update_asset(&existing.id, &patch).await?;
+            }
             for event in &events {
                 self.events.append_event(event).await?;
             }
+            applied = write_assignment(
+                self.assets.as_ref(),
+                &existing.id,
+                &assignment,
+                &assignment_events,
+            )
+            .await?;
         }
+        let (matched, unmatched) = applied.counts(&change);
 
         // Keep the in-memory row consistent with what was written, so a second
         // device carrying the same serial in one run sees the merged state.
         let mut merged = existing;
-        apply_locally(
-            &mut merged,
-            &patch,
-            device,
-            user_match.as_ref(),
-            human_owned,
-        );
+        apply_locally(&mut merged, &patch, device);
+        match applied {
+            AssignmentWrite::Refused => {
+                // A human decided about this device after the run's snapshot
+                // was taken; re-read the row rather than guess what they chose.
+                if let Some(fresh) = self.assets.get_asset(&merged.id).await? {
+                    merged = fresh;
+                }
+            }
+            AssignmentWrite::Planned | AssignmentWrite::Applied => {
+                apply_assignment_locally(&mut merged, &assignment);
+            }
+        }
         context.assets.insert(merged);
 
         Ok(Some(DeviceOutcome {
             created: false,
-            updated: changed,
+            updated: hardware_changed || (applied.took_effect() && !assignment.is_empty()),
             matched,
             unmatched,
         }))
@@ -732,13 +795,18 @@ fn match_event(asset_id: &str, device: &ChromeOsDevice, m: &UserMatch) -> NewAss
     }
 }
 
-/// Set a nullable text column when Google has a value and it differs.
+/// Set a nullable text column when the remote console has a value and it
+/// differs. Shared by the ChromeOS and MDM engines.
 ///
 /// Google having *no* value never clears a column: an absent field in a
 /// response is far more often a projection or permission artifact than a
 /// deletion, and clearing on absence is how a sync silently empties an
 /// inventory.
-fn set_if_changed(target: &mut Patch<String>, incoming: Option<&str>, current: Option<&str>) {
+pub(crate) fn set_if_changed(
+    target: &mut Patch<String>,
+    incoming: Option<&str>,
+    current: Option<&str>,
+) {
     if let Some(value) = incoming {
         if current != Some(value) {
             *target = Patch::Set(value.to_string());
@@ -746,14 +814,8 @@ fn set_if_changed(target: &mut Patch<String>, incoming: Option<&str>, current: O
     }
 }
 
-/// Mirror an applied patch onto the in-memory copy of the row.
-fn apply_locally(
-    asset: &mut Asset,
-    patch: &AssetPatch,
-    device: &ChromeOsDevice,
-    user_match: Option<&UserMatch>,
-    human_owned: bool,
-) {
+/// Mirror the hardware half of an applied patch onto the in-memory row.
+fn apply_locally(asset: &mut Asset, patch: &AssetPatch, device: &ChromeOsDevice) {
     if asset.google_device_id.is_none() {
         asset.google_device_id = Some(device.device_id.clone());
     }
@@ -763,12 +825,100 @@ fn apply_locally(
     if let Some(status) = patch.status {
         asset.status = status;
     }
-    if let Some(state) = patch.match_state {
+}
+
+/// Mirror an assignment patch onto the in-memory row.
+pub(crate) fn apply_assignment_locally(asset: &mut Asset, assignment: &AssetPatch) {
+    match &assignment.assigned_user_sourced_id {
+        Patch::Set(user) => asset.assigned_user_sourced_id = Some(user.clone()),
+        Patch::Clear => asset.assigned_user_sourced_id = None,
+        Patch::Unchanged => {}
+    }
+    if let Some(state) = assignment.match_state {
         asset.match_state = state;
     }
-    if !human_owned {
-        asset.assigned_user_sourced_id = user_match.map(|m| m.sourced_id.clone());
+}
+
+/// What became of the assignment half of a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignmentWrite {
+    /// Computed but not written (a dry run).
+    Planned,
+    /// Written, with its events, in one guarded transaction (or nothing
+    /// needed writing).
+    Applied,
+    /// The guard refused: the row left the automatic states after the run's
+    /// snapshot was taken, so a human now owns it.
+    Refused,
+}
+
+impl AssignmentWrite {
+    /// True unless the guard refused: a dry run's plan counts as what
+    /// *would* land, which is what a preview reports.
+    fn took_effect(self) -> bool {
+        self != Self::Refused
     }
+
+    /// `(matched, unmatched)` for the run counters. A refused write is
+    /// neither — the device became a human's decision mid-run.
+    pub(crate) fn counts(self, change: &AssignmentChange) -> (bool, bool) {
+        match (self, change) {
+            (Self::Refused, _) | (_, AssignmentChange::HumanOwned) => (false, false),
+            (_, AssignmentChange::Matched { .. }) => (true, false),
+            (_, AssignmentChange::Unmatched { .. }) => (false, true),
+        }
+    }
+}
+
+/// Write an assignment patch and its audit events atomically, guarded on the
+/// row still being in an automatic match state.
+///
+/// The guard is the point. The run's snapshot was taken when it started; an
+/// operator who resolved or ignored this device since then has made a
+/// decision no rule may overwrite, and only the database knows. The events
+/// ride in the same transaction, so an assignment never lands unexplained and
+/// a refused one leaves no claim behind in the history.
+pub(crate) async fn write_assignment(
+    assets: &dyn AssetRepository,
+    asset_id: &str,
+    assignment: &AssetPatch,
+    events: &[NewAssetEvent],
+) -> Result<AssignmentWrite> {
+    if assignment.is_empty() && events.is_empty() {
+        return Ok(AssignmentWrite::Applied);
+    }
+    let landed = assets
+        .apply_patch_if_match_state(asset_id, AUTOMATIC_MATCH_STATES, assignment, events)
+        .await?;
+    Ok(if landed {
+        AssignmentWrite::Applied
+    } else {
+        AssignmentWrite::Refused
+    })
+}
+
+/// The `unassigned` event an automatic match writes when no rule fires any
+/// more.
+pub(crate) fn unassigned_event(asset_id: &str, actor: &str) -> NewAssetEvent {
+    NewAssetEvent {
+        asset_id: asset_id.to_string(),
+        actor: actor.to_string(),
+        actor_kind: ActorKind::System,
+        event_type: AssetEventType::Unassigned,
+        payload: Some(serde_json::json!({ "reason": "no_rule_matched" })),
+    }
+}
+
+/// Every existing asset, read in page-capped windows.
+///
+/// `PageRequest::new` clamps every listing to `MAX_PAGE_LIMIT`, so an engine
+/// that asks for "all of them" in one call sees only the first 500 — and then
+/// duplicates (or fails on the serial constraint for) every device past them.
+pub(crate) async fn load_fleet(assets: &dyn AssetRepository) -> Result<Vec<Asset>> {
+    Ok(assets
+        .list_assets_window(&AssetFilter::default(), 0, i64::MAX)
+        .await?
+        .items)
 }
 
 #[cfg(test)]

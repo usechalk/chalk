@@ -78,6 +78,92 @@ pub struct GuidRef {
     pub href: String,
 }
 
+/// Deserializers for the shapes OneRoster 1.1 REST JSON actually uses.
+///
+/// Chalk stores a reference as the bare sourcedId and writes it that way, but
+/// the OneRoster 1.1 JSON binding sends every reference as a GUIDRef object
+/// (`{"href": .., "sourcedId": .., "type": ..}`) and every boolean as the
+/// string `"true"` / `"false"`. A model that only accepted Chalk's own shape
+/// could not read a single page from PowerSchool, Infinite Campus or Skyward.
+/// Each reader here accepts both shapes and yields the same value; writers
+/// are unchanged.
+pub mod wire {
+    use serde::{de::Error, Deserialize, Deserializer};
+
+    /// A reference as it appears on the wire.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RefWire {
+        Id(String),
+        GuidRef {
+            #[serde(rename = "sourcedId")]
+            sourced_id: String,
+        },
+    }
+
+    impl RefWire {
+        fn into_id(self) -> String {
+            match self {
+                Self::Id(id) | Self::GuidRef { sourced_id: id } => id,
+            }
+        }
+    }
+
+    /// A boolean as it appears on the wire.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolWire {
+        Bool(bool),
+        Text(String),
+    }
+
+    impl BoolWire {
+        fn into_bool<E: Error>(self) -> Result<bool, E> {
+            match self {
+                Self::Bool(b) => Ok(b),
+                Self::Text(t) if t.trim().eq_ignore_ascii_case("true") => Ok(true),
+                Self::Text(t) if t.trim().eq_ignore_ascii_case("false") => Ok(false),
+                Self::Text(t) => Err(E::custom(format!(
+                    "expected a boolean or \"true\"/\"false\", got {t:?}"
+                ))),
+            }
+        }
+    }
+
+    /// A required reference: `"id"` or `{"sourcedId": "id", ..}`.
+    pub fn ref_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        RefWire::deserialize(d).map(RefWire::into_id)
+    }
+
+    /// An optional reference; `null` or absent (with `#[serde(default)]`) is `None`.
+    pub fn opt_ref_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(Option::<RefWire>::deserialize(d)?.map(RefWire::into_id))
+    }
+
+    /// A list of references; `null` is an empty list.
+    pub fn ref_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        Ok(Option::<Vec<RefWire>>::deserialize(d)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(RefWire::into_id)
+            .collect())
+    }
+
+    /// A required boolean: `true` or `"true"` (any case), and likewise false.
+    pub fn bool_value<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        BoolWire::deserialize(d)?.into_bool()
+    }
+
+    /// An optional boolean; `null`, absent and `""` are `None`.
+    pub fn opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        match Option::<BoolWire>::deserialize(d)? {
+            None => Ok(None),
+            Some(BoolWire::Text(t)) if t.trim().is_empty() => Ok(None),
+            Some(b) => b.into_bool().map(Some),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

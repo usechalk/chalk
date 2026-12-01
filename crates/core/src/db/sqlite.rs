@@ -7319,6 +7319,23 @@ fn ticket_filter_sql(filter: &TicketFilter, scope: &TicketScope) -> FilterSql {
     if let Some(v) = &filter.requester_user_sourced_id {
         f.text_eq("requester_user_sourced_id", v.clone());
     }
+    if let Some(who) = &filter.requested_by {
+        // Either identity, matching `RequesterMatch::matches` row for row.
+        let id_n = f.next_placeholder();
+        f.binds.push(who.user_sourced_id.clone());
+        match who.email_lowercase() {
+            Some(email) => {
+                let email_n = f.next_placeholder();
+                f.binds.push(email);
+                f.conditions.push(format!(
+                    "(requester_user_sourced_id = ?{id_n} OR LOWER(TRIM(requester_email)) = ?{email_n})"
+                ));
+            }
+            None => f
+                .conditions
+                .push(format!("requester_user_sourced_id = ?{id_n}")),
+        }
+    }
     if let Some(v) = &filter.school_org_sourced_id {
         f.text_eq("school_org_sourced_id", v.clone());
     }
@@ -7525,11 +7542,12 @@ impl TicketRepository for SqliteRepository {
     }
 
     async fn append_comment(&self, comment: &NewTicketComment) -> Result<TicketComment> {
-        // One transaction: the comment and, when it is the first visible reply
-        // from somebody other than the requester, the first-response stamp.
+        // One transaction: the comment and what it does to its ticket — the
+        // first-response stamp, a requester's reply bringing it back to IT.
         // First-response time is the number a district is measured on, and
         // computing it from a second write leaves a window where the comment
-        // exists and the clock says nobody has answered.
+        // exists and the clock says nobody has answered. What the comment
+        // does is `NewTicketComment::ticket_patch`, shared with Postgres.
         let mut tx = self.pool.begin().await?;
         let now = Utc::now();
 
@@ -7551,26 +7569,50 @@ impl TicketRepository for SqliteRepository {
         .await?;
         let id = res.last_insert_rowid();
 
-        if !comment.is_internal {
-            // Only a reply the requester can see counts, and only from someone
-            // else: a requester adding "any update?" is not a first response.
-            sqlx::query(
-                "UPDATE tickets SET first_response_at = ?1, updated_at = ?1 \
-                 WHERE id = ?2 AND first_response_at IS NULL \
-                 AND (requester_user_sourced_id IS NULL OR requester_user_sourced_id IS NOT ?3)",
-            )
-            .bind(datetime_to_str(&now))
+        // The row as it stands inside this transaction (the INSERT above took
+        // SQLite's write lock, so no other writer can move it before the
+        // UPDATE below). The requester's address falls back to their roster
+        // email so mail from a roster requester is recognised as theirs.
+        let row = sqlx::query(
+            "SELECT t.status, t.requester_user_sourced_id, t.first_response_at, \
+             COALESCE(t.requester_email, u.email) AS requester_address \
+             FROM tickets t LEFT JOIN users u ON u.sourced_id = t.requester_user_sourced_id \
+             WHERE t.id = ?1",
+        )
+        .bind(&comment.ticket_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let patch = match &row {
+            Some(r) => {
+                let requester_id: Option<String> = r.get("requester_user_sourced_id");
+                let requester_address: Option<String> = r.get("requester_address");
+                let answered = r.get::<Option<String>, _>("first_response_at").is_some();
+                comment.ticket_patch(
+                    &RequesterIdentity {
+                        user_sourced_id: requester_id.as_deref(),
+                        email: requester_address.as_deref(),
+                    },
+                    TicketStatus::parse(&r.get::<String, _>("status"))?,
+                    answered,
+                    now,
+                )
+            }
+            None => TicketPatch::default(),
+        };
+        let changes = ticket_patch_changes(&patch);
+        let sql = format!(
+            "UPDATE tickets SET {} WHERE id = ?{}",
+            asset_patch_set_sql(&changes),
+            changes.len() + 2
+        );
+        let mut q = super::dyn_query(&sql);
+        for (_, value) in &changes {
+            q = bind_patch_value(q, value);
+        }
+        q.bind(datetime_to_str(&now))
             .bind(&comment.ticket_id)
-            .bind(&comment.author_user_sourced_id)
             .execute(&mut *tx)
             .await?;
-        } else {
-            sqlx::query("UPDATE tickets SET updated_at = ?1 WHERE id = ?2")
-                .bind(datetime_to_str(&now))
-                .bind(&comment.ticket_id)
-                .execute(&mut *tx)
-                .await?;
-        }
 
         tx.commit().await?;
         Ok(TicketComment {
@@ -7869,31 +7911,41 @@ mod tests {
         .await
         .unwrap();
 
-        // The FK demands a real repair — consumption belongs to one.
-        let mut a = crate::models::asset::Asset::new("dev-r");
-        a.serial_number = Some("SN-R".into());
-        repo.create_asset(&a).await.unwrap();
-        for rid in ["rep-1", "rep-2"] {
-            repo.create_repair(&crate::models::repair::RepairRecord {
-                id: rid.into(),
-                asset_id: "dev-r".into(),
-                ticket_id: None,
-                description: "hinge".into(),
-                vendor: None,
-                opened_at: Utc::now(),
-                closed_at: Some(Utc::now()),
-                cost_cents: None,
-                actor: "test".into(),
-            })
-            .await
-            .unwrap();
+        // The FK demands a real repair — consumption belongs to an open one,
+        // and one open repair per device, so two devices.
+        for (rid, aid) in [("rep-1", "dev-r"), ("rep-2", "dev-r2")] {
+            let mut a = crate::models::asset::Asset::new(aid);
+            a.serial_number = Some(format!("SN-{aid}"));
+            repo.create_asset(&a).await.unwrap();
+            assert!(repo
+                .create_repair(&crate::models::repair::RepairRecord {
+                    id: rid.into(),
+                    asset_id: aid.into(),
+                    ticket_id: None,
+                    description: "hinge".into(),
+                    vendor: None,
+                    opened_at: Utc::now(),
+                    closed_at: None,
+                    cost_cents: None,
+                    actor: "test".into(),
+                })
+                .await
+                .unwrap());
         }
 
-        let part = repo
+        let (part, level) = repo
             .consume_for_repair("part-1", "rep-1", 2)
             .await
             .unwrap()
             .expect("2 of 3 available");
+        assert_eq!(
+            level,
+            crate::models::item::StockLevel {
+                before: 3,
+                after: 1
+            },
+            "the level either side is read inside the consuming transaction"
+        );
         assert_eq!(part.item_name, "Chromebook hinge");
         assert_eq!(part.unit_cost_cents, Some(1250));
         assert_eq!(part.total_cents(), Some(2500));
@@ -7915,6 +7967,112 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        // A closed repair's parts list is a record: nothing more is added.
+        assert!(repo.close_repair("rep-1", Some(2500)).await.unwrap());
+        assert!(repo
+            .consume_for_repair("part-1", "rep-1", 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(repo.list_repair_parts("rep-1").await.unwrap().len(), 1);
+    }
+
+    /// Stock movements are atomic against the shelf: issuing, adjusting and
+    /// deleting all check availability inside the transaction that writes,
+    /// and a holding is returned only through its own item.
+    #[tokio::test]
+    async fn item_stock_movements_never_overdraw_and_returns_stay_on_their_item() {
+        use crate::models::item::{Item, ItemHolding, ItemType, StockLevel};
+        use crate::models::user::User;
+        let repo = setup().await;
+        let user = User {
+            sourced_id: "u-stock".into(),
+            status: Status::Active,
+            date_last_modified: Utc::now(),
+            metadata: None,
+            username: "stock".into(),
+            user_ids: vec![],
+            enabled_user: true,
+            given_name: "S".into(),
+            family_name: "T".into(),
+            middle_name: None,
+            role: RoleType::Student,
+            identifier: None,
+            email: None,
+            sms: None,
+            phone: None,
+            agents: vec![],
+            orgs: vec![],
+            grades: vec![],
+        };
+        repo.upsert_user(&user).await.unwrap();
+        for (id, kind) in [("chg", ItemType::Accessory), ("pen", ItemType::Consumable)] {
+            repo.create_item(&Item {
+                id: id.into(),
+                name: id.into(),
+                item_type: kind,
+                notes: None,
+                quantity_total: 3,
+                school_org_sourced_id: None,
+                unit_cost_cents: None,
+                low_stock_threshold: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        }
+        let holding = |id: &str, item: &str, quantity: i64| ItemHolding {
+            id: id.into(),
+            item_id: item.into(),
+            user_sourced_id: "u-stock".into(),
+            quantity,
+            issued_at: Utc::now(),
+            returned_at: None,
+            actor: "test".into(),
+        };
+
+        assert_eq!(
+            repo.create_holding(&holding("h1", "chg", 2)).await.unwrap(),
+            Some(StockLevel {
+                before: 3,
+                after: 1
+            })
+        );
+        // Two more than the one left: refused, nothing written.
+        assert_eq!(
+            repo.create_holding(&holding("h2", "chg", 2)).await.unwrap(),
+            None
+        );
+        assert_eq!(repo.issued_quantity("chg").await.unwrap(), 2);
+        assert_eq!(
+            repo.create_holding(&holding("h0", "chg", 0)).await.unwrap(),
+            None
+        );
+
+        // The total cannot drop below what is out with people.
+        assert_eq!(repo.adjust_item_total("chg", 1).await.unwrap(), None);
+        assert_eq!(
+            repo.adjust_item_total("chg", 5).await.unwrap(),
+            Some(StockLevel {
+                before: 1,
+                after: 3
+            })
+        );
+
+        // A holding returns only through its own item.
+        repo.create_holding(&holding("hp", "pen", 1)).await.unwrap();
+        assert!(!repo.return_holding("chg", "hp").await.unwrap());
+        assert_eq!(repo.issued_quantity("pen").await.unwrap(), 1);
+        assert!(repo.return_holding("chg", "h1").await.unwrap());
+        assert!(!repo.return_holding("chg", "h1").await.unwrap(), "once");
+
+        // Deleting is refused while stock is out, allowed once it is back.
+        assert!(!repo.delete_item("pen").await.unwrap());
+        assert!(repo.get_item("pen").await.unwrap().is_some());
+        assert!(repo.delete_item("chg").await.unwrap());
+        assert!(!repo.delete_item("missing").await.unwrap());
     }
 
     #[tokio::test]
@@ -8207,9 +8365,20 @@ mod tests {
         assert_eq!(outstanding_balance_cents(&charges), 8000);
 
         // Waive the $30 fine under a protection plan; the balance drops to $50.
-        repo.update_charge_status(&waivable, ChargeStatus::Waived, true)
+        assert!(repo
+            .update_charge_status(&waivable, ChargeStatus::Waived, true)
             .await
-            .unwrap();
+            .unwrap());
+        // Dispositions are final: a second tab's "mark settled" changes
+        // nothing, and nothing moves a charge back to assessed.
+        assert!(!repo
+            .update_charge_status(&waivable, ChargeStatus::SettledExternally, true)
+            .await
+            .unwrap());
+        assert!(!repo
+            .update_charge_status(&waivable, ChargeStatus::Assessed, true)
+            .await
+            .unwrap());
         let after = repo.list_charges_for_user("u-1").await.unwrap();
         assert_eq!(outstanding_balance_cents(&after), 5000);
         // The waiver recorded that insurance was applied.

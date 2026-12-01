@@ -78,12 +78,38 @@ pub const ONEROSTER_COLLECTIONS: [(&str, &str); 7] = [
     ("/demographics", "demographics"),
 ];
 
-/// The provider-specific half of a OneRoster REST sync: how a raw payload,
-/// exactly as the SIS sent it, is cleaned up before it is persisted.
-pub trait RosterNormalizer {
+/// The provider-specific half of a OneRoster REST sync: how records, exactly
+/// as the SIS sent them, are cleaned up before they are persisted.
+///
+/// Every per-collection rule must map a sourcedId and every reference to it
+/// through the same function, so references still resolve afterwards.
+pub trait RosterNormalizer: Sized {
+    fn normalize_orgs(orgs: Vec<Org>) -> Vec<Org>;
+    fn normalize_academic_sessions(sessions: Vec<AcademicSession>) -> Vec<AcademicSession>;
+    fn normalize_users(users: Vec<User>) -> Vec<User>;
+    fn normalize_courses(courses: Vec<Course>) -> Vec<Course>;
+    fn normalize_classes(classes: Vec<Class>) -> Vec<Class>;
+    fn normalize_enrollments(enrollments: Vec<Enrollment>) -> Vec<Enrollment>;
+    fn normalize_demographics(demographics: Vec<Demographics>) -> Vec<Demographics>;
+
     /// Normalize a whole raw payload. Whole rather than per collection so a
-    /// rule that removes records can keep the payload referentially intact.
-    fn normalize(raw: SyncPayload) -> Result<SyncPayload>;
+    /// rule that removes or refuses records can see the entire roster.
+    fn normalize(raw: SyncPayload) -> Result<SyncPayload> {
+        Ok(normalize_each::<Self>(raw))
+    }
+}
+
+/// Apply a normalizer's per-collection rules to every collection.
+pub fn normalize_each<N: RosterNormalizer>(raw: SyncPayload) -> SyncPayload {
+    SyncPayload {
+        orgs: N::normalize_orgs(raw.orgs),
+        academic_sessions: N::normalize_academic_sessions(raw.academic_sessions),
+        users: N::normalize_users(raw.users),
+        courses: N::normalize_courses(raw.courses),
+        classes: N::normalize_classes(raw.classes),
+        enrollments: N::normalize_enrollments(raw.enrollments),
+        demographics: N::normalize_demographics(raw.demographics),
+    }
 }
 
 /// Read every page of one collection and flatten the pages' records.
