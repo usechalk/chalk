@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
@@ -146,6 +146,10 @@ fn pagination_headers(
         HeaderValue::from_str(&total.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
 
+    // `uri` must be the request's *original* URI: this router is nested
+    // under /api/oneroster/v1p1, and a plain `Uri` extractor sees the path
+    // with that prefix stripped, so every Link pointed at `/orgs?...`, a URL
+    // that does not exist.
     // Construct Link header relative to the path the client called. We
     // preserve their `?limit` if explicit; otherwise emit the default so
     // a client following Link headers gets stable URIs.
@@ -364,7 +368,7 @@ async fn list_orgs(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Orgs) {
@@ -416,7 +420,7 @@ async fn list_academic_sessions(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::AcademicSessions) {
@@ -453,7 +457,7 @@ async fn list_users(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Users) {
@@ -512,7 +516,7 @@ async fn list_courses(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Courses) {
@@ -549,7 +553,7 @@ async fn list_classes(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Classes) {
@@ -599,7 +603,7 @@ async fn list_enrollments(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Enrollments) {
@@ -670,7 +674,7 @@ async fn list_demographics(
     State(state): State<Arc<AppState>>,
     scope_ext: Option<Extension<ScopeContext>>,
     Query(pg): Query<Pagination>,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
 ) -> Response {
     let scope = resolve_scope(scope_ext);
     if resource_denied(&scope, OneRosterResource::Demographics) {
@@ -1749,7 +1753,11 @@ mod tests {
                 seen.push(org["sourcedId"].as_str().unwrap().to_string());
             }
             match next {
-                Some(n) => url = n,
+                Some(n) => {
+                    // Regression: the Link path lost the nest prefix.
+                    assert!(n.starts_with("/api/oneroster/v1p1/orgs?"), "{n}");
+                    url = n
+                }
                 None => break,
             }
         }

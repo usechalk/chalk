@@ -176,4 +176,58 @@ mod tests {
             TelemetryReporter::with_endpoint("https://custom.example.com/tel".to_string());
         assert_eq!(reporter.endpoint(), "https://custom.example.com/tel");
     }
+
+    /// Non-test source files outside this crate that construct a reporter:
+    /// the only way anything gets sent. Derived from the tree, so a new call
+    /// site shows up here (and in the spec) without anyone listing it.
+    fn shipped_callers() -> Vec<String> {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        let mut stack = vec![crates.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                let rel = path.strip_prefix(&crates).unwrap().to_string_lossy().to_string();
+                if rel.starts_with("telemetry") || rel.split('/').any(|c| c == "tests" || c == "target") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if rel.ends_with(".rs") && rel.contains("/src/") && !rel.ends_with("tests.rs") {
+                    let src = std::fs::read_to_string(&path).unwrap_or_default();
+                    let shipped = src.split("#[cfg(test)]").next().unwrap_or_default();
+                    if shipped.contains("TelemetryReporter") {
+                        found.push(format!("crates/{rel}"));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn conforms_to_tla_telemetry_reporter() {
+        let spec = chalk_formal::Spec::load("Telemetry");
+        spec.assert_strings("ShippedCallers", shipped_callers());
+        spec.assert_int("TimeoutSecs", i64::try_from(REPORT_TIMEOUT.as_secs()).unwrap());
+
+        // One POST per report, however the endpoint answers.
+        let server = MockServer::start().await;
+        let attempts = u64::try_from(spec.int("MaxAttempts")).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/report"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(attempts)
+            .mount(&server)
+            .await;
+        let reporter = TelemetryReporter::with_endpoint(format!("{}/v1/report", server.uri()));
+        // report() resolves to (): there is no error for a caller to
+        // receive, and this stops compiling if it ever returns a Result.
+        fn resolves_to_unit<F: std::future::Future<Output = ()>>(f: F) -> F {
+            f
+        }
+        resolves_to_unit(reporter.report(&sample_report())).await;
+        spec.assert_value("ErrorsPropagate", false);
+        server.verify().await;
+    }
 }

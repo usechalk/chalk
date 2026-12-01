@@ -158,4 +158,62 @@ mod tests {
         assert!(!json.contains("ip_address"));
         assert!(!json.contains("instance_name"));
     }
+
+    fn sample() -> TelemetryReport {
+        TelemetryReport {
+            chalk_version: "0.1.0".to_string(),
+            report_id: Uuid::nil(),
+            sis_provider: "powerschool".to_string(),
+            student_count_bucket: "1-100".to_string(),
+            db_driver: "sqlite".to_string(),
+            features_enabled: vec![],
+            sync_count_24h: 0,
+            uptime_hours: 0,
+            reported_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn conforms_to_tla_telemetry_payload() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("Telemetry");
+
+        // The serialized keys are exactly ReportFields, none identifying.
+        let json = serde_json::to_value(sample()).unwrap();
+        let keys: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
+        spec.assert_strings("ReportFields", keys.clone());
+        let identifying = spec.strings("IdentifyingFields");
+        assert!(keys.iter().all(|k| !identifying.contains(k)), "{keys:?}");
+
+        // Every bucket's first and last count land in it; the last is open.
+        let ints = |def: &str| match spec.value(def) {
+            Value::Tuple(items) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Int(i) => u64::try_from(i).unwrap(),
+                    other => panic!("{def}: {other} is not a count"),
+                })
+                .collect::<Vec<u64>>(),
+            other => panic!("{def} is not a tuple: {other}"),
+        };
+        let labels = match spec.value("BucketLabels") {
+            Value::Tuple(items) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Str(s) => s,
+                    other => panic!("BucketLabels holds {other}"),
+                })
+                .collect::<Vec<String>>(),
+            other => panic!("BucketLabels is not a tuple: {other}"),
+        };
+        let floors = ints("BucketFloors");
+        assert_eq!(floors.len(), labels.len());
+        for (i, floor) in floors.iter().enumerate() {
+            let last = floors.get(i + 1).map_or(u64::MAX, |next| next - 1);
+            let expected = &labels[i];
+            for count in [*floor, last] {
+                assert_eq!(bucket_student_count(count), *expected, "count {count}");
+            }
+        }
+    }
 }

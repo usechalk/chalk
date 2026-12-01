@@ -123,3 +123,35 @@ pub async fn run_list(config_path: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (ConsoleUserLifecycle `PasswordsMeetPolicy`): the bootstrap
+    /// accepted any non-empty password for what is usually the first admin.
+    /// It applies the console's rule now, after trimming the pipe's newline.
+    #[test]
+    fn the_piped_password_meets_the_console_rule() {
+        assert_eq!(
+            password_from_stdin("long-enough-pw\n").unwrap(),
+            "long-enough-pw"
+        );
+        assert_eq!(
+            password_from_stdin("long-enough-pw\r\n").unwrap(),
+            "long-enough-pw"
+        );
+        assert!(password_from_stdin("short\n").is_err());
+        assert!(password_from_stdin("\n").is_err());
+        assert!(password_from_stdin("").is_err());
+        // Inner spaces are the user's business and count.
+        assert_eq!(password_from_stdin("a b c d e\n").unwrap(), "a b c d e");
+    }
+
+    #[test]
+    fn roles_parse_or_say_what_they_expected() {
+        assert_eq!(parse_role(" admin ").unwrap(), ConsoleRole::Admin);
+        let err = parse_role("root").unwrap_err().to_string();
+        assert!(err.contains("admin, technician, or read_only"), "{err}");
+    }
+}

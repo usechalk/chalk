@@ -6825,7 +6825,9 @@ fn item_from_pg_row(r: &sqlx::postgres::PgRow) -> Item {
         name: r.get("name"),
         item_type: ItemType::parse(r.get("item_type")).unwrap_or(ItemType::Accessory),
         notes: r.get("notes"),
-        quantity_total: r.get("quantity_total"),
+        // INTEGER (int4) in migration 045, and sqlx will not decode int4 into
+        // an i64: reading it as i64 panicked on every items page.
+        quantity_total: pg_int4_column(r, "quantity_total"),
         unit_cost_cents: r.get("unit_cost_cents"),
         low_stock_threshold: r.get("low_stock_threshold"),
         school_org_sourced_id: r.get("school_org_sourced_id"),
@@ -6839,11 +6841,18 @@ fn holding_from_pg_row(r: &sqlx::postgres::PgRow) -> ItemHolding {
         id: r.get("id"),
         item_id: r.get("item_id"),
         user_sourced_id: r.get("user_sourced_id"),
-        quantity: r.get("quantity"),
+        quantity: pg_int4_column(r, "quantity"),
         issued_at: r.get("issued_at"),
         returned_at: r.get("returned_at"),
         actor: r.get("actor"),
     }
+}
+
+/// Read an `INTEGER` (int4) column into the `i64` the models use. sqlx's
+/// Postgres decoder is strict — int4 is not an `i64` — so `row.get::<i64>`
+/// on these columns panics; SQLite has one integer type and never noticed.
+fn pg_int4_column(r: &sqlx::postgres::PgRow, column: &str) -> i64 {
+    i64::from(r.get::<i32, _>(column))
 }
 
 fn asset_report_from_pg_row(r: &sqlx::postgres::PgRow) -> AssetReport {
@@ -7531,7 +7540,7 @@ async fn pg_lock_item_stock(
     .fetch_one(&mut **tx)
     .await?;
     Ok(Some(PgLockedStock {
-        total: row.get("quantity_total"),
+        total: pg_int4_column(&row, "quantity_total"),
         row,
         issued,
         consumed,

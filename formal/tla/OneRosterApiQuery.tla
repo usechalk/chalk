@@ -26,6 +26,10 @@
 (* page 2 of `role='student'` was page 2 of everyone (PagesHonourFilter);  *)
 (* and with no sort parameter rows came back in storage order, which can   *)
 (* change between requests, so a row could be skipped (NoSkippedRows).    *)
+(* The model takes "follow the next link" to mean "request the next page"; *)
+(* the regression test that drives it found the links also lost the       *)
+(* /api/oneroster/v1p1 prefix (the router is nested and read the stripped  *)
+(* Uri), so following any Link header was a 404.                           *)
 (***************************************************************************)
 \* @covers crates/console/src/api/oneroster.rs
 \* @covers crates/console/src/api/oneroster_query.rs
