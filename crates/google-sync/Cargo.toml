@@ -18,6 +18,7 @@ jsonwebtoken = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 wiremock = { workspace = true }
 tempfile = { workspace = true }

@@ -30,6 +30,7 @@ tower-http = { workspace = true }
 urlencoding = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tower = { workspace = true }
 sqlx = { workspace = true }

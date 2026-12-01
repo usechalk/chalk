@@ -13,5 +13,6 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }

@@ -29,6 +29,7 @@ base64 = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }

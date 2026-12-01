@@ -34,3 +34,6 @@ chrono = { workspace = true }
 tempfile = { workspace = true }
 futures-util = { workspace = true }
 sqlx = { workspace = true }
+
+[dev-dependencies]
+chalk-formal = { path = "../formal" }

@@ -16,5 +16,6 @@ async-trait = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
+chalk-formal = { path = "../formal" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 wiremock = { workspace = true }

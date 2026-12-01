@@ -11,6 +11,7 @@ members = [
     "crates/agent",
     "crates/marketplace",
     "crates/telemetry",
+    "crates/formal",
 ]
 default-members = [
     "crates/core",
@@ -23,6 +24,7 @@ default-members = [
     "crates/agent",
     "crates/marketplace",
     "crates/telemetry",
+    "crates/formal",
 ]
 
 [workspace.dependencies]

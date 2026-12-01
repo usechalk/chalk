@@ -2,3 +2,6 @@
 name = "chalk-marketplace"
 version = "1.46.0"
 edition = "2021"
+
+[dev-dependencies]
+chalk-formal = { path = "../formal" }

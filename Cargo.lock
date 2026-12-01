@@ -558,6 +558,7 @@ version = "1.46.0"
 dependencies = [
  "async-trait",
  "chalk-core",
+ "chalk-formal",
  "chrono",
  "ldap3",
  "rand 0.10.3",
@@ -576,6 +577,7 @@ name = "chalk-agent"
 version = "1.46.0"
 dependencies = [
  "chalk-core",
+ "chalk-formal",
 ]
 
 [[package]]
@@ -590,6 +592,7 @@ dependencies = [
  "chalk-console",
  "chalk-core",
  "chalk-devices",
+ "chalk-formal",
  "chalk-google-sync",
  "chalk-idp",
  "chalk-marketplace",
@@ -622,6 +625,7 @@ dependencies = [
  "base64 0.23.1",
  "chalk-ad-sync",
  "chalk-core",
+ "chalk-formal",
  "chalk-google-sync",
  "chrono",
  "csv",
@@ -653,6 +657,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "base64 0.23.1",
+ "chalk-formal",
  "chrono",
  "csv",
  "futures-util",
@@ -684,6 +689,7 @@ version = "1.46.0"
 dependencies = [
  "async-trait",
  "chalk-core",
+ "chalk-formal",
  "chalk-google-sync",
  "chrono",
  "reqwest",
@@ -696,11 +702,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chalk-formal"
+version = "1.46.0"
+
+[[package]]
 name = "chalk-google-sync"
 version = "1.46.0"
 dependencies = [
  "async-trait",
  "chalk-core",
+ "chalk-formal",
  "chrono",
  "jsonwebtoken",
  "rand 0.10.3",
@@ -725,6 +736,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chalk-core",
+ "chalk-formal",
  "chrono",
  "flate2",
  "hex",
@@ -750,11 +762,15 @@ dependencies = [
 [[package]]
 name = "chalk-marketplace"
 version = "1.46.0"
+dependencies = [
+ "chalk-formal",
+]
 
 [[package]]
 name = "chalk-telemetry"
 version = "1.46.0"
 dependencies = [
+ "chalk-formal",
  "chrono",
  "reqwest",
  "serde",
