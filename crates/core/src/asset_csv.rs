@@ -254,19 +254,27 @@ pub fn parse(bytes: &[u8]) -> (Vec<AssetCsvRow>, Vec<CsvRowError>) {
         return (rows, errors);
     }
 
-    for record in reader.records() {
-        let record = match record {
-            Ok(r) => r,
+    let mut record = csv::StringRecord::new();
+    loop {
+        let before = reader.position().byte();
+        let read = reader.read_record(&mut record);
+        let after = reader.position().clone();
+        match read {
+            Ok(true) => {}
+            Ok(false) => break,
             Err(e) => {
                 errors.push(CsvRowError {
-                    line: rows_of.row_at(e.position().map(csv::Position::line)),
+                    line: rows_of.row_ending_at(&after, 0),
                     message: e.to_string(),
                 });
                 rows_of.unreadable();
+                if after.byte() == before {
+                    break; // the reader cannot move past it
+                }
                 continue;
             }
-        };
-        let line = rows_of.row_at(record.position().map(csv::Position::line));
+        }
+        let line = rows_of.row_ending_at(&after, line_breaks(&record));
         rows_of.consumed(&record);
         if record.iter().all(|cell| cell.trim().is_empty()) {
             continue;
@@ -372,14 +380,18 @@ pub fn parse(bytes: &[u8]) -> (Vec<AssetCsvRow>, Vec<CsvRowError>) {
 /// screen.
 ///
 /// The reader skips blank lines, so counting records ("record index + 2")
-/// drifts by one for every blank line above a row. Its line numbers count
-/// those, but they also count every line break inside a quoted cell, which a
+/// drifts by one for every blank line above a row. Its line count includes
+/// those, but also every line break inside a quoted cell, which a
 /// spreadsheet shows as one row — a multi-line device note would push every
-/// later error down. So: the record's first line, less the line breaks folded
-/// inside the cells read before it. A file with no `\n` at all (classic Mac
-/// line endings, which the reader does not count) falls back to counting
-/// records.
-struct SpreadsheetRows {
+/// later error down. And the position it stamps on a record is where it
+/// started looking, before any blank lines it skipped. So: the line the
+/// record ended on (the reader's position after it, less the terminator it
+/// consumed), less the breaks inside it, gives the line it started on; less
+/// the breaks folded inside every record before it, gives its row. A file
+/// with no `\n` at all (classic Mac line endings, which the reader does not
+/// count) falls back to counting records.
+struct SpreadsheetRows<'a> {
+    bytes: &'a [u8],
     counts_lines: bool,
     /// Line breaks inside quoted cells of the records already read.
     folded: u64,
@@ -387,20 +399,37 @@ struct SpreadsheetRows {
     records: u64,
 }
 
-impl SpreadsheetRows {
-    fn new(bytes: &[u8]) -> Self {
+/// Line breaks inside a record's cells.
+fn line_breaks(record: &csv::StringRecord) -> u64 {
+    record
+        .iter()
+        .map(|cell| cell.matches('\n').count() as u64)
+        .sum()
+}
+
+impl<'a> SpreadsheetRows<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
         Self {
+            bytes,
             counts_lines: bytes.contains(&b'\n'),
             folded: 0,
             records: 0,
         }
     }
 
-    /// The spreadsheet row of the record that starts on file line `line`.
-    fn row_at(&self, line: Option<u64>) -> usize {
-        let row = match line {
-            Some(line) if self.counts_lines => line.saturating_sub(self.folded),
-            _ => self.records + 1,
+    /// The spreadsheet row of the record the reader has just finished, given
+    /// its position after the record and the line breaks inside it.
+    fn row_ending_at(&self, after: &csv::Position, breaks: u64) -> usize {
+        let row = if self.counts_lines {
+            let consumed_newline = usize::try_from(after.byte())
+                .ok()
+                .and_then(|end| end.checked_sub(1))
+                .and_then(|last| self.bytes.get(last))
+                == Some(&b'\n');
+            let ended_on = after.line() - u64::from(consumed_newline);
+            ended_on.saturating_sub(breaks).saturating_sub(self.folded)
+        } else {
+            self.records + 1
         };
         usize::try_from(row).unwrap_or(usize::MAX)
     }
@@ -413,10 +442,7 @@ impl SpreadsheetRows {
     /// Account for a record the reader has handed over.
     fn consumed(&mut self, record: &csv::StringRecord) {
         self.records += 1;
-        self.folded += record
-            .iter()
-            .map(|cell| cell.matches('\n').count() as u64)
-            .sum::<u64>();
+        self.folded += line_breaks(record);
     }
 }
 

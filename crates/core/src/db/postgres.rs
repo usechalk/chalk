@@ -5952,15 +5952,47 @@ impl ChangeSetRepository for PostgresRepository {
         // the whole thing back.
         let mut tx = self.pool.begin().await?;
 
-        // (a) the item's asset id.
-        let row = sqlx::query("SELECT asset_id FROM change_set_items WHERE id = $1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        // (a) the item's asset id, and what its preview showed.
+        let row = sqlx::query(
+            "SELECT asset_id, field, old_value, remote_target, op \
+             FROM change_set_items WHERE id = $1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else {
             return Err(ChalkError::Database(sqlx::Error::RowNotFound));
         };
         let asset_id: Option<String> = row.get("asset_id");
+
+        // (a2) compare-and-set: a local item writes only over the value its
+        // preview showed. FOR UPDATE holds the asset row until the write.
+        // Google items are not checked: Google already applied them.
+        let local = row.get::<String, _>("remote_target") == RemoteTarget::Local.as_str()
+            && row.get::<String, _>("op") != ChangeSetOp::Create.as_str();
+        let column = crate::models::change_set::drift_checked_column(
+            row.get::<Option<String>, _>("field").as_deref(),
+        );
+        if let (true, Some(_), Some(column), Some(asset_id)) =
+            (local, asset_patch, column, asset_id.as_deref())
+        {
+            let current: Option<String> = sqlx::query(&format!(
+                "SELECT {column}::text AS v FROM assets WHERE id = $1 FOR UPDATE"
+            ))
+            .bind(asset_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|r| r.get("v"));
+            let previewed: Option<String> = row.get("old_value");
+            if let Some(reason) = crate::models::change_set::drift_reason(
+                column,
+                previewed.as_deref(),
+                current.as_deref(),
+            ) {
+                // Returning drops `tx`: Postgres rolls back, nothing written.
+                return Err(ChalkError::Validation(reason));
+            }
+        }
 
         // (b) the asset write, when there is one.
         if let (Some(patch), Some(asset_id)) = (asset_patch, asset_id.as_deref()) {

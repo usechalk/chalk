@@ -266,6 +266,59 @@ impl NewChangeSetItem {
     }
 }
 
+/// The asset columns a local item may write, every one of which the commit
+/// compares against the item's `old_value` before writing it.
+///
+/// The plan is a snapshot: between the preview and the commit, a technician
+/// in another tab, the unmatched queue or a sync can change the same field.
+/// Writing the planned value over that change would apply a diff nobody
+/// looked at, so `mark_item_applied` refuses it, in the same transaction as
+/// the write ([`drift_reason`]). `formal/tla/ChangeSetLifecycle.tla` holds the
+/// same list as `DriftCheckedColumns`.
+pub const DRIFT_CHECKED_COLUMNS: &[&str] = &[
+    "assigned_user_sourced_id",
+    "status",
+    "match_state",
+    "asset_tag",
+    "serial_number",
+    "asset_type",
+    "make",
+    "model",
+    "location",
+    "funding_source",
+    "vendor",
+    "po_number",
+    "notes",
+    "purchase_date",
+    "warranty_expires",
+];
+
+/// The column a local item's preview must still match, if its field is one
+/// of [`DRIFT_CHECKED_COLUMNS`]. Also the whitelist that keeps a stored field
+/// name out of SQL unless it is a known column.
+pub fn drift_checked_column(field: Option<&str>) -> Option<&'static str> {
+    let field = field?;
+    DRIFT_CHECKED_COLUMNS.iter().copied().find(|c| *c == field)
+}
+
+/// `None` when the device still holds what the preview showed; otherwise the
+/// reason the item is failed instead of written. An empty string and an
+/// absent value both read as "nothing", which is how the preview shows them.
+pub fn drift_reason(column: &str, previewed: Option<&str>, current: Option<&str>) -> Option<String> {
+    let norm = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
+    let (previewed, current) = (norm(previewed), norm(current));
+    if previewed == current {
+        return None;
+    }
+    let show = |v: &Option<String>| v.as_ref().map_or("nothing".to_string(), |s| format!("{s:?}"));
+    Some(format!(
+        "changed since preview: {column} is now {}, but the preview showed {}. Nothing \
+         was overwritten — plan the change again to see the device as it is now.",
+        show(&current),
+        show(&previewed)
+    ))
+}
+
 /// A row of `change_set_items`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -595,6 +648,24 @@ mod tests {
         }
         assert!(!ChangeSetStatus::Planned.can_transition_to(ChangeSetStatus::Committed));
         assert!(!ChangeSetStatus::Committed.can_transition_to(ChangeSetStatus::Discarded));
+    }
+
+    #[test]
+    fn drift_is_any_difference_from_what_the_preview_showed() {
+        assert_eq!(drift_reason("status", Some("active"), Some("active")), None);
+        assert_eq!(drift_reason("notes", None, Some("")), None, "empty is nothing");
+        let reason = drift_reason("assigned_user_sourced_id", None, Some("u-2")).unwrap();
+        assert!(reason.contains("changed since preview"));
+        assert!(reason.contains("\"u-2\"") && reason.contains("showed nothing"));
+        assert!(drift_reason("status", Some("active"), Some("repair")).is_some());
+    }
+
+    #[test]
+    fn only_known_columns_are_drift_checked() {
+        assert_eq!(drift_checked_column(Some("status")), Some("status"));
+        assert_eq!(drift_checked_column(Some("org_unit_path")), None, "Google owns it");
+        assert_eq!(drift_checked_column(Some("status; DROP TABLE assets")), None);
+        assert_eq!(drift_checked_column(None), None);
     }
 
     #[test]

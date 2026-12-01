@@ -7431,18 +7431,52 @@ impl ChangeSetRepository for SqliteRepository {
         // thing back — there is no state where the asset moved but its history
         // and item status disagree. Deliberately does not call the other trait
         // methods: those run on `self.pool` and would each be their own atom.
-        let mut tx = self.pool.begin().await?;
+        // BEGIN IMMEDIATE: the drift check below reads the asset, and no other
+        // writer may change it between that read and this transaction's write.
+        let mut tx = self.begin_write().await?;
 
-        let row = sqlx::query("SELECT asset_id FROM change_set_items WHERE id = ?1")
-            .bind(item_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row = sqlx::query(
+            "SELECT asset_id, field, old_value, remote_target, op \
+             FROM change_set_items WHERE id = ?1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else {
             return Err(ChalkError::Sync(format!(
                 "change set item {item_id} not found"
             )));
         };
         let asset_id: Option<String> = row.get("asset_id");
+
+        // Compare-and-set: a local item writes only over the value its
+        // preview showed. Google items are not checked — Google already
+        // applied them, and the mirror records what it now holds.
+        let local = row.get::<String, _>("remote_target") == RemoteTarget::Local.as_str()
+            && row.get::<String, _>("op") != ChangeSetOp::Create.as_str();
+        let column = crate::models::change_set::drift_checked_column(
+            row.get::<Option<String>, _>("field").as_deref(),
+        );
+        if let (true, Some(_), Some(column), Some(asset_id)) =
+            (local, asset_patch, column, asset_id.as_deref())
+        {
+            let current: Option<String> = sqlx::query(&format!(
+                "SELECT CAST({column} AS TEXT) AS v FROM assets WHERE id = ?1"
+            ))
+            .bind(asset_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|r| r.get("v"));
+            let previewed: Option<String> = row.get("old_value");
+            if let Some(reason) = crate::models::change_set::drift_reason(
+                column,
+                previewed.as_deref(),
+                current.as_deref(),
+            ) {
+                // Dropping `tx` rolls back: nothing was written.
+                return Err(ChalkError::Validation(reason));
+            }
+        }
 
         if let (Some(patch), Some(asset_id)) = (asset_patch, asset_id.as_ref()) {
             let changes = patch.changes();
@@ -13419,7 +13453,14 @@ mod tests {
         repo.create_asset(&other).await.unwrap();
 
         let items = vec![
-            NewChangeSetItem::update_field("asset-1", "notes", None, Some("new".into())),
+            // The old value is what the asset holds: the commit's drift check
+            // refuses an item whose preview no longer matches the device.
+            NewChangeSetItem::update_field(
+                "asset-1",
+                "notes",
+                Some("cracked screen".into()),
+                Some("new".into()),
+            ),
             NewChangeSetItem::move_ou("asset-1", "gdev-1", Some("/a".into()), "/b"),
             NewChangeSetItem::update_field("asset-2", "location", None, Some("Room 3".into())),
         ];
@@ -13856,6 +13897,60 @@ mod tests {
             0
         );
         assert_eq!(repo.item_status_counts("cs-1").await.unwrap().pending, 3);
+    }
+
+    /// Compare-and-set: a local item whose device changed after the preview
+    /// is refused inside the atom — no asset write, no event, item untouched —
+    /// so the edit made in the meantime is not silently overwritten.
+    #[tokio::test]
+    async fn mark_item_applied_refuses_a_device_that_changed_since_preview() {
+        let repo = asset_setup().await;
+        let ids = change_set_fixture(&repo).await;
+        // Someone else edits the notes after the preview was built.
+        repo.update_asset(
+            "asset-1",
+            &AssetPatch {
+                notes: Patch::Set("replaced battery".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let patch = AssetPatch {
+            notes: Patch::Set("new".into()),
+            ..Default::default()
+        };
+        let event = NewAssetEvent::field_changed(
+            "asset-1",
+            "user-001",
+            ActorKind::Admin,
+            "notes",
+            Some("cracked screen"),
+            Some("new"),
+        );
+        let err = repo
+            .mark_item_applied(ids[0], Some(&patch), &event)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed since preview"), "{err}");
+
+        let asset = repo.get_asset("asset-1").await.unwrap().unwrap();
+        assert_eq!(asset.notes.as_deref(), Some("replaced battery"));
+        let events = repo
+            .list_events(&AssetEventFilter::default(), PageRequest::new(50, 0))
+            .await
+            .unwrap();
+        assert_eq!(events.total, 0, "nothing was written");
+        let item = repo
+            .list_items("cs-1", None, PageRequest::new(50, 0))
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.id == ids[0])
+            .unwrap();
+        assert_eq!(item.status, ChangeSetItemStatus::Pending);
     }
 
     #[tokio::test]

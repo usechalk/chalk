@@ -740,6 +740,16 @@ fn patch_for(item: &ChangeSetItem) -> Result<AssetPatch> {
                 funding_source: text(new),
                 ..Default::default()
             },
+            // The CSV import plans these two; without a rule here every such
+            // item failed at commit with "no commit rule for field".
+            Some("vendor") => AssetPatch {
+                vendor: text(new),
+                ..Default::default()
+            },
+            Some("po_number") => AssetPatch {
+                po_number: text(new),
+                ..Default::default()
+            },
             Some("notes") => AssetPatch {
                 notes: text(new),
                 ..Default::default()

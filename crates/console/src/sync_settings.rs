@@ -1007,9 +1007,19 @@ pub async fn ad_sync_trigger(State(state): State<Arc<AppState>>) -> AdSyncResult
             message: "AD sync is not enabled in configuration.".to_string(),
         };
     }
+    // One at a time, like the SIS and Google buttons: two clicks used to
+    // start two engines binding and writing the same directory at once.
+    // The guard moves into the task and is released however it ends.
+    let Some(guard) = crate::SyncInFlight::claim(&state.ad_sync_in_flight) else {
+        return AdSyncResultTemplate {
+            message: "An AD sync is already running. Refresh the history below to follow it."
+                .to_string(),
+        };
+    };
     let repo = state.repo.clone();
     let config = state.config.clone();
     tokio::spawn(async move {
+        let _guard = guard;
         tracing::info!("Background AD sync started");
         match crate::run_ad_sync_for_tenant(repo.clone(), &config).await {
             Ok(()) => tracing::info!("Background AD sync finished"),

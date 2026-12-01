@@ -95,6 +95,8 @@ pub struct AppState {
     pub sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// The same guard for the console's "Sync to Google" button.
     pub google_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// The same guard for the console's AD "Sync now" button.
+    pub ad_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// Per-IP rate limiter for `POST /login`. Shared across the request
     /// pipeline so all login attempts hit the same bucket map.
     pub login_limiter: Arc<auth::LoginRateLimiter>,
@@ -224,6 +226,7 @@ impl AppState {
             sso_invalidator: None,
             sync_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             google_sync_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ad_sync_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             login_limiter: Arc::new(auth::LoginRateLimiter::default()),
             tenant_config: None,
             saml_signing_cert_pem: None,
@@ -6531,6 +6534,49 @@ pub(crate) mod tests {
             .expect("the failure is on record");
         assert_eq!(run.status, SyncStatus::Failed);
         assert_eq!(run.id, 1, "one row, not a Running one plus a Failed one");
+    }
+
+    /// Regression: the Google and AD "sync now" buttons had no in-flight
+    /// guard, so a double click started two engines writing the same
+    /// directory. While one runs, the button says so instead.
+    #[tokio::test]
+    async fn google_and_ad_triggers_refuse_while_a_sync_runs() {
+        let pool = chalk_core::db::DatabasePool::new_sqlite_memory()
+            .await
+            .unwrap();
+        let chalk_core::db::DatabasePool::Sqlite(p) = pool else {
+            unreachable!()
+        };
+        let repo: Arc<dyn ChalkRepository> =
+            Arc::new(chalk_core::db::sqlite::SqliteRepository::new(p));
+        let mut config = default_config();
+        config.google_sync.enabled = true;
+        config.ad_sync.enabled = true;
+        let state = Arc::new(AppState::new(repo, config));
+        state
+            .google_sync_in_flight
+            .store(true, std::sync::atomic::Ordering::Release);
+        state
+            .ad_sync_in_flight
+            .store(true, std::sync::atomic::Ordering::Release);
+        for uri in ["/google-sync/trigger", "/ad-sync/trigger"] {
+            let csrf = test_csrf_token();
+            let res = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("cookie", format!("chalk_csrf={csrf}"))
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            let html = get_body(res).await;
+            assert!(html.contains("already running"), "{uri}: {html}");
+        }
     }
 
     /// A crashed sync's Running row is settled by the watcher.
