@@ -290,40 +290,21 @@ fn auth_method_to_str(m: &AuthMethod) -> &'static str {
     }
 }
 
+// The status vocabulary lives on the model types, shared with SQLite.
 fn parse_google_sync_status(s: &str) -> GoogleSyncStatus {
-    match s {
-        "pending" => GoogleSyncStatus::Pending,
-        "synced" => GoogleSyncStatus::Synced,
-        "error" => GoogleSyncStatus::Error,
-        "suspended" => GoogleSyncStatus::Suspended,
-        _ => GoogleSyncStatus::Pending,
-    }
+    GoogleSyncStatus::from_db(s)
 }
 
 fn google_sync_status_to_str(s: &GoogleSyncStatus) -> &'static str {
-    match s {
-        GoogleSyncStatus::Pending => "pending",
-        GoogleSyncStatus::Synced => "synced",
-        GoogleSyncStatus::Error => "error",
-        GoogleSyncStatus::Suspended => "suspended",
-    }
+    s.as_str()
 }
 
 fn parse_google_sync_run_status(s: &str) -> GoogleSyncRunStatus {
-    match s {
-        "running" => GoogleSyncRunStatus::Running,
-        "completed" => GoogleSyncRunStatus::Completed,
-        "failed" => GoogleSyncRunStatus::Failed,
-        _ => GoogleSyncRunStatus::Running,
-    }
+    GoogleSyncRunStatus::from_db(s)
 }
 
 fn google_sync_run_status_to_str(s: &GoogleSyncRunStatus) -> &'static str {
-    match s {
-        GoogleSyncRunStatus::Running => "running",
-        GoogleSyncRunStatus::Completed => "completed",
-        GoogleSyncRunStatus::Failed => "failed",
-    }
+    s.as_str()
 }
 
 fn parse_sso_protocol(s: &str) -> SsoProtocol {

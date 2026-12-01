@@ -52,21 +52,32 @@ impl RoutingRule {
 /// Ties on specificity go to the **oldest** rule, so adding a new rule can
 /// never silently steal traffic from one an admin set up earlier — they must
 /// delete the old rule to change the outcome, which is the deliberate act it
-/// should be.
+/// should be. Two rules created in the same instant fall back to the smaller
+/// id, so the answer depends only on the rules themselves and never on the
+/// order a driver happened to return them in (`max_by` keeps the *last* of
+/// equal elements, which made such a tie order-dependent).
+///
+/// `eligible` says whether a rule's technician may still receive tickets. A
+/// rule naming a suspended technician is passed over for the next-best one —
+/// routing a ticket to an account that cannot sign in parks it where nobody
+/// works it and keeps it out of the unassigned queue, the very outcome manual
+/// assignment refuses.
 pub fn best_match<'a>(
     rules: &'a [RoutingRule],
     category: Option<&str>,
     school: Option<&str>,
+    eligible: impl Fn(&str) -> bool,
 ) -> Option<&'a RoutingRule> {
     rules
         .iter()
-        .filter(|r| r.matches(category, school))
+        .filter(|r| r.matches(category, school) && eligible(&r.assignee_console_user_id))
         .max_by(|a, b| {
             a.specificity()
                 .cmp(&b.specificity())
-                // max_by keeps the *last* of equal elements, so to prefer the
-                // oldest on a tie, later created_at must compare smaller.
+                // Prefer the oldest, then the smallest id: "greater" here
+                // means created earlier, then lexically smaller.
                 .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.id.cmp(&a.id))
         })
 }
 

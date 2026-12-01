@@ -265,10 +265,18 @@ impl EmailIngestor {
 
     /// The ticket this message is a reply to, if any.
     async fn find_thread(&self, message: &InboundMessage) -> Result<Option<Ticket>> {
-        // The mail client's own threading is the most reliable signal.
-        for parent in &message.in_reply_to {
+        // The mail client's own threading is the most reliable signal. A
+        // parent may be the mail that raised the ticket *or* an earlier mailed
+        // reply on it (a requester answering their own follow-up), so both
+        // tables are asked, nearest parent first.
+        for parent in message.in_reply_to.iter().filter(|p| !p.trim().is_empty()) {
             if let Some(t) = self.tickets.get_ticket_by_message_id(parent).await? {
                 return Ok(Some(t));
+            }
+            if let Some(id) = self.tickets.ticket_id_for_comment_message_id(parent).await? {
+                if let Some(t) = self.tickets.get_ticket(&id).await? {
+                    return Ok(Some(t));
+                }
             }
         }
         // Then the number we put in the subject, for clients that lose the

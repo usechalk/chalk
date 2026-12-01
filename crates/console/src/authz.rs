@@ -22,6 +22,17 @@ use chalk_core::models::permission::Permission;
 use chalk_core::models::site_scope::SiteScope;
 use std::collections::HashSet;
 
+/// Methods that never change state. Every other method is mutating: the
+/// route gate refuses it on an undeclared route, and the CSRF middleware
+/// demands a token for it. One list for both, so they cannot disagree about
+/// what a "write" is (the CSRF check used to cover only POST/PUT/DELETE).
+pub const SAFE_METHODS: [Method; 3] = [Method::GET, Method::HEAD, Method::OPTIONS];
+
+/// A method that changes state: anything not in [`SAFE_METHODS`].
+pub fn is_mutating(method: &Method) -> bool {
+    !SAFE_METHODS.contains(method)
+}
+
 /// What a route demands of the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteAuthz {
@@ -353,58 +364,110 @@ impl Principal {
             actor,
         }
     }
+
+    /// Nothing, nowhere: what an unreadable grant resolves to. Fail closed,
+    /// so a store error can never be the reason someone sees more.
+    pub fn denied(actor: Actor) -> Self {
+        Self {
+            permissions: HashSet::new(),
+            scope: SiteScope::Schools {
+                schools: Vec::new(),
+                include_unscoped: false,
+            },
+            actor,
+        }
+    }
+}
+
+/// What a session's actor resolves to on one request.
+#[derive(Debug, Clone)]
+pub enum Resolution {
+    /// The account is active; here is what it may do, and where.
+    Granted(Principal),
+    /// The session names an account that is disabled or no longer exists.
+    /// The session is over: the middleware deletes it and sends the person
+    /// to sign in, so a disable bites on the next request.
+    SignedOut,
+    /// The account could not be read. Nothing is served (fail closed): we
+    /// cannot tell an active account from a disabled one.
+    Unavailable,
 }
 
 impl crate::AppState {
     /// Resolve what this actor may do and where, live on every request.
     ///
-    /// Live rather than session-denormalized on purpose: revoking a
-    /// permission or narrowing a scope must bite on the *next request*, not
-    /// at the next login. The cost is one indexed lookup beside the session
-    /// check the middleware already made.
+    /// Live rather than session-denormalized on purpose: disabling an
+    /// account, revoking a permission or narrowing a scope must bite on the
+    /// *next request*, not at the next login. The role is read live too;
+    /// the one captured in the session is only a label.
     ///
-    /// Fallback ladder, each step the pre-GP-2 behavior of the one before:
-    /// no console-user id (shared admin, magic link, CLI) → unrestricted;
-    /// no permission-set store wired → role preset, unscoped; no custom set
-    /// assigned (or its row is gone) → role preset; otherwise the set.
-    pub async fn resolve_principal(&self, actor: &Actor) -> Principal {
-        let role_preset = || {
-            chalk_core::models::permission::preset_for(actor.role)
-                .into_iter()
-                .collect::<HashSet<_>>()
-        };
+    /// The ladder (`formal/tla/ConsoleAuthorization.tla` models it):
+    /// - no console-user id (shared admin, magic link, CLI): unrestricted;
+    /// - no account store wired at all: the role preset, unscoped;
+    /// - the account row unreadable: [`Resolution::Unavailable`];
+    /// - the account missing or disabled: [`Resolution::SignedOut`];
+    /// - no custom set assigned: the role preset;
+    /// - the assigned set readable: exactly that set;
+    /// - the assigned set missing or unreadable: [`Principal::denied`].
+    ///
+    /// Every store failure narrows. This used to fall back to the role
+    /// preset with no site boundary on any error, so a database hiccup
+    /// widened a site-scoped, custom-set technician to the whole district.
+    pub async fn resolve_principal(&self, actor: &Actor) -> Resolution {
+        use chalk_core::models::permission::{preset_for, ConsoleAccess, ConsoleAuthz};
         let Some(user_id) = actor.console_user_id() else {
-            return Principal::unrestricted(actor.clone());
+            return Resolution::Granted(Principal::unrestricted(actor.clone()));
         };
-        let Some(store) = &self.permission_sets else {
-            return Principal {
-                permissions: role_preset(),
-                scope: SiteScope::Unrestricted,
-                actor: actor.clone(),
-            };
+        let access = match (&self.permission_sets, &self.console_users) {
+            (Some(store), _) => store.get_console_access(user_id).await,
+            (None, Some(users)) => users.get_console_user(user_id).await.map(|user| {
+                user.map(|u| ConsoleAccess {
+                    role: u.role,
+                    status: u.status,
+                    authz: ConsoleAuthz::default(),
+                })
+            }),
+            (None, None) => {
+                return Resolution::Granted(Principal {
+                    permissions: preset_for(actor.role).into_iter().collect(),
+                    scope: SiteScope::Unrestricted,
+                    actor: actor.clone(),
+                })
+            }
         };
-        let authz = match store.get_console_authz(user_id).await {
-            Ok(Some(a)) => a,
-            // No row (user deleted mid-session) or a store error: the role
-            // preset with no scope restriction matches pre-GP-2 behavior,
-            // and an error must not widen a scoped user — so scope only
-            // narrows when we positively read grants.
-            _ => chalk_core::models::permission::ConsoleAuthz::default(),
+        let access = match access {
+            Ok(Some(access)) => access,
+            Ok(None) => return Resolution::SignedOut,
+            Err(e) => {
+                tracing::warn!("console access for {user_id} unreadable: {e}");
+                return Resolution::Unavailable;
+            }
         };
-        let permissions = match &authz.permission_set_id {
-            Some(set_id) => match store.get_permission_set(set_id).await {
-                Ok(Some(set)) => set.permissions.into_iter().collect(),
-                // The assigned set is unreadable: fall back to the role
-                // preset rather than locking the account out entirely.
-                _ => role_preset(),
-            },
-            None => role_preset(),
-        };
-        Principal {
-            permissions,
-            scope: authz.site_scope(),
-            actor: actor.clone(),
+        if !access.status.may_sign_in() {
+            return Resolution::SignedOut;
         }
+        let actor = Actor {
+            role: access.role,
+            ..actor.clone()
+        };
+        let permissions = match (&access.authz.permission_set_id, &self.permission_sets) {
+            (None, _) | (Some(_), None) => preset_for(access.role).into_iter().collect(),
+            (Some(set_id), Some(store)) => match store.get_permission_set(set_id).await {
+                Ok(Some(set)) => set.permissions.into_iter().collect(),
+                // Missing or unreadable: nothing, never the role preset — a
+                // custom set exists to be NARROWER than the role.
+                Ok(None) => return Resolution::Granted(Principal::denied(actor)),
+                Err(e) => {
+                    tracing::warn!("permission set {set_id} unreadable: {e}");
+                    return Resolution::Granted(Principal::denied(actor));
+                }
+            },
+        };
+        Resolution::Granted(Principal {
+            permissions,
+            scope: access.authz.site_scope(),
+            actor,
+        })
     }
 }
 

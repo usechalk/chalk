@@ -48,8 +48,14 @@ pub async fn receive(
     body: Bytes,
 ) -> Response {
     let config = &state.config.helpdesk.inbound;
-    let (Some(provider), Some(expected)) = (config.provider.as_deref(), config.secret.as_deref())
-    else {
+    // `enabled()` and not merely "both are Some": a secret configured as ""
+    // (or blank) would otherwise be matched by a request presenting no secret
+    // at all, opening the one route anybody on the internet can reach.
+    let (true, Some(provider), Some(expected)) = (
+        config.enabled(),
+        config.provider.as_deref(),
+        config.secret.as_deref(),
+    ) else {
         // Never configured. Not an error to report in detail — an unconfigured
         // endpoint should look the same as one that does not exist.
         return StatusCode::NOT_FOUND.into_response();

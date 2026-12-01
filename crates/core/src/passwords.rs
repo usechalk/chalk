@@ -5,6 +5,77 @@ use crate::models::common::RoleType;
 use crate::models::demographics::Demographics;
 use crate::models::user::User;
 
+/// Every placeholder [`PasswordGenerator`] resolves. Anything else in braces
+/// is an error, never a literal: a typo must not become everyone's password.
+pub const PLACEHOLDERS: [&str; 9] = [
+    "firstName",
+    "lastName",
+    "username",
+    "identifier",
+    "email",
+    "sourcedId",
+    "birthYear",
+    "birthDate",
+    "grade",
+];
+
+/// Every role a roster user can have, as `default_password_roles` names it.
+pub const ROLES: [RoleType; 7] = [
+    RoleType::Administrator,
+    RoleType::Aide,
+    RoleType::Guardian,
+    RoleType::Parent,
+    RoleType::Proctor,
+    RoleType::Student,
+    RoleType::Teacher,
+];
+
+/// What a user's stored password hash looks like to a default-password
+/// generator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingPassword {
+    /// `NULL`: never set.
+    None,
+    /// `''`: cleared.
+    Empty,
+    /// A real hash: the user has a password (generated or chosen).
+    Set,
+}
+
+impl ExistingPassword {
+    pub const ALL: [ExistingPassword; 3] = [
+        ExistingPassword::None,
+        ExistingPassword::Empty,
+        ExistingPassword::Set,
+    ];
+
+    pub fn of(hash: Option<&str>) -> Self {
+        match hash {
+            None => ExistingPassword::None,
+            Some("") => ExistingPassword::Empty,
+            Some(_) => ExistingPassword::Set,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExistingPassword::None => "none",
+            ExistingPassword::Empty => "empty",
+            ExistingPassword::Set => "set",
+        }
+    }
+}
+
+/// Whether a default-password generator writes over `existing`: always when
+/// there is no password, and over a real one only when the operator forced
+/// it. The write itself must be the matching conditional
+/// (`set_password_hash_if_absent` unless forced), so a password the user
+/// chooses while the generator runs is not overwritten by a decision made
+/// before they chose it.
+pub fn needs_default_password(existing: ExistingPassword, force: bool) -> bool {
+    force || existing != ExistingPassword::Set
+}
+
 /// Generates passwords from a pattern string by resolving placeholders
 /// against User and Demographics data.
 pub struct PasswordGenerator<'a> {
@@ -18,13 +89,15 @@ impl<'a> PasswordGenerator<'a> {
         Self { pattern, roles }
     }
 
-    /// Check whether a user's role matches the configured roles.
+    /// Check whether a user's role matches the configured roles. An empty
+    /// role list matches nobody.
     pub fn matches_role(&self, user: &User) -> bool {
-        if self.roles.is_empty() {
-            return false;
-        }
-        let role_str = role_to_string(&user.role);
-        self.roles.iter().any(|r| r.eq_ignore_ascii_case(&role_str))
+        self.matches(&user.role)
+    }
+
+    fn matches(&self, role: &RoleType) -> bool {
+        let role_str = role_to_string(role);
+        self.roles.iter().any(|r| r.eq_ignore_ascii_case(role_str))
     }
 
     /// Generate a password for a user by resolving all placeholders in the pattern.
@@ -119,15 +192,15 @@ fn missing_field_error(field: &str, user_id: &str) -> ChalkError {
     ))
 }
 
-fn role_to_string(role: &RoleType) -> String {
+fn role_to_string(role: &RoleType) -> &'static str {
     match role {
-        RoleType::Administrator => "administrator".to_string(),
-        RoleType::Aide => "aide".to_string(),
-        RoleType::Guardian => "guardian".to_string(),
-        RoleType::Parent => "parent".to_string(),
-        RoleType::Proctor => "proctor".to_string(),
-        RoleType::Student => "student".to_string(),
-        RoleType::Teacher => "teacher".to_string(),
+        RoleType::Administrator => "administrator",
+        RoleType::Aide => "aide",
+        RoleType::Guardian => "guardian",
+        RoleType::Parent => "parent",
+        RoleType::Proctor => "proctor",
+        RoleType::Student => "student",
+        RoleType::Teacher => "teacher",
     }
 }
 
@@ -368,6 +441,73 @@ mod tests {
         let user = sample_user();
         let password = gen.generate_for_user(&user, None).unwrap();
         assert_eq!(password, "AliceAlice");
+    }
+
+    #[test]
+    fn every_listed_placeholder_resolves_and_nothing_else_does() {
+        let user = sample_user();
+        let demo = sample_demographics();
+        for p in PLACEHOLDERS {
+            let pattern = format!("{{{p}}}");
+            let gen = PasswordGenerator::new(&pattern, &[]);
+            assert!(
+                gen.generate_for_user(&user, Some(&demo)).is_ok(),
+                "{p} should resolve"
+            );
+        }
+        let gen = PasswordGenerator::new("{random4}", &[]);
+        assert!(gen.generate_for_user(&user, Some(&demo)).is_err());
+    }
+
+    #[test]
+    fn a_set_password_is_only_overwritten_when_forced() {
+        assert_eq!(ExistingPassword::of(None), ExistingPassword::None);
+        assert_eq!(ExistingPassword::of(Some("")), ExistingPassword::Empty);
+        assert_eq!(ExistingPassword::of(Some("$argon2id$x")), ExistingPassword::Set);
+        assert!(needs_default_password(ExistingPassword::None, false));
+        assert!(needs_default_password(ExistingPassword::Empty, false));
+        assert!(!needs_default_password(ExistingPassword::Set, false));
+        assert!(needs_default_password(ExistingPassword::Set, true));
+    }
+
+    #[test]
+    fn an_empty_role_list_matches_every_role_never() {
+        let gen = PasswordGenerator::new("{lastName}", &[]);
+        for role in ROLES {
+            assert!(!gen.matches(&role));
+        }
+    }
+
+    /// The resolver and the distribution rule agree with the specs that model
+    /// them (PasswordPatternResolution, DefaultPasswordDistribution).
+    #[test]
+    fn conforms_to_tla_password_specs() {
+        use chalk_formal::Value;
+
+        let resolution = chalk_formal::Spec::load("PasswordPatternResolution");
+        resolution.assert_strings("CorePlaceholders", PLACEHOLDERS);
+
+        let distribution = chalk_formal::Spec::load("DefaultPasswordDistribution");
+        distribution.assert_strings("RoleNames", ROLES.iter().map(role_to_string));
+        let none: [String; 0] = [];
+        distribution.assert_value(
+            "EmptyRoleListMatches",
+            ROLES
+                .iter()
+                .any(|r| PasswordGenerator::new("x", &none).matches(r)),
+        );
+        let mut needs = std::collections::BTreeSet::new();
+        for existing in ExistingPassword::ALL {
+            for force in [false, true] {
+                if needs_default_password(existing, force) {
+                    needs.insert(Value::Tuple(vec![
+                        Value::from(existing.as_str()),
+                        Value::from(force),
+                    ]));
+                }
+            }
+        }
+        distribution.assert_value("NeedsPassword", Value::Set(needs));
     }
 
     #[test]
