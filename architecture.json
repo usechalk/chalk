@@ -486,6 +486,11 @@
       "reason": "IdpState (the IdP's shared handler state) is defined in routes.rs, so the portal endpoint module depends on the main router module. Fix: move IdpState into a shell module (src/state.rs, tier:shell), the same refactor as console's AppState."
     },
     {
+      "from": "chalk-idp::auth",
+      "to": "chalk-idp::compat_common",
+      "reason": "auth (framework-free credential logic) calls compat_common::is_login_eligible, a pure roster predicate that lives beside compat_common's axum request helpers. Fix: move is_login_eligible into auth, where the sign-in rules already are, and have compat_common call it."
+    },
+    {
       "from": "chalk-cli::jobs",
       "to": "chalk-cli::commands",
       "reason": "The job runner reuses commands::devices::{build_engine, build_write_client, DeviceSyncRepos} to construct the device sync engine, while `chalk serve` (commands::serve) spawns the runner: a cycle. Fix: move those builders into a wiring module both depend on (e.g. src/wiring.rs, tier:service)."

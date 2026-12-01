@@ -1,25 +1,39 @@
 //! Delta sync engine for Active Directory user provisioning.
+//!
+//! Each run classifies every roster user / sync-state pair into a
+//! [`Situation`], runs that situation's plan of directory [`Step`]s in order,
+//! and records the result in the user's sync state; then it reconciles the
+//! role groups. formal/tla/AdAccountLifecycle.tla models the plans, their
+//! partial failure and the groups; formal/tla/AdUsernameAllocation.tla the
+//! naming of new accounts; formal/tla/DirectorySyncRun.tla the run row.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{Datelike, Duration, Utc};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use chalk_core::config::AdSyncConfig;
 use chalk_core::db::repository::ChalkRepository;
 use chalk_core::error::{ChalkError, Result};
-use chalk_core::models::ad_sync::{AdSyncRunStatus, AdSyncStatus, AdSyncUserState};
+use chalk_core::models::ad_sync::{
+    AdSyncRunStatus, AdSyncStatus, AdSyncUserState, DIRECTORY_SYNC_STALE_AFTER_HOURS,
+};
 use chalk_core::models::common::{RoleType, Status};
 use chalk_core::models::sync::UserFilter;
 use chalk_core::models::user::User;
 
-use crate::client::AdClient;
+use crate::client::{AdClient, CreateOutcome, Directory};
 use crate::models::AdUserAttrs;
-use crate::ou::{resolve_ou_path, template_to_dn, user_dn_for};
-use crate::password::{generate_password, generate_random_password};
-use crate::username::generate_sam_account_name;
+use crate::ou::{dn_eq, normalize_dn, reparent, resolve_ou_path, template_to_dn};
+use crate::password::{policy_password, validate_pattern};
+use crate::username::{allocate_dn, generate_sam_account_name};
+
+/// How many names a new account may be refused (the directory already holds
+/// them, possibly in accounts Chalk does not manage) before the user is
+/// reported as an error for this run.
+pub const MAX_CREATE_ATTEMPTS: u32 = 5;
 
 /// Summary of a sync run.
 #[derive(Debug, Clone)]
@@ -35,16 +49,362 @@ pub struct SyncSummary {
     pub dry_run: bool,
 }
 
+impl SyncSummary {
+    fn new(dry_run: bool) -> Self {
+        Self {
+            users_created: 0,
+            users_updated: 0,
+            users_disabled: 0,
+            users_skipped: 0,
+            groups_created: 0,
+            groups_updated: 0,
+            errors: 0,
+            error_details: None,
+            dry_run,
+        }
+    }
+
+    fn count(&mut self, situation: Situation) {
+        match situation.counter() {
+            Some(Counter::Created) => self.users_created += 1,
+            Some(Counter::Updated) => self.users_updated += 1,
+            Some(Counter::Disabled) => self.users_disabled += 1,
+            Some(Counter::Skipped) => self.users_skipped += 1,
+            None => {}
+        }
+    }
+}
+
+/// One directory operation in a user's plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Allocate a name and add the account (enabled).
+    Create,
+    /// Refresh the roster-owned attributes.
+    Modify,
+    /// Re-parent the account under its target OU (the RDN is kept).
+    Move,
+    Enable,
+    Disable,
+    Delete,
+}
+
+impl Step {
+    pub const ALL: [Step; 6] = [
+        Step::Create,
+        Step::Modify,
+        Step::Move,
+        Step::Enable,
+        Step::Disable,
+        Step::Delete,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Step::Create => "create",
+            Step::Modify => "modify",
+            Step::Move => "move",
+            Step::Enable => "enable",
+            Step::Disable => "disable",
+            Step::Delete => "delete",
+        }
+    }
+}
+
+/// `options.deprovision_action`: what happens to the account of a user who
+/// leaves the roster (or is disabled in it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeprovisionAction {
+    Disable,
+    /// Move to `options.deprovision_ou`, then disable.
+    MoveToOu,
+    Delete,
+}
+
+impl DeprovisionAction {
+    pub const ALL: [DeprovisionAction; 3] = [
+        DeprovisionAction::Disable,
+        DeprovisionAction::MoveToOu,
+        DeprovisionAction::Delete,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeprovisionAction::Disable => "disable",
+            DeprovisionAction::MoveToOu => "move_to_ou",
+            DeprovisionAction::Delete => "delete",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_str() == s)
+    }
+}
+
+/// What a fully applied plan leaves in the user's sync state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanOutcome {
+    Synced,
+    Disabled,
+    /// The state row is deleted (the account is gone; a returning user is
+    /// provisioned afresh).
+    Deleted,
+    /// The state is left as it is.
+    Keep,
+}
+
+impl PlanOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PlanOutcome::Synced => "synced",
+            PlanOutcome::Disabled => "disabled",
+            PlanOutcome::Deleted => "none",
+            PlanOutcome::Keep => "keep",
+        }
+    }
+}
+
+/// Which summary counter a situation adds to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counter {
+    Created,
+    Updated,
+    Disabled,
+    Skipped,
+}
+
+/// What the engine found for one roster user / sync-state pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Situation {
+    /// Active, no account yet.
+    New,
+    /// Active, no account, and `provision_users` is off.
+    NotProvisioned,
+    /// Active, synced, nothing changed.
+    Unchanged,
+    /// Active, synced, roster fields changed (or a full sync), same OU.
+    Changed,
+    /// Active, synced, in the wrong OU.
+    ChangedMoved,
+    /// Active again after Chalk disabled the account, same OU.
+    Returning,
+    /// Active again after Chalk disabled the account, in another OU (e.g.
+    /// the deprovision OU).
+    ReturningMoved,
+    /// Gone from the roster: disable in place.
+    DepartedDisable,
+    /// Gone from the roster: move to the deprovision OU, then disable.
+    DepartedMove,
+    /// Gone from the roster: delete the account.
+    DepartedDelete,
+    /// Gone, and already disabled.
+    Retired,
+}
+
+impl Situation {
+    pub const ALL: [Situation; 11] = [
+        Situation::New,
+        Situation::NotProvisioned,
+        Situation::Unchanged,
+        Situation::Changed,
+        Situation::ChangedMoved,
+        Situation::Returning,
+        Situation::ReturningMoved,
+        Situation::DepartedDisable,
+        Situation::DepartedMove,
+        Situation::DepartedDelete,
+        Situation::Retired,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Situation::New => "new",
+            Situation::NotProvisioned => "not_provisioned",
+            Situation::Unchanged => "unchanged",
+            Situation::Changed => "changed",
+            Situation::ChangedMoved => "changed_moved",
+            Situation::Returning => "returning",
+            Situation::ReturningMoved => "returning_moved",
+            Situation::DepartedDisable => "departed_disable",
+            Situation::DepartedMove => "departed_move",
+            Situation::DepartedDelete => "departed_delete",
+            Situation::Retired => "retired",
+        }
+    }
+
+    /// The directory steps, in order. A step that fails stops the plan; a
+    /// successful move is recorded at once, everything else when the whole
+    /// plan has succeeded, so a retry always addresses the account where it
+    /// really is.
+    pub fn plan(&self) -> &'static [Step] {
+        use Step::*;
+        match self {
+            Situation::New => &[Create],
+            Situation::NotProvisioned | Situation::Unchanged | Situation::Retired => &[],
+            Situation::Changed => &[Modify],
+            Situation::ChangedMoved => &[Modify, Move],
+            // A returning user is re-enabled: a disabled account used to be
+            // marked synced again with userAccountControl still 514.
+            Situation::Returning => &[Modify, Enable],
+            Situation::ReturningMoved => &[Modify, Move, Enable],
+            Situation::DepartedDisable => &[Disable],
+            // The disable addresses the MOVED account: it used to target the
+            // pre-move DN and fail every time.
+            Situation::DepartedMove => &[Move, Disable],
+            Situation::DepartedDelete => &[Delete],
+        }
+    }
+
+    pub fn outcome(&self) -> PlanOutcome {
+        match self {
+            Situation::New
+            | Situation::Changed
+            | Situation::ChangedMoved
+            | Situation::Returning
+            | Situation::ReturningMoved => PlanOutcome::Synced,
+            Situation::DepartedDisable | Situation::DepartedMove => PlanOutcome::Disabled,
+            Situation::DepartedDelete => PlanOutcome::Deleted,
+            Situation::NotProvisioned | Situation::Unchanged | Situation::Retired => {
+                PlanOutcome::Keep
+            }
+        }
+    }
+
+    fn counter(&self) -> Option<Counter> {
+        match self {
+            Situation::New => Some(Counter::Created),
+            Situation::NotProvisioned => Some(Counter::Skipped),
+            Situation::Changed
+            | Situation::ChangedMoved
+            | Situation::Returning
+            | Situation::ReturningMoved => Some(Counter::Updated),
+            Situation::DepartedDisable | Situation::DepartedMove | Situation::DepartedDelete => {
+                Some(Counter::Disabled)
+            }
+            Situation::Unchanged | Situation::Retired => None,
+        }
+    }
+}
+
+/// Classify an active, enabled roster user against their sync state.
+///
+/// The OU is compared on every run, not only when the field hash moved: a
+/// departure interrupted after its move (the user then came back) leaves
+/// the account in the deprovision OU with an unchanged hash, and only this
+/// comparison brings it home. TLC found that trace in AdAccountLifecycle.
+pub fn classify_active(
+    state: Option<&AdSyncUserState>,
+    field_hash: &str,
+    desired_ou: &str,
+    full: bool,
+    provision: bool,
+) -> Situation {
+    let Some(state) = state else {
+        return if provision {
+            Situation::New
+        } else {
+            Situation::NotProvisioned
+        };
+    };
+    let moved = !dn_eq(&state.ad_ou, desired_ou);
+    if state.sync_status == AdSyncStatus::Disabled {
+        return if moved {
+            Situation::ReturningMoved
+        } else {
+            Situation::Returning
+        };
+    }
+    if moved {
+        Situation::ChangedMoved
+    } else if full || state.field_hash != field_hash {
+        Situation::Changed
+    } else {
+        Situation::Unchanged
+    }
+}
+
+/// Classify a sync state whose user is no longer active (gone from the
+/// roster, `enabled_user = false`, or no longer `active`). `retired_ou` is
+/// the deprovision OU's DN, when one is configured.
+pub fn classify_departed(
+    state: &AdSyncUserState,
+    action: DeprovisionAction,
+    retired_ou: Option<&str>,
+) -> Situation {
+    if state.sync_status == AdSyncStatus::Disabled {
+        return Situation::Retired;
+    }
+    match (action, retired_ou) {
+        (DeprovisionAction::Delete, _) => Situation::DepartedDelete,
+        (DeprovisionAction::MoveToOu, Some(target)) if !dn_eq(&state.ad_ou, target) => {
+            Situation::DepartedMove
+        }
+        _ => Situation::DepartedDisable,
+    }
+}
+
+/// Group membership changes: add every desired member the group lacks, and
+/// remove members that are Chalk-managed accounts no longer desired. A
+/// member Chalk does not manage (someone added it by hand) is never
+/// removed: the old reconcile removed every member it had not put there.
+/// DNs compare case-insensitively, as the directory does.
+pub fn membership_changes(
+    desired: &[String],
+    current: &[String],
+    managed: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let current_set: HashSet<String> = current.iter().map(|d| normalize_dn(d)).collect();
+    let desired_set: HashSet<String> = desired.iter().map(|d| normalize_dn(d)).collect();
+    let managed_set: HashSet<String> = managed.iter().map(|d| normalize_dn(d)).collect();
+    let mut adds: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for dn in desired {
+        let key = normalize_dn(dn);
+        if !current_set.contains(&key) && seen.insert(key) {
+            adds.push(dn.clone());
+        }
+    }
+    let removes = current
+        .iter()
+        .filter(|dn| {
+            let key = normalize_dn(dn);
+            managed_set.contains(&key) && !desired_set.contains(&key)
+        })
+        .cloned()
+        .collect();
+    (adds, removes)
+}
+
+/// The role groups the engine manages and the role each one holds.
+const ROLE_GROUPS: [(&str, RoleType); 3] = [
+    ("Students", RoleType::Student),
+    ("Teachers", RoleType::Teacher),
+    ("Staff", RoleType::Administrator),
+];
+
+/// Names already in use, for allocating new ones: every managed account's
+/// sAMAccountName and DN, plus those allocated earlier in this run.
+struct TakenNames {
+    sams: Vec<String>,
+    dns: Vec<String>,
+}
+
+/// The account a plan works on, as it changes under the plan's steps.
+struct Working {
+    user_id: String,
+    state: Option<AdSyncUserState>,
+}
+
 /// Delta sync engine that provisions Active Directory accounts from roster data.
-pub struct AdSyncEngine<R: ChalkRepository + ?Sized> {
+pub struct AdSyncEngine<R: ChalkRepository + ?Sized, D: Directory = AdClient> {
     repo: Arc<R>,
-    client: AdClient,
+    client: D,
     config: AdSyncConfig,
 }
 
-impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
+impl<R: ChalkRepository + ?Sized, D: Directory> AdSyncEngine<R, D> {
     /// Create a new sync engine.
-    pub fn new(repo: Arc<R>, client: AdClient, config: AdSyncConfig) -> Self {
+    pub fn new(repo: Arc<R>, client: D, config: AdSyncConfig) -> Self {
         Self {
             repo,
             client,
@@ -54,9 +414,22 @@ impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
 
     /// Run a delta sync. If `dry_run` is true, no LDAP calls are made.
     /// If `full` is true, all users are processed regardless of field hash.
+    ///
+    /// At most one AD sync runs at a time: the run row is claimed atomically
+    /// and a second sync (the console button pressed twice, the cron loop
+    /// overlapping the CLI) is refused rather than racing the first one over
+    /// the same accounts.
     pub async fn run_sync(&self, dry_run: bool, full: bool) -> Result<SyncSummary> {
-        // 1. Create a sync run record
-        let run = self.repo.create_ad_sync_run(dry_run).await?;
+        let stale_before = Utc::now() - Duration::hours(DIRECTORY_SYNC_STALE_AFTER_HOURS);
+        let run = self
+            .repo
+            .claim_ad_sync_run(dry_run, stale_before)
+            .await?
+            .ok_or_else(|| {
+                ChalkError::AdSync(
+                    "an AD sync is already running; try again when it has finished".into(),
+                )
+            })?;
         let run_id = run.id.clone();
 
         info!(run_id = %run_id, dry_run, full, "starting AD sync");
@@ -112,289 +485,367 @@ impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
         }
     }
 
+    fn deprovision_action(&self) -> DeprovisionAction {
+        let configured = self.config.options.deprovision_action.as_str();
+        DeprovisionAction::parse(configured).unwrap_or_else(|| {
+            warn!(
+                action = configured,
+                "unknown deprovision_action, defaulting to disable"
+            );
+            DeprovisionAction::Disable
+        })
+    }
+
     async fn execute_sync(&self, dry_run: bool, full: bool) -> Result<SyncSummary> {
-        let base_dn = self.client.base_dn();
+        let base_dn = self.client.base_dn().to_string();
         if base_dn.is_empty() {
             return Err(ChalkError::AdSync("base_dn not configured".into()));
         }
+        if let Some(passwords) = self.config.passwords.as_ref() {
+            validate_pattern(&passwords.pattern)?;
+        }
 
-        // 2. Load all roster users
+        let action = self.deprovision_action();
+        let retired_ou = match (action, self.config.options.deprovision_ou.as_deref()) {
+            (DeprovisionAction::MoveToOu, Some(target)) => Some(template_to_dn(target, &base_dn)),
+            (DeprovisionAction::MoveToOu, None) => {
+                warn!("deprovision_action is move_to_ou but no deprovision_ou configured; disabling in place");
+                None
+            }
+            _ => None,
+        };
+
+        // Load all roster users
         let all_users = self.repo.list_users(&UserFilter::default()).await?;
         let active_users: Vec<&User> = all_users
             .iter()
             .filter(|u| u.status == Status::Active && u.enabled_user)
             .collect();
+        let active_ids: HashSet<&str> = active_users.iter().map(|u| u.sourced_id.as_str()).collect();
 
-        // 3. Load existing AD sync states
+        // Load existing AD sync states
         let sync_states = self.repo.list_ad_sync_states().await?;
         let state_map: HashMap<&str, &AdSyncUserState> = sync_states
             .iter()
             .map(|s| (s.user_sourced_id.as_str(), s))
             .collect();
 
-        // Build set of active+enabled user IDs for departure detection
-        let active_ids: std::collections::HashSet<&str> =
-            active_users.iter().map(|u| u.sourced_id.as_str()).collect();
-
-        // Issue 4: Also collect IDs of disabled SIS users so they are treated as departed
-        let disabled_user_ids: std::collections::HashSet<&str> = all_users
-            .iter()
-            .filter(|u| !u.enabled_user || u.status != Status::Active)
-            .map(|u| u.sourced_id.as_str())
-            .collect();
-
-        // Collect existing sAMAccountNames for collision detection
-        let existing_sams: Vec<String> = sync_states
-            .iter()
-            .map(|s| s.ad_sam_account_name.clone())
-            .collect();
-
-        let mut summary = SyncSummary {
-            users_created: 0,
-            users_updated: 0,
-            users_disabled: 0,
-            users_skipped: 0,
-            groups_created: 0,
-            groups_updated: 0,
-            errors: 0,
-            error_details: None,
-            dry_run,
+        let birth_years = self.birth_years().await?;
+        let mut taken = TakenNames {
+            sams: sync_states
+                .iter()
+                .map(|s| s.ad_sam_account_name.clone())
+                .collect(),
+            dns: sync_states.iter().map(|s| s.ad_dn.clone()).collect(),
         };
+        let mut summary = SyncSummary::new(dry_run);
 
-        // 4-6. Process each active user
-        let mut new_sams = existing_sams.clone();
+        // Active users: create, update, move, re-enable.
         for user in &active_users {
             let field_hash = compute_field_hash(user);
-
-            match state_map.get(user.sourced_id.as_str()) {
-                None => {
-                    // New user -- needs creation
-                    if !self.config.options.provision_users {
-                        summary.users_skipped += 1;
-                        continue;
-                    }
-
-                    let ou_path = self.resolve_user_ou(user);
-                    let ou_dn = template_to_dn(&ou_path, base_dn);
-                    let sam =
-                        generate_sam_account_name(&user.given_name, &user.family_name, &new_sams);
-                    new_sams.push(sam.clone());
-
-                    let domain = base_dn_to_domain(base_dn);
-                    let upn = format!("{sam}@{domain}");
-                    let display_name = format!("{} {}", user.given_name, user.family_name);
-                    let dn = user_dn_for(self.config.options.schema, &sam, &display_name, &ou_dn);
-
-                    let password = self.generate_user_password(user);
-
-                    if !dry_run {
-                        if self.config.options.manage_ous {
-                            if let Err(e) = self.client.ensure_ou_exists(&ou_dn).await {
-                                tracing::error!(user = %user.sourced_id, error = %e, "failed to ensure OU exists");
-                                record_error(&mut summary, &user.sourced_id, &e);
-                                continue;
-                            }
-                        }
-
-                        let attrs = AdUserAttrs {
-                            dn: dn.clone(),
-                            sam_account_name: sam.clone(),
-                            upn: Some(upn.clone()),
-                            display_name,
-                            given_name: user.given_name.clone(),
-                            surname: user.family_name.clone(),
-                            email: user.email.clone(),
-                            ou: ou_dn.clone(),
-                            user_account_control: 512,
-                        };
-                        match self.client.create_user(&attrs, &password).await {
-                            Ok(()) => {}
-                            Err(e) => {
-                                tracing::error!(user = %user.sourced_id, error = %e, "failed to create AD user");
-                                record_error(&mut summary, &user.sourced_id, &e);
-                                continue;
-                            }
-                        }
-
-                        let state = AdSyncUserState {
-                            user_sourced_id: user.sourced_id.clone(),
-                            ad_dn: dn,
-                            ad_sam_account_name: sam,
-                            ad_upn: Some(upn),
-                            ad_ou: ou_dn,
-                            field_hash,
-                            sync_status: AdSyncStatus::Synced,
-                            initial_password: Some(password),
-                            last_synced_at: Some(Utc::now()),
-                            created_at: Utc::now(),
-                            updated_at: Utc::now(),
-                        };
-                        self.repo.upsert_ad_sync_state(&state).await?;
-                    }
-
-                    summary.users_created += 1;
-                }
-                Some(existing_state) if full || existing_state.field_hash != field_hash => {
-                    // Changed user (or full sync forced) -- needs update
-                    let ou_path = self.resolve_user_ou(user);
-                    let ou_dn = template_to_dn(&ou_path, base_dn);
-
-                    if !dry_run {
-                        if self.config.options.manage_ous {
-                            if let Err(e) = self.client.ensure_ou_exists(&ou_dn).await {
-                                tracing::error!(user = %user.sourced_id, error = %e, "failed to ensure OU exists");
-                                record_error(&mut summary, &user.sourced_id, &e);
-                                continue;
-                            }
-                        }
-
-                        let display_name = format!("{} {}", user.given_name, user.family_name);
-                        let mut mods = vec![
-                            ("displayName".to_string(), vec![display_name]),
-                            ("givenName".to_string(), vec![user.given_name.clone()]),
-                            ("sn".to_string(), vec![user.family_name.clone()]),
-                        ];
-                        if let Some(ref email) = user.email {
-                            mods.push(("mail".to_string(), vec![email.clone()]));
-                        }
-
-                        if let Err(e) = self.client.modify_user(&existing_state.ad_dn, mods).await {
-                            tracing::error!(user = %user.sourced_id, error = %e, "failed to modify AD user");
-                            record_error(&mut summary, &user.sourced_id, &e);
-                            continue;
-                        }
-
-                        // Move user if OU changed
-                        if existing_state.ad_ou != ou_dn {
-                            if let Err(e) =
-                                self.client.move_user(&existing_state.ad_dn, &ou_dn).await
-                            {
-                                tracing::error!(user = %user.sourced_id, error = %e, "failed to move AD user");
-                                record_error(&mut summary, &user.sourced_id, &e);
-                                continue;
-                            }
-                        }
-
-                        let new_dn = if existing_state.ad_ou != ou_dn {
-                            let cn = existing_state
-                                .ad_dn
-                                .split(',')
-                                .next()
-                                .unwrap_or("CN=Unknown");
-                            format!("{cn},{ou_dn}")
-                        } else {
-                            existing_state.ad_dn.clone()
-                        };
-
-                        let state = AdSyncUserState {
-                            user_sourced_id: user.sourced_id.clone(),
-                            ad_dn: new_dn,
-                            ad_sam_account_name: existing_state.ad_sam_account_name.clone(),
-                            ad_upn: existing_state.ad_upn.clone(),
-                            ad_ou: ou_dn,
-                            field_hash,
-                            sync_status: AdSyncStatus::Synced,
-                            initial_password: existing_state.initial_password.clone(),
-                            last_synced_at: Some(Utc::now()),
-                            created_at: existing_state.created_at,
-                            updated_at: Utc::now(),
-                        };
-                        self.repo.upsert_ad_sync_state(&state).await?;
-                    }
-
-                    summary.users_updated += 1;
-                }
-                _ => {
-                    // No changes needed
-                }
-            }
+            let desired_ou = template_to_dn(&self.resolve_user_ou(user), &base_dn);
+            let state = state_map.get(user.sourced_id.as_str()).copied();
+            let situation = classify_active(
+                state,
+                &field_hash,
+                &desired_ou,
+                full,
+                self.config.options.provision_users,
+            );
+            let mut working = Working {
+                user_id: user.sourced_id.clone(),
+                state: state.cloned(),
+            };
+            let birth_year = birth_years.get(user.sourced_id.as_str()).map(String::as_str);
+            self.run_plan(
+                situation,
+                &mut working,
+                Some((user, &field_hash, birth_year)),
+                &desired_ou,
+                &mut taken,
+                dry_run,
+                &mut summary,
+            )
+            .await?;
         }
 
-        // 7. Detect departed users (have sync_state but no longer active)
-        // This also covers users whose enabled_user became false (Issue 4)
+        // Departed users: every state whose user is no longer active
+        // (deleted from the roster, disabled in the SIS, or not active).
         for state in &sync_states {
-            if state.sync_status == AdSyncStatus::Disabled {
+            if active_ids.contains(state.user_sourced_id.as_str()) {
                 continue;
             }
-            let is_departed = !active_ids.contains(state.user_sourced_id.as_str());
-            let is_disabled_in_sis = disabled_user_ids.contains(state.user_sourced_id.as_str());
-
-            if is_departed || is_disabled_in_sis {
-                if !dry_run {
-                    let deprovision_result: std::result::Result<(), ChalkError> = match self
-                        .config
-                        .options
-                        .deprovision_action
-                        .as_str()
-                    {
-                        "disable" => self.client.disable_user(&state.ad_dn).await,
-                        "move_to_ou" => {
-                            if let Some(ref target_ou) = self.config.options.deprovision_ou {
-                                let target_dn = template_to_dn(target_ou, base_dn);
-                                if let Err(e) =
-                                    self.client.move_user(&state.ad_dn, &target_dn).await
-                                {
-                                    Err(e)
-                                } else {
-                                    self.client.disable_user(&state.ad_dn).await
-                                }
-                            } else {
-                                warn!(
-                                        user_sourced_id = state.user_sourced_id,
-                                        "deprovision_action is move_to_ou but no deprovision_ou configured"
-                                    );
-                                self.client.disable_user(&state.ad_dn).await
-                            }
-                        }
-                        "delete" => self.client.delete_user(&state.ad_dn).await,
-                        other => {
-                            warn!(
-                                action = other,
-                                "unknown deprovision_action, defaulting to disable"
-                            );
-                            self.client.disable_user(&state.ad_dn).await
-                        }
-                    };
-
-                    match deprovision_result {
-                        Ok(()) => {}
-                        Err(e) => {
-                            tracing::error!(user = %state.user_sourced_id, error = %e, "failed to deprovision AD user");
-                            record_error(&mut summary, &state.user_sourced_id, &e);
-                            continue;
-                        }
-                    }
-
-                    let updated_state = AdSyncUserState {
-                        user_sourced_id: state.user_sourced_id.clone(),
-                        ad_dn: state.ad_dn.clone(),
-                        ad_sam_account_name: state.ad_sam_account_name.clone(),
-                        ad_upn: state.ad_upn.clone(),
-                        ad_ou: state.ad_ou.clone(),
-                        field_hash: state.field_hash.clone(),
-                        sync_status: AdSyncStatus::Disabled,
-                        initial_password: state.initial_password.clone(),
-                        last_synced_at: Some(Utc::now()),
-                        created_at: state.created_at,
-                        updated_at: Utc::now(),
-                    };
-                    self.repo.upsert_ad_sync_state(&updated_state).await?;
-                }
-
-                summary.users_disabled += 1;
-            }
+            let situation = classify_departed(state, action, retired_ou.as_deref());
+            let mut working = Working {
+                user_id: state.user_sourced_id.clone(),
+                state: Some(state.clone()),
+            };
+            let target = retired_ou.clone().unwrap_or_default();
+            self.run_plan(
+                situation,
+                &mut working,
+                None,
+                &target,
+                &mut taken,
+                dry_run,
+                &mut summary,
+            )
+            .await?;
         }
 
-        // 8. Manage role-based groups if enabled
+        // Role groups, against the states this run left behind: the
+        // snapshot from the start of the run named the pre-move DNs and
+        // missed every account created in this run.
         if self.config.options.manage_groups {
+            let current_states = if dry_run {
+                sync_states.clone()
+            } else {
+                self.repo.list_ad_sync_states().await?
+            };
             let (created, updated) = self
-                .manage_groups(&sync_states, &active_users, dry_run, base_dn, &mut summary)
+                .manage_groups(&current_states, &active_users, dry_run, &base_dn, &mut summary)
                 .await?;
             summary.groups_created = created;
             summary.groups_updated = updated;
         }
 
         Ok(summary)
+    }
+
+    /// Run one situation's plan for one user, recording the outcome. A
+    /// failing directory step is a per-user error (counted, detailed, and
+    /// retried next run); a failing repository write fails the run.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_plan(
+        &self,
+        situation: Situation,
+        working: &mut Working,
+        roster: Option<(&User, &str, Option<&str>)>,
+        target_ou: &str,
+        taken: &mut TakenNames,
+        dry_run: bool,
+        summary: &mut SyncSummary,
+    ) -> Result<()> {
+        let plan = situation.plan();
+        if plan.is_empty() || dry_run {
+            summary.count(situation);
+            return Ok(());
+        }
+        for step in plan {
+            let outcome = self.run_step(*step, working, roster, target_ou, taken).await;
+            match outcome {
+                Ok(()) => {}
+                Err(StepError::Directory(e)) => {
+                    tracing::error!(user = %working.user_id, step = step.as_str(), error = %e, "AD sync step failed");
+                    record_error(summary, &working.user_id, &e);
+                    return Ok(());
+                }
+                Err(StepError::Repository(e)) => return Err(e),
+            }
+        }
+
+        let now = Utc::now();
+        match situation.outcome() {
+            PlanOutcome::Synced | PlanOutcome::Disabled => {
+                if let Some(state) = working.state.as_mut() {
+                    if situation.outcome() == PlanOutcome::Synced {
+                        state.sync_status = AdSyncStatus::Synced;
+                        if let Some((_, field_hash, _)) = roster {
+                            state.field_hash = field_hash.to_string();
+                        }
+                    } else {
+                        state.sync_status = AdSyncStatus::Disabled;
+                    }
+                    state.last_synced_at = Some(now);
+                    state.updated_at = now;
+                    self.repo.upsert_ad_sync_state(state).await?;
+                }
+            }
+            PlanOutcome::Deleted => {
+                self.repo.delete_ad_sync_state(&working.user_id).await?;
+            }
+            PlanOutcome::Keep => {}
+        }
+        summary.count(situation);
+        Ok(())
+    }
+
+    async fn run_step(
+        &self,
+        step: Step,
+        working: &mut Working,
+        roster: Option<(&User, &str, Option<&str>)>,
+        target_ou: &str,
+        taken: &mut TakenNames,
+    ) -> std::result::Result<(), StepError> {
+        match step {
+            Step::Create => {
+                let (user, field_hash, birth_year) = roster.ok_or_else(|| {
+                    StepError::Directory(ChalkError::AdSync("create without a roster user".into()))
+                })?;
+                let state = self
+                    .create_account(user, field_hash, birth_year, target_ou, taken)
+                    .await
+                    .map_err(StepError::Directory)?;
+                working.state = Some(state);
+                Ok(())
+            }
+            Step::Modify => {
+                let (user, _, _) = roster.ok_or_else(|| {
+                    StepError::Directory(ChalkError::AdSync("modify without a roster user".into()))
+                })?;
+                let dn = working_dn(working)?;
+                self.client
+                    .modify_user(&dn, attribute_mods(user))
+                    .await
+                    .map_err(StepError::Directory)
+            }
+            Step::Move => {
+                let dn = working_dn(working)?;
+                if self.config.options.manage_ous {
+                    self.client
+                        .ensure_ou_exists(target_ou)
+                        .await
+                        .map_err(StepError::Directory)?;
+                }
+                self.client
+                    .move_user(&dn, target_ou)
+                    .await
+                    .map_err(StepError::Directory)?;
+                // Record where the account now is before anything else can
+                // fail: every later step, and every retry, addresses it there.
+                if let Some(state) = working.state.as_mut() {
+                    state.ad_dn = reparent(&dn, target_ou);
+                    state.ad_ou = target_ou.to_string();
+                    state.updated_at = Utc::now();
+                    self.repo
+                        .upsert_ad_sync_state(state)
+                        .await
+                        .map_err(StepError::Repository)?;
+                }
+                Ok(())
+            }
+            Step::Enable => {
+                let dn = working_dn(working)?;
+                self.client
+                    .enable_user(&dn)
+                    .await
+                    .map_err(StepError::Directory)
+            }
+            Step::Disable => {
+                let dn = working_dn(working)?;
+                self.client
+                    .disable_user(&dn)
+                    .await
+                    .map_err(StepError::Directory)
+            }
+            Step::Delete => {
+                let dn = working_dn(working)?;
+                self.client
+                    .delete_user(&dn)
+                    .await
+                    .map_err(StepError::Directory)
+            }
+        }
+    }
+
+    /// Allocate a sAMAccountName and DN and add the account, retrying with
+    /// the next name when the directory refuses one as already taken (an
+    /// account Chalk does not manage, or two people with one display name).
+    async fn create_account(
+        &self,
+        user: &User,
+        field_hash: &str,
+        birth_year: Option<&str>,
+        ou_dn: &str,
+        taken: &mut TakenNames,
+    ) -> Result<AdSyncUserState> {
+        if self.config.options.manage_ous {
+            self.client.ensure_ou_exists(ou_dn).await?;
+        }
+        let display_name = format!("{} {}", user.given_name, user.family_name);
+        let domain = base_dn_to_domain(self.client.base_dn());
+        let password = policy_password(
+            &user.given_name,
+            &user.family_name,
+            birth_year,
+            user.grades.first().map(String::as_str),
+            self.config.passwords.as_ref(),
+        );
+        let mut refused: Vec<String> = Vec::new();
+        for _ in 0..MAX_CREATE_ATTEMPTS {
+            let in_use: Vec<String> = taken.sams.iter().chain(&refused).cloned().collect();
+            let sam = generate_sam_account_name(&user.given_name, &user.family_name, &in_use);
+            let dn = allocate_dn(
+                self.config.options.schema,
+                &sam,
+                &display_name,
+                ou_dn,
+                &taken.dns,
+                !refused.is_empty(),
+            );
+            let upn = format!("{sam}@{domain}");
+            let attrs = AdUserAttrs {
+                dn: dn.clone(),
+                sam_account_name: sam.clone(),
+                upn: Some(upn.clone()),
+                display_name: display_name.clone(),
+                given_name: user.given_name.clone(),
+                surname: user.family_name.clone(),
+                email: user.email.clone(),
+                ou: ou_dn.to_string(),
+                user_account_control: 512,
+            };
+            match self.client.create_user(&attrs, &password).await? {
+                CreateOutcome::Created => {
+                    taken.sams.push(sam.clone());
+                    taken.dns.push(dn.clone());
+                    let now = Utc::now();
+                    return Ok(AdSyncUserState {
+                        user_sourced_id: user.sourced_id.clone(),
+                        ad_dn: dn,
+                        ad_sam_account_name: sam,
+                        ad_upn: Some(upn),
+                        ad_ou: ou_dn.to_string(),
+                        field_hash: field_hash.to_string(),
+                        sync_status: AdSyncStatus::Synced,
+                        initial_password: Some(password),
+                        last_synced_at: Some(now),
+                        created_at: now,
+                        updated_at: now,
+                    });
+                }
+                CreateOutcome::NameTaken => {
+                    info!(user = %user.sourced_id, sam = %sam, dn = %dn, "account name taken; trying the next one");
+                    refused.push(sam);
+                }
+            }
+        }
+        Err(ChalkError::AdSync(format!(
+            "no free account name after {MAX_CREATE_ATTEMPTS} attempts (tried {})",
+            refused.join(", ")
+        )))
+    }
+
+    /// Birth years by user, for `{birthYear}` in the password pattern. The
+    /// pattern documented in the config (`{lastName}{birthYear}!`) used to
+    /// resolve the year to "" every time; demographics have it.
+    async fn birth_years(&self) -> Result<HashMap<String, String>> {
+        let wants_year = self
+            .config
+            .passwords
+            .as_ref()
+            .is_some_and(|p| p.pattern.contains("{birthYear}"));
+        if !wants_year {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .repo
+            .list_demographics()
+            .await?
+            .into_iter()
+            .filter_map(|d| Some((d.sourced_id, d.birth_date?.year().to_string())))
+            .collect())
     }
 
     fn resolve_user_ou(&self, user: &User) -> String {
@@ -416,8 +867,9 @@ impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
     }
 
     /// Manage role-based groups (Students, Teachers, Staff) under the configured groups base OU.
-    /// Creates groups if they don't exist, adds users matching the role, removes users that
-    /// no longer belong.
+    /// Creates groups if they don't exist, adds active synced users matching the role, and
+    /// removes Chalk-managed accounts that no longer belong. Members Chalk does not manage are
+    /// left alone.
     async fn manage_groups(
         &self,
         sync_states: &[AdSyncUserState],
@@ -434,42 +886,34 @@ impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
         let groups_base_ou = groups_config.base_ou.as_deref().unwrap_or("OU=Groups");
         let groups_ou_dn = format!("{groups_base_ou},{base_dn}");
 
-        // Build a lookup from user sourced_id -> AD DN from sync states
-        let state_map: std::collections::HashMap<&str, &str> = sync_states
+        // Synced accounts by user, and every account Chalk manages.
+        let synced: HashMap<&str, &str> = sync_states
             .iter()
+            .filter(|s| s.sync_status == AdSyncStatus::Synced)
             .map(|s| (s.user_sourced_id.as_str(), s.ad_dn.as_str()))
             .collect();
-
-        let role_groups: &[(&str, RoleType)] = &[
-            ("Students", RoleType::Student),
-            ("Teachers", RoleType::Teacher),
-            ("Staff", RoleType::Administrator),
-        ];
+        let managed: Vec<String> = sync_states.iter().map(|s| s.ad_dn.clone()).collect();
 
         let mut groups_created: u32 = 0;
         let mut groups_updated: u32 = 0;
 
-        for (group_name, role) in role_groups {
+        for (group_name, role) in &ROLE_GROUPS {
             let group_dn = format!("CN={group_name},{groups_ou_dn}");
-
-            // Count users matching this role (for dry run we don't require a sync state)
-            let role_user_count = active_users.iter().filter(|u| u.role == *role).count();
-
-            // Determine which users belong to this group (using their AD DNs)
-            let desired_members: std::collections::HashSet<&str> = active_users
-                .iter()
-                .filter(|u| u.role == *role)
-                .filter_map(|u| state_map.get(u.sourced_id.as_str()).copied())
-                .collect();
 
             if dry_run {
                 // In dry run mode, count based on matching users (not just those with sync state)
-                if role_user_count > 0 {
+                if active_users.iter().any(|u| u.role == *role) {
                     groups_created += 1;
                     groups_updated += 1;
                 }
                 continue;
             }
+
+            let desired: Vec<String> = active_users
+                .iter()
+                .filter(|u| u.role == *role)
+                .filter_map(|u| synced.get(u.sourced_id.as_str()).map(|dn| dn.to_string()))
+                .collect();
 
             // Ensure the groups OU exists
             if self.config.options.manage_ous {
@@ -498,47 +942,31 @@ impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
                 }
             }
 
-            // Get current members
-            let current_members: std::collections::HashSet<String> =
-                match self.client.list_group_members(&group_dn).await {
-                    Ok(members) => members.into_iter().collect(),
-                    Err(e) => {
-                        warn!(group = %group_name, error = %e, "failed to list group members");
-                        record_error(summary, group_name, &e);
-                        continue;
-                    }
-                };
+            let current = match self.client.list_group_members(&group_dn).await {
+                Ok(members) => members,
+                Err(e) => {
+                    warn!(group = %group_name, error = %e, "failed to list group members");
+                    record_error(summary, group_name, &e);
+                    continue;
+                }
+            };
 
-            let current_refs: std::collections::HashSet<&str> =
-                current_members.iter().map(|s| s.as_str()).collect();
-
+            let (adds, removes) = membership_changes(&desired, &current, &managed);
             let mut membership_changed = false;
-
-            // Add users that should be in the group but aren't
-            for member_dn in &desired_members {
-                if !current_refs.contains(*member_dn) {
-                    if let Err(e) = self.client.add_user_to_group(&group_dn, member_dn).await {
-                        warn!(group = %group_name, user = %member_dn, error = %e, "failed to add user to group");
-                        record_error(summary, member_dn, &e);
-                    } else {
-                        membership_changed = true;
-                    }
+            for member_dn in &adds {
+                if let Err(e) = self.client.add_user_to_group(&group_dn, member_dn).await {
+                    warn!(group = %group_name, user = %member_dn, error = %e, "failed to add user to group");
+                    record_error(summary, member_dn, &e);
+                } else {
+                    membership_changed = true;
                 }
             }
-
-            // Remove users that are in the group but shouldn't be
-            for member_dn in &current_refs {
-                if !desired_members.contains(*member_dn) {
-                    if let Err(e) = self
-                        .client
-                        .remove_user_from_group(&group_dn, member_dn)
-                        .await
-                    {
-                        warn!(group = %group_name, user = %member_dn, error = %e, "failed to remove user from group");
-                        record_error(summary, member_dn, &e);
-                    } else {
-                        membership_changed = true;
-                    }
+            for member_dn in &removes {
+                if let Err(e) = self.client.remove_user_from_group(&group_dn, member_dn).await {
+                    warn!(group = %group_name, user = %member_dn, error = %e, "failed to remove user from group");
+                    record_error(summary, member_dn, &e);
+                } else {
+                    membership_changed = true;
                 }
             }
 
@@ -549,29 +977,36 @@ impl<R: ChalkRepository + ?Sized> AdSyncEngine<R> {
 
         Ok((groups_created, groups_updated))
     }
+}
 
-    fn generate_user_password(&self, user: &User) -> String {
-        match self.config.passwords.as_ref() {
-            Some(pw_config) => {
-                let grade = user.grades.first().map(|s| s.as_str());
-                let pw = generate_password(
-                    &user.given_name,
-                    &user.family_name,
-                    None, // birth year not available on User model
-                    grade,
-                    &pw_config.pattern,
-                );
-                if pw.len() < pw_config.min_length {
-                    // Pad with random chars to meet minimum length
-                    let extra = generate_random_password(pw_config.min_length - pw.len());
-                    format!("{pw}{extra}")
-                } else {
-                    pw
-                }
-            }
-            None => generate_random_password(16),
-        }
-    }
+/// Why a step failed: the directory refusing it is a per-user error; the
+/// repository failing to record it fails the run.
+enum StepError {
+    Directory(ChalkError),
+    Repository(ChalkError),
+}
+
+fn working_dn(working: &Working) -> std::result::Result<String, StepError> {
+    working
+        .state
+        .as_ref()
+        .map(|s| s.ad_dn.clone())
+        .ok_or_else(|| StepError::Directory(ChalkError::AdSync("no account recorded".into())))
+}
+
+/// The roster-owned attributes a Modify step replaces. A roster user whose
+/// email was removed has `mail` cleared (an empty replace) instead of
+/// keeping the stale address forever.
+fn attribute_mods(user: &User) -> Vec<(String, Vec<String>)> {
+    vec![
+        (
+            "displayName".to_string(),
+            vec![format!("{} {}", user.given_name, user.family_name)],
+        ),
+        ("givenName".to_string(), vec![user.given_name.clone()]),
+        ("sn".to_string(), vec![user.family_name.clone()]),
+        ("mail".to_string(), user.email.iter().cloned().collect()),
+    ]
 }
 
 /// Record a per-user error in the sync summary, incrementing the error count

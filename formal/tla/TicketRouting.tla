@@ -76,15 +76,14 @@ Best(rs, cat, school, ok) ==
 \* irrelevant; comparing on (specificity, age) alone left a same-instant
 \* tie to whichever rule the driver listed last.
 LastMax(seq) ==
-    LET F[i \in 0..Len(seq)] ==
-            IF i = 0 THEN "none"
-            ELSE IF F[i-1] = "none" \/ ~Beats(F[i-1], seq[i]) THEN seq[i] ELSE F[i-1]
+    LET F[i \in 1..Len(seq)] ==
+            IF i = 1 THEN seq[1]
+            ELSE IF ~Beats(F[i-1], seq[i]) THEN seq[i] ELSE F[i-1]
     IN F[Len(seq)]
 Orderings(S) == {s \in [1..Cardinality(S) -> S] : \A i, j \in 1..Cardinality(S) : i # j => s[i] # s[j]}
 ListedBest(seq, cat, school, ok) ==
     LET kept == SelectSeq(seq, LAMBDA r : Matches(r, cat, school) /\ r.tech \in ok)
-        m    == LastMax(kept)
-    IN IF m = "none" THEN "none" ELSE m.tech
+    IN IF Len(kept) = 0 THEN "none" ELSE LastMax(kept).tech
 
 VARIABLES present, active, routed
 
