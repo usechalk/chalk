@@ -41,6 +41,10 @@ pub const DEFAULT_PAGE_SIZE: i64 = 100;
 /// than needed to notice a filter changing under an operator.
 const FILTER_HASH_LEN: usize = 16;
 
+/// Most real page links the strip renders: first, last, current and its two
+/// neighbours.
+const MAX_PAGE_LINKS: usize = 5;
+
 /// Clamp a requested page size onto [`PAGE_SIZES`].
 ///
 /// Snaps rather than rejects: a bookmarked `?per_page=75` should still render
@@ -453,6 +457,7 @@ impl TableNav {
     pub fn page_links(&self) -> Vec<PageLink> {
         let last = self.total_pages();
         let mut wanted: Vec<i64> = vec![1, last, self.page - 1, self.page, self.page + 1];
+        debug_assert_eq!(wanted.len(), MAX_PAGE_LINKS);
         wanted.retain(|n| *n >= 1 && *n <= last);
         wanted.sort_unstable();
         wanted.dedup();
@@ -588,6 +593,99 @@ mod tests {
             per_page: 100,
             total: 412,
         }
+    }
+
+    /// ConsoleTablePaging's literal facts are the code's, and the code meets
+    /// the spec's invariants over the spec's own fixture: every total and
+    /// requested size it names, pages below, inside and past the result.
+    #[test]
+    fn conforms_to_tla_console_table_paging() {
+        use chalk_formal::Value;
+        let spec = chalk_formal::Spec::load("ConsoleTablePaging");
+        spec.assert_value(
+            "PageSizes",
+            Value::Set(PAGE_SIZES.iter().map(|s| Value::Int(*s)).collect()),
+        );
+        spec.assert_int("DefaultPageSize", DEFAULT_PAGE_SIZE);
+        spec.assert_int("FilterHashLen", FILTER_HASH_LEN as i64);
+        spec.assert_int("MaxPageLinks", MAX_PAGE_LINKS as i64);
+        let ints = |def: &str| match spec.value(def) {
+            Value::Set(items) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Int(i) => i,
+                    other => panic!("{def} holds {other}"),
+                })
+                .collect::<Vec<i64>>(),
+            other => panic!("{def} is {other}"),
+        };
+        let no_size = spec.int("NoSize");
+        for requested in ints("RequestedSizes").into_iter().chain([no_size]) {
+            let per_page = clamp_page_size((requested != no_size).then_some(requested));
+            assert!(PAGE_SIZES.contains(&per_page), "SizeSnapsIntoOffered {requested}");
+            for total in ints("Totals") {
+                for page in -1..=12 {
+                    let nav = TableNav {
+                        base_path: "/devices".into(),
+                        region_id: "r".into(),
+                        filter_pairs: vec![],
+                        sort: "asset_tag".into(),
+                        direction: "asc".into(),
+                        page,
+                        per_page,
+                        total,
+                    };
+                    let at = format!("total {total}, page {page}, per_page {per_page}");
+                    let (start, end) = (nav.range_start(), nav.range_end());
+                    if total > 0 && !nav.is_past_end() {
+                        assert!(1 <= start && start <= end && end <= total, "{at}");
+                        assert_eq!(nav.page_request().offset() + 1, start, "{at}");
+                    }
+                    if total > 0 && nav.is_past_end() {
+                        assert!(nav.page_request().offset() >= total, "{at}");
+                        assert_eq!((start, end), (0, 0), "{at}");
+                    }
+                    let pages: Vec<i64> = nav
+                        .page_links()
+                        .iter()
+                        .filter(|l| !l.is_gap)
+                        .map(|l| l.number)
+                        .collect();
+                    let last = nav.total_pages();
+                    assert!(pages.contains(&1) && pages.contains(&last), "{at}");
+                    if (1..=last).contains(&page) {
+                        assert!(pages.contains(&page), "{at}");
+                    }
+                    assert!(pages.len() <= MAX_PAGE_LINKS, "{at}");
+                    for href in [nav.prev_href(), nav.next_href()] {
+                        let target = href
+                            .split("page=")
+                            .nth(1)
+                            .and_then(|p| p.split('&').next())
+                            .map_or(1, |p| p.parse::<i64>().unwrap());
+                        assert!((1..=last).contains(&target), "{at}: {href}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Regression (ConsoleTablePaging `WindowMatchesSummary`): a page past the
+    /// end (a stale bookmark, or the last page after its rows were ignored)
+    /// fetched nothing but was summarised as the last page's rows, and its
+    /// "previous" link led to another empty page.
+    #[test]
+    fn a_page_past_the_end_says_so_and_steps_back_to_the_last_page() {
+        let mut n = nav(); // 412 rows, 100 a page: 5 pages
+        n.page = 9;
+        assert!(n.is_past_end());
+        assert_eq!((n.range_start(), n.range_end()), (0, 0));
+        assert_eq!(n.range_summary(), "Past the last page — 412 in all");
+        assert!(n.prev_href().contains("page=5"), "{}", n.prev_href());
+        assert!(n.next_href().contains("page=5"), "{}", n.next_href());
+        n.page = 5;
+        assert!(!n.is_past_end());
+        assert_eq!(n.range_summary(), "401–412 of 412");
     }
 
     #[test]

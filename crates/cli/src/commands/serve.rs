@@ -980,20 +980,134 @@ mod tests {
     }
 
     /// `docker stop` sends SIGTERM, and `chalk` is PID 1 in the image, so an
-    /// unhandled SIGTERM was ignored until the SIGKILL that follows it.
+    /// unhandled SIGTERM was ignored until the SIGKILL that follows it. Both
+    /// signals are held from `install` on, even before anyone waits: that is
+    /// what lets `main` install them before startup begins.
     #[cfg(unix)]
     #[tokio::test]
-    async fn sigterm_stops_the_server_gracefully() {
-        let signals = ShutdownSignals::install().expect("install handlers");
-        let status = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
-            .status()
-            .expect("run kill");
-        assert!(status.success());
-        let name = tokio::time::timeout(std::time::Duration::from_secs(5), signals.wait())
-            .await
-            .expect("SIGTERM must end the wait");
-        assert_eq!(name, "SIGTERM");
+    async fn stop_signals_are_caught_from_install_on() {
+        for (flag, name) in [("-TERM", "SIGTERM"), ("-INT", "SIGINT")] {
+            let signals = ShutdownSignals::install().expect("install handlers");
+            let status = std::process::Command::new("kill")
+                .args([flag, &std::process::id().to_string()])
+                .status()
+                .expect("run kill");
+            assert!(status.success());
+            // Delivered before anyone waits, as during startup.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let caught = tokio::time::timeout(std::time::Duration::from_secs(5), signals.wait())
+                .await
+                .unwrap_or_else(|_| panic!("{name} must end the wait"));
+            assert_eq!(caught, name);
+        }
+    }
+
+    /// A background task that panicked or returned used to stay dead: the
+    /// queue it drained stopped until the next restart, with nothing but a
+    /// stderr line to say so.
+    #[tokio::test]
+    async fn a_supervised_task_is_restarted_after_it_panics_or_returns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        supervise("test_task", std::time::Duration::from_millis(10), move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match n {
+                    0 => panic!("first run panics"),
+                    1 => {} // second run returns
+                    _ => std::future::pending::<()>().await,
+                }
+            }
+        });
+        for _ in 0..200 {
+            if starts.load(Ordering::SeqCst) >= 3 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the task was started {} time(s); it must come back after a panic and a return",
+            starts.load(Ordering::SeqCst)
+        );
+    }
+
+    /// The text of `fn` starting at `signature`, up to its closing brace.
+    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let len = src[start..].find("\n}\n").expect("function end");
+        &src[start..start + len]
+    }
+
+    #[test]
+    fn conforms_to_tla_serve_lifecycle() {
+        let spec = chalk_formal::Spec::load("ServeLifecycle");
+        let src = include_str!("serve.rs");
+        let shipped = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let run = fn_body(shipped, "pub async fn run(");
+        let main = fn_body(include_str!("../main.rs"), "async fn main()");
+
+        // Each step's marker, in StartupSteps order; the first two are in
+        // main, which calls serve::run after them.
+        let steps: [(&str, &str, &str); 9] = [
+            ("install_signals", main, "ShutdownSignals::install()"),
+            ("resolve_config", main, "resolve_config_path(cli.config"),
+            ("load_config", run, "ChalkConfig::load("),
+            ("auth_guard", run, "assert_the_console_is_not_wide_open(&config)"),
+            ("migrate", run, "run_migrations_postgres("),
+            ("wire_state", run, "chalk_console::AppState::new("),
+            ("spawn_workers", run, "supervise("),
+            ("bind", run, "TcpListener::bind("),
+            ("serve", run, "axum::serve("),
+        ];
+        spec.assert_value(
+            "StartupSteps",
+            chalk_formal::Value::Tuple(
+                steps
+                    .iter()
+                    .map(|(name, _, _)| chalk_formal::Value::from(*name))
+                    .collect(),
+            ),
+        );
+        let at = |body: &str, marker: &str| {
+            body.find(marker)
+                .unwrap_or_else(|| panic!("startup marker {marker:?} not found"))
+        };
+        for pair in steps.windows(2) {
+            let ((a, body_a, marker_a), (b, body_b, marker_b)) = (pair[0], pair[1]);
+            if std::ptr::eq(body_a, body_b) {
+                assert!(
+                    at(body_a, marker_a) < at(body_b, marker_b),
+                    "startup step {a} must come before {b}"
+                );
+            }
+        }
+
+        // Every background task, by its supervisor name; the ones started
+        // unconditionally sit at the top level of run, outside any `if`.
+        let name_after = |rest: &str| rest[..rest.find('"').unwrap()].to_string();
+        spec.assert_strings(
+            "BackgroundTasks",
+            run.match_indices("supervise(\"")
+                .map(|(i, m)| name_after(&run[i + m.len()..])),
+        );
+        spec.assert_strings(
+            "AlwaysStarted",
+            run.lines()
+                .filter_map(|l| l.strip_prefix("    supervise(\""))
+                .map(name_after),
+        );
+        // Nothing in run spawns around the supervisor (restarts themselves
+        // are checked by a_supervised_task_is_restarted_after_it_panics_or_returns).
+        spec.assert_value(
+            "Supervised",
+            !run.contains("tokio::spawn(") && !run.contains(".run_forever());"),
+        );
+
+        #[cfg(unix)]
+        spec.assert_strings("StopSignals", ShutdownSignals::NAMES);
     }
 
     /// Before `serve` ran a retry worker, a failed first attempt was never
