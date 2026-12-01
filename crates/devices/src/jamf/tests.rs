@@ -139,7 +139,11 @@ async fn a_missing_total_does_not_end_the_walk() {
         .fetch_devices()
         .await
         .unwrap();
-    assert_eq!(devices.len(), 3, "every page walked, though no total was given");
+    assert_eq!(
+        devices.len(),
+        3,
+        "every page walked, though no total was given"
+    );
 }
 
 /// The real client-credentials path. `/api/v1/oauth/token` does not exist on

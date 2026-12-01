@@ -389,12 +389,7 @@ fn conforms_to_tla_custody_circulation() {
     );
 }
 
-fn loan(
-    id: &str,
-    user: &str,
-    open: bool,
-    due_at: Option<chrono::DateTime<Utc>>,
-) -> CustodyRecord {
+fn loan(id: &str, user: &str, open: bool, due_at: Option<chrono::DateTime<Utc>>) -> CustodyRecord {
     CustodyRecord {
         id: id.into(),
         asset_id: "dev-1".into(),
@@ -442,7 +437,12 @@ async fn a_lost_device_cannot_be_checked_out() {
     )
     .await;
     assert!(location.contains("notice=wrong_status"), "got {location}");
-    assert!(f.repo.open_custody_for_asset("dev-1").await.unwrap().is_none());
+    assert!(f
+        .repo
+        .open_custody_for_asset("dev-1")
+        .await
+        .unwrap()
+        .is_none());
     // The transaction re-checks too, for a status that moves after the check.
     let record = loan("c-x", "u-lisa", true, None);
     assert!(!f
@@ -454,7 +454,12 @@ async fn a_lost_device_cannot_be_checked_out() {
         )
         .await
         .unwrap());
-    assert!(f.repo.open_custody_for_asset("dev-1").await.unwrap().is_none());
+    assert!(f
+        .repo
+        .open_custody_for_asset("dev-1")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// The race the two-write check-out/check-in had: desk A reads the open loan,
@@ -473,7 +478,11 @@ async fn a_stale_check_in_cannot_clear_the_next_holders_assignment() {
     let first = loan("c-1", "u-lisa", true, None);
     assert!(f
         .repo
-        .check_out_custody(&first, &assign_to("u-lisa"), &desk_event(AssetEventType::Assigned))
+        .check_out_custody(
+            &first,
+            &assign_to("u-lisa"),
+            &desk_event(AssetEventType::Assigned)
+        )
         .await
         .unwrap());
     // A second check-out while the loan is open writes nothing.
@@ -494,7 +503,13 @@ async fn a_stale_check_in_cannot_clear_the_next_holders_assignment() {
     // Desk B: check in, then out to u-omar.
     assert!(f
         .repo
-        .check_in_custody("c-1", "dev-1", Some("ok"), &unassign, &desk_event(AssetEventType::Unassigned))
+        .check_in_custody(
+            "c-1",
+            "dev-1",
+            Some("ok"),
+            &unassign,
+            &desk_event(AssetEventType::Unassigned)
+        )
         .await
         .unwrap());
     assert!(f
@@ -509,12 +524,23 @@ async fn a_stale_check_in_cannot_clear_the_next_holders_assignment() {
     // Desk A's stale check-in of c-1.
     assert!(!f
         .repo
-        .check_in_custody("c-1", "dev-1", None, &unassign, &desk_event(AssetEventType::Unassigned))
+        .check_in_custody(
+            "c-1",
+            "dev-1",
+            None,
+            &unassign,
+            &desk_event(AssetEventType::Unassigned)
+        )
         .await
         .unwrap());
     let asset = f.repo.get_asset("dev-1").await.unwrap().unwrap();
     assert_eq!(asset.assigned_user_sourced_id.as_deref(), Some("u-omar"));
-    let open = f.repo.open_custody_for_asset("dev-1").await.unwrap().unwrap();
+    let open = f
+        .repo
+        .open_custody_for_asset("dev-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(open.id, "c-2");
     // Exactly the three writes that happened are in the history.
     let history = f

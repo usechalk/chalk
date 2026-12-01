@@ -156,7 +156,10 @@ mod tests {
     #[test]
     fn sources_resolve_from_the_flag_and_the_config() {
         let mut config = ChalkConfig::generate_default();
-        assert!(requested_sources(&config, "all").is_err(), "nothing configured");
+        assert!(
+            requested_sources(&config, "all").is_err(),
+            "nothing configured"
+        );
         assert!(requested_sources(&config, "kandji").is_err());
         assert_eq!(
             requested_sources(&config, " Intune ").unwrap(),

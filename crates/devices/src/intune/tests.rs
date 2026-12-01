@@ -141,7 +141,10 @@ async fn an_off_host_next_link_is_refused_and_never_requested() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("next link"), "{err}");
-    assert!(!err.to_string().contains("page=2"), "the link itself is not echoed");
+    assert!(
+        !err.to_string().contains("page=2"),
+        "the link itself is not echoed"
+    );
 }
 
 /// A next link back to a page already read fails rather than spinning.
@@ -174,8 +177,20 @@ async fn a_next_link_loop_fails_instead_of_spinning() {
 fn next_links_are_followed_only_on_the_graph_host() {
     let base = "https://graph.microsoft.com";
     assert!(follows_from("https://graph.microsoft.com/v1.0/x?y=1", base));
-    assert!(follows_from("https://graph.microsoft.com/v1.0/x", "https://graph.microsoft.com/"));
-    assert!(!follows_from("https://graph.microsoft.com.evil.test/v1.0/x", base));
-    assert!(!follows_from("http://graph.microsoft.com/v1.0/x", base), "scheme matters");
-    assert!(!follows_from("https://evil.test/https://graph.microsoft.com/", base));
+    assert!(follows_from(
+        "https://graph.microsoft.com/v1.0/x",
+        "https://graph.microsoft.com/"
+    ));
+    assert!(!follows_from(
+        "https://graph.microsoft.com.evil.test/v1.0/x",
+        base
+    ));
+    assert!(
+        !follows_from("http://graph.microsoft.com/v1.0/x", base),
+        "scheme matters"
+    );
+    assert!(!follows_from(
+        "https://evil.test/https://graph.microsoft.com/",
+        base
+    ));
 }

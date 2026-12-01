@@ -465,7 +465,6 @@ async fn a_disable_requires_possession() {
     assert!(u.totp_secret.is_none(), "torn down entirely");
 }
 
-
 /// Regression (ConsoleSession `SecondFactorOnlyRemovedWithCode`): "start"
 /// on a confirmed enrollment reset it to unconfirmed — 2FA off, with no code
 /// — so a walked-away-from session could strip it in one click. Refused now.
@@ -489,7 +488,11 @@ async fn a_confirmed_enrollment_cannot_be_restarted_without_a_code() {
     assert!(loc.contains("already_enrolled"), "{loc}");
     let u = f.repo.get_console_user("cu-1").await.unwrap().unwrap();
     assert!(u.totp_confirmed, "2FA is still on");
-    assert_eq!(u.totp_secret.as_deref(), Some(secret.as_str()), "not re-keyed");
+    assert_eq!(
+        u.totp_secret.as_deref(),
+        Some(secret.as_str()),
+        "not re-keyed"
+    );
 }
 
 /// Regression (ConsoleSession `TotpCodeAcceptedOnce`, RFC 6238 §5.2): a code
@@ -610,7 +613,12 @@ async fn a_challenge_redeems_once_under_concurrency() {
         .create_totp_challenge("ch-old", "cu-1", Utc::now() - chrono::Duration::minutes(1))
         .await
         .unwrap();
-    assert!(f.repo.take_totp_challenge("ch-old").await.unwrap().is_none());
+    assert!(f
+        .repo
+        .take_totp_challenge("ch-old")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// An account disabled between the password step and the code step does

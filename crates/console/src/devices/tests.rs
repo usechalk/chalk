@@ -122,7 +122,9 @@ impl AssetRepository for SpyAssets {
         patch: &AssetPatch,
         events: &[NewAssetEvent],
     ) -> Result<bool> {
-        self.inner.apply_patch_guarded(id, guard, patch, events).await
+        self.inner
+            .apply_patch_guarded(id, guard, patch, events)
+            .await
     }
 }
 

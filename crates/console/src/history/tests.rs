@@ -713,7 +713,10 @@ fn an_mdm_match_names_its_console_not_google() {
         "system:google-sync",
         serde_json::json!({"rule": "annotated_user"}),
     );
-    assert_eq!(describe(&google).0, "Matched by the Google user set on the device");
+    assert_eq!(
+        describe(&google).0,
+        "Matched by the Google user set on the device"
+    );
 
     let imported = event(
         AssetEventType::Imported,
@@ -727,7 +730,14 @@ fn an_mdm_match_names_its_console_not_google() {
 #[test]
 fn the_actor_filter_offers_every_known_actor() {
     for (actor, label) in KNOWN_ACTORS {
-        assert_eq!(&describe_actor(&event(AssetEventType::Imported, actor, serde_json::json!({}))), label);
+        assert_eq!(
+            &describe_actor(&event(
+                AssetEventType::Imported,
+                actor,
+                serde_json::json!({})
+            )),
+            label
+        );
     }
     assert!(KNOWN_ACTORS.iter().any(|(a, _)| *a == "system:mdm-sync"));
 }
@@ -766,14 +776,20 @@ fn a_scoped_history_stays_inside_the_grant() {
         ..Default::default()
     };
     assert!(scope_history_query(&scoped, &mut q));
-    assert_eq!(q.school, "org-a", "an ungranted school is replaced, not obeyed");
+    assert_eq!(
+        q.school, "org-a",
+        "an ungranted school is replaced, not obeyed"
+    );
 
     let nobody = principal(SiteScope::Schools {
         schools: vec![],
         include_unscoped: false,
     });
     let mut q = HistoryQuery::default();
-    assert!(!scope_history_query(&nobody, &mut q), "an empty grant sees nothing");
+    assert!(
+        !scope_history_query(&nobody, &mut q),
+        "an empty grant sees nothing"
+    );
 
     let district = principal(SiteScope::Unrestricted);
     let mut q = HistoryQuery::default();

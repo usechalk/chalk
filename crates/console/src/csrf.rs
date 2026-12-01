@@ -201,9 +201,7 @@ const CSRF_EXEMPT_PATHS: &[&str] = &["/login", "/login/totp", "/logout", "/set-p
 /// gate uses) on a path that is not exempt. The check used to name
 /// POST/PUT/DELETE, so a PATCH sailed through unchecked.
 fn needs_token(method: &Method, path: &str) -> bool {
-    crate::authz::is_mutating(method)
-        && !is_csrf_exempt(path)
-        && !CSRF_EXEMPT_PATHS.contains(&path)
+    crate::authz::is_mutating(method) && !is_csrf_exempt(path) && !CSRF_EXEMPT_PATHS.contains(&path)
 }
 
 /// CSRF protection middleware.

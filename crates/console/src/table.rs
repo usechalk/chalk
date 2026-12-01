@@ -622,7 +622,10 @@ mod tests {
         let no_size = spec.int("NoSize");
         for requested in ints("RequestedSizes").into_iter().chain([no_size]) {
             let per_page = clamp_page_size((requested != no_size).then_some(requested));
-            assert!(PAGE_SIZES.contains(&per_page), "SizeSnapsIntoOffered {requested}");
+            assert!(
+                PAGE_SIZES.contains(&per_page),
+                "SizeSnapsIntoOffered {requested}"
+            );
             for total in ints("Totals") {
                 for page in -1..=12 {
                     let nav = TableNav {

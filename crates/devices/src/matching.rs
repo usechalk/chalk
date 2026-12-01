@@ -430,7 +430,10 @@ mod tests {
             ..ChromeOsDevice::default()
         };
         let m = match_device_to_user(&fallthrough, &shared, None).unwrap();
-        assert_eq!((m.rule, m.sourced_id.as_str()), (MatchRule::RecentUser, "u-mrivera"));
+        assert_eq!(
+            (m.rule, m.sourced_id.as_str()),
+            (MatchRule::RecentUser, "u-mrivera")
+        );
     }
 
     #[test]

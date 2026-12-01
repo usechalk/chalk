@@ -202,7 +202,10 @@ async fn a_field_write_patches_each_device_and_isolates_failures() {
     // with Google's words kept — never "failed", which promises no change.
     match &out[1].result {
         RemoteResult::Indeterminate { detail } => {
-            assert!(detail.contains("forbidden") || detail.contains("403"), "{detail}")
+            assert!(
+                detail.contains("forbidden") || detail.contains("403"),
+                "{detail}"
+            )
         }
         other => panic!("expected indeterminate, got {other:?}"),
     }
@@ -309,7 +312,11 @@ fn conforms_to_tla_device_remote_actions() {
                 ChangeStatusAction::parse_item_value(&a.as_item_value()).unwrap(),
                 *a
             );
-            Value::Tuple(vec![kind(a).into(), reason.into(), a.as_item_value().into()])
+            Value::Tuple(vec![
+                kind(a).into(),
+                reason.into(),
+                a.as_item_value().into(),
+            ])
         })
         .collect();
     spec.assert_value("ItemValues", Value::Set(encoded));
@@ -317,7 +324,12 @@ fn conforms_to_tla_device_remote_actions() {
     // The fields write_field sends; anything else is refused before sending.
     spec.assert_strings(
         "WritableFields",
-        ["annotated_user", "annotated_asset_id", "annotated_location", "notes"],
+        [
+            "annotated_user",
+            "annotated_asset_id",
+            "annotated_location",
+            "notes",
+        ],
     );
 
     // Verdicts: a chunk's answer reaches its devices unchanged, and a PATCH

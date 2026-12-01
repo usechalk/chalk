@@ -104,7 +104,10 @@ mod tests {
     #[test]
     fn a_long_note_is_cut_at_a_character_boundary() {
         assert_eq!(stored_note("   "), None);
-        assert_eq!(stored_note(" charger missing ").as_deref(), Some("charger missing"));
+        assert_eq!(
+            stored_note(" charger missing ").as_deref(),
+            Some("charger missing")
+        );
         let long = "é".repeat(MAX_NOTE_CHARS + 10);
         let kept = stored_note(&long).unwrap();
         assert_eq!(kept.chars().count(), MAX_NOTE_CHARS);

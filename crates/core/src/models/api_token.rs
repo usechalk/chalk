@@ -57,11 +57,7 @@ pub fn token_digest(plaintext: &str) -> String {
 impl ApiToken {
     /// Mint a token: random plaintext, its digest, and its display prefix.
     /// The plaintext lives only in the returned [`NewApiToken`].
-    pub fn mint(
-        name: &str,
-        scope: Option<TokenScope>,
-        now: DateTime<Utc>,
-    ) -> NewApiToken {
+    pub fn mint(name: &str, scope: Option<TokenScope>, now: DateTime<Utc>) -> NewApiToken {
         use rand::Rng;
         let mut bytes = [0u8; TOKEN_RANDOM_BYTES];
         rand::rng().fill_bytes(&mut bytes);

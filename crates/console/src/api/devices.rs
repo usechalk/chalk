@@ -33,10 +33,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+use chalk_core::db::repository::fetch_window;
 use chalk_core::models::asset::{
     AssetEventFilter, AssetFilter, AssetSort, AssetStatus, AssetType, MatchState,
 };
-use chalk_core::db::repository::fetch_window;
 use chalk_core::models::page::SortDirection;
 use chalk_core::models::token_scope::{OneRosterResource, TokenScope};
 

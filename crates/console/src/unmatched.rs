@@ -862,7 +862,10 @@ pub async fn resolve_submit(
         Ok(None) => return back_to(&form.back, GONE),
         Err(e) => {
             tracing::error!("resolve could not load device {id}: {e}");
-            return back_to(&form.back, "Could not save the assignment. Nothing changed.");
+            return back_to(
+                &form.back,
+                "Could not save the assignment. Nothing changed.",
+            );
         }
     }
 

@@ -455,7 +455,10 @@ pub async fn update(
     // exactly as creating one would.
     let new_type = AssetType::parse(form.asset_type.trim()).unwrap_or_default();
     if new_type != existing.asset_type && !state.config.modules.allows_asset_type(new_type) {
-        return back(&edit_path, &state.config.modules.asset_type_refusal(new_type));
+        return back(
+            &edit_path,
+            &state.config.modules.asset_type_refusal(new_type),
+        );
     }
 
     // A serial may move to another device only if no other device holds it.

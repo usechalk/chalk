@@ -282,7 +282,10 @@ async fn an_unknown_token_ends_politely() {
 fn conforms_to_tla_attestation_campaign() {
     use chalk_core::models::attestation::{AttestCondition, MAX_NOTE_CHARS};
     let spec = chalk_formal::Spec::load("AttestationCampaign");
-    spec.assert_strings("Conditions", AttestCondition::ALL.iter().map(|c| c.as_str()));
+    spec.assert_strings(
+        "Conditions",
+        AttestCondition::ALL.iter().map(|c| c.as_str()),
+    );
     spec.assert_predicate(
         "HaveAnswers",
         ["yes", "no", "maybe", "Yes", ""],

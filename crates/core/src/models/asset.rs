@@ -72,7 +72,13 @@ impl DeskAction {
             // into service by opening a repair on it.
             DeskAction::OpenRepair => &[S::Active, S::Storage],
             DeskAction::CloseRepair => &[S::Repair],
-            DeskAction::MarkLost => &[S::Active, S::Repair, S::Storage, S::Retired, S::Deprovisioned],
+            DeskAction::MarkLost => &[
+                S::Active,
+                S::Repair,
+                S::Storage,
+                S::Retired,
+                S::Deprovisioned,
+            ],
             DeskAction::MarkFound => &[S::Lost],
         }
     }

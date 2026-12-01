@@ -121,7 +121,7 @@ TypeOK ==
     /\ scoping \in [Endpoints -> EditDomain]
     /\ loaded \in [Endpoints -> EditDomain]
     /\ pending \in [Endpoints -> BOOLEAN]
-    /\ inbox \in [Endpoints -> SUBSET [item : ChangeDomain, under : EditDomain]]
+    /\ inbox \in [Endpoints -> SUBSET [orig : ChangeDomain, item : ChangeDomain, under : EditDomain]]
     /\ syncs \in 0..MaxSyncs
 
 Init ==
@@ -149,7 +149,8 @@ Load ==
 Deliver(e) ==
     /\ pending[e]
     /\ inbox' = [inbox EXCEPT ![e] = @ \cup
-                    {[item |-> d, under |-> loaded[e]] : d \in Scope(loaded[e], Changes)}]
+                    {[orig |-> c, item |-> Strip(c, loaded[e]), under |-> loaded[e]] :
+                        c \in {x \in Changes : Scope(loaded[e], {x}) # {}}}]
     /\ pending' = [pending EXCEPT ![e] = FALSE]
     /\ UNCHANGED <<scoping, loaded, syncs>>
 
@@ -164,7 +165,8 @@ Spec == Init /\ [][Next]_vars /\ \A e \in Endpoints : WF_vars(Deliver(e))
 \* excluded field arrived.
 NoLeak ==
     \A e \in Endpoints : \A m \in inbox[e] :
-        /\ \E c \in Changes : InScope(c, m.under) /\ Strip(c, m.under) = m.item
+        /\ InScope(m.orig, m.under)
+        /\ m.item = Strip(m.orig, m.under)
         /\ Clean(m.item, m.under)
 \* Demographics never reach an endpoint scoped by org or role.
 NoDemographicsUnderOrgOrRole ==

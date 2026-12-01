@@ -548,7 +548,11 @@ fn conforms_to_tla_device_register() {
     };
     spec.assert_mapping(
         "DateOutcome",
-        [("empty", ""), ("valid", "2026-01-31"), ("garbage", "2024-13-01")],
+        [
+            ("empty", ""),
+            ("valid", "2026-01-31"),
+            ("garbage", "2024-13-01"),
+        ],
         |(class, _)| *class,
         |(_, raw)| outcome(raw),
     );

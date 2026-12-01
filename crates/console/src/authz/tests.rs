@@ -515,7 +515,6 @@ async fn without_a_sink_the_console_emits_nothing() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // ConsoleAuthorization: conformance and the bugs its model found
 // ---------------------------------------------------------------------------
@@ -627,10 +626,7 @@ impl PermissionSetRepository for FlakySets {
     async fn delete_permission_set(&self, id: &str) -> chalk_core::error::Result<bool> {
         self.inner.delete_permission_set(id).await
     }
-    async fn get_console_authz(
-        &self,
-        id: &str,
-    ) -> chalk_core::error::Result<Option<ConsoleAuthz>> {
+    async fn get_console_authz(&self, id: &str) -> chalk_core::error::Result<Option<ConsoleAuthz>> {
         self.inner.get_console_authz(id).await
     }
     async fn get_console_access(
@@ -757,7 +753,10 @@ async fn an_unreadable_account_is_served_nothing() {
 async fn a_disabled_account_is_signed_out_on_its_next_request() {
     let fx = fixture().await;
     let token = user_with_session(&fx, "leaver", ConsoleRole::Technician).await;
-    assert_eq!(request(&fx, "GET", "/tickets", &token).await, StatusCode::OK);
+    assert_eq!(
+        request(&fx, "GET", "/tickets", &token).await,
+        StatusCode::OK
+    );
 
     let mut u = fx.repo.get_console_user("leaver").await.unwrap().unwrap();
     u.status = ConsoleUserStatus::Disabled;
@@ -772,12 +771,14 @@ async fn a_disabled_account_is_signed_out_on_its_next_request() {
         fx.repo.get_admin_session(&token).await.unwrap().is_none(),
         "the session is gone, not just refused"
     );
-    assert!(!crate::auth::has_admin_session(&fx.state, &{
-        let mut h = axum::http::HeaderMap::new();
-        h.insert("cookie", format!("chalk_session={token}").parse().unwrap());
-        h
-    })
-    .await);
+    assert!(
+        !crate::auth::has_admin_session(&fx.state, &{
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("cookie", format!("chalk_session={token}").parse().unwrap());
+            h
+        })
+        .await
+    );
 }
 
 /// A session naming an account that no longer exists is signed out too.
@@ -863,5 +864,39 @@ async fn console_access_reads_the_whole_account_in_one_statement() {
         fx.repo.get_console_authz("wide").await.unwrap(),
         Some(wide.authz)
     );
-    assert!(fx.repo.get_console_access("nobody").await.unwrap().is_none());
+    assert!(fx
+        .repo
+        .get_console_access("nobody")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Regression: the access page rendered an unreadable grant as the default
+/// (district-wide, role preset), so saving the form as shown widened a
+/// site-scoped account. It refuses to render instead.
+#[tokio::test]
+async fn the_access_page_refuses_to_render_an_unreadable_grant() {
+    let fx = fixture().await;
+    scoped_desk_tech(&fx).await;
+    // The open console (no password) skips session resolution, so the
+    // request reaches the handler with the flaky store behind it.
+    let state = Arc::new(
+        crate::tests::wire_all(fx.repo.clone(), crate::tests::default_config())
+            .with_permission_sets(Arc::new(FlakySets {
+                inner: fx.repo.clone(),
+                access_fails: true,
+                set_read: SetRead::Real,
+            })),
+    );
+    let res = router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/settings/console-users/desk-tech/access")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }

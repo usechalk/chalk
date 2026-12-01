@@ -302,7 +302,6 @@ fn sealing_the_same_secret_twice_produces_different_ciphertext() {
     assert_eq!(crypto::decrypt(&KEY, &b).unwrap(), b"same secret");
 }
 
-
 /// SecretSealing's literal facts are the code's: the key, nonce and tag
 /// sizes, and the shortest real sealed value.
 #[test]

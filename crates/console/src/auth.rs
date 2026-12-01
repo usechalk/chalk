@@ -697,68 +697,67 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
         Option<chalk_core::models::console_user::Actor>,
         Option<String>,
     ) = if !email.is_empty() {
-            let user = match &state.console_users {
-                Some(repo) => repo.get_console_user_by_email(&email).await.ok().flatten(),
-                None => None,
-            };
-            match user {
-                Some(u) if u.is_active() && u.password_hash.is_some() => {
-                    let actor = chalk_core::models::console_user::Actor::from_console_user(&u);
-                    let second_factor =
-                        TotpState::of(&u).gates_login().then(|| u.id.clone());
-                    (u.password_hash.clone().unwrap(), Some(actor), second_factor)
+        let user = match &state.console_users {
+            Some(repo) => repo.get_console_user_by_email(&email).await.ok().flatten(),
+            None => None,
+        };
+        match user {
+            Some(u) if u.is_active() && u.password_hash.is_some() => {
+                let actor = chalk_core::models::console_user::Actor::from_console_user(&u);
+                let second_factor = TotpState::of(&u).gates_login().then(|| u.id.clone());
+                (u.password_hash.clone().unwrap(), Some(actor), second_factor)
+            }
+            _ => {
+                // Unknown email, disabled account, or no password set. Same
+                // generic message as a wrong password, so the form never
+                // reveals which console emails exist.
+                warn!("console-account login failed for an unmatched email");
+                let _ = state
+                    .repo
+                    .log_admin_action("login_failed", None, ip.as_deref())
+                    .await;
+                return LoginTemplate {
+                    sso: false,
+                    error: Some("Invalid email or password".to_string()),
                 }
-                _ => {
-                    // Unknown email, disabled account, or no password set. Same
-                    // generic message as a wrong password, so the form never
-                    // reveals which console emails exist.
-                    warn!("console-account login failed for an unmatched email");
-                    let _ = state
-                        .repo
-                        .log_admin_action("login_failed", None, ip.as_deref())
-                        .await;
-                    return LoginTemplate {
-                        sso: false,
-                        error: Some("Invalid email or password".to_string()),
+                .into_response();
+            }
+        }
+    } else {
+        let hash = match &state.config.chalk.admin_password_hash {
+            Some(h) => h.clone(),
+            None => {
+                let admins = state
+                    .repo
+                    .list_users(&chalk_core::models::sync::UserFilter {
+                        role: Some(chalk_core::models::common::RoleType::Administrator),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                let mut found: Option<String> = None;
+                for u in &admins {
+                    if let Ok(Some(h)) = state.repo.get_password_hash(&u.sourced_id).await {
+                        if !h.is_empty() {
+                            found = Some(h);
+                            break;
+                        }
                     }
-                    .into_response();
+                }
+                match found {
+                    Some(h) => h,
+                    None => {
+                        return LoginTemplate {
+                            sso: false,
+                            error: Some("No admin password configured".to_string()),
+                        }
+                        .into_response();
+                    }
                 }
             }
-        } else {
-            let hash = match &state.config.chalk.admin_password_hash {
-                Some(h) => h.clone(),
-                None => {
-                    let admins = state
-                        .repo
-                        .list_users(&chalk_core::models::sync::UserFilter {
-                            role: Some(chalk_core::models::common::RoleType::Administrator),
-                            ..Default::default()
-                        })
-                        .await
-                        .unwrap_or_default();
-                    let mut found: Option<String> = None;
-                    for u in &admins {
-                        if let Ok(Some(h)) = state.repo.get_password_hash(&u.sourced_id).await {
-                            if !h.is_empty() {
-                                found = Some(h);
-                                break;
-                            }
-                        }
-                    }
-                    match found {
-                        Some(h) => h,
-                        None => {
-                            return LoginTemplate {
-                                sso: false,
-                                error: Some("No admin password configured".to_string()),
-                            }
-                            .into_response();
-                        }
-                    }
-                }
-            };
-            (hash, None, None)
         };
+        (hash, None, None)
+    };
 
     // Argon2 verify is CPU-bound (~100ms); offload to a blocking thread so
     // we don't starve the tokio runtime under concurrent login pressure.
@@ -1005,54 +1004,16 @@ pub async fn login_verify(State(state): State<Arc<AppState>>, req: Request<Body>
         }
     }
 
-    let ip = client_ip(&req);
-    let token = generate_session_token();
-    let session = AdminSession {
-        token: token.clone(),
-        created_at: Utc::now(),
-        expires_at: Utc::now() + Duration::hours(SESSION_DURATION_HOURS),
-        ip_address: ip.clone(),
-        actor_id: None,
-        actor_label: None,
-        actor_role: None,
-    };
-    if let Err(e) = state.repo.create_admin_session(&session).await {
-        warn!("create_admin_session failed: {e}");
-        return MagicLoginTemplate {
-            sso: false,
-            error: Some("Internal error".to_string()),
-            notice: None,
-        }
-        .into_response();
-    }
-    let _ = state
-        .repo
-        .log_admin_action(
-            "magic_login",
-            Some("Admin logged in via magic link"),
-            ip.as_deref(),
-        )
-        .await;
-
-    let cookie = set_cookie(
-        SESSION_COOKIE_NAME,
-        &token,
-        &CookieAttrs {
-            same_site: SameSite::Lax,
-            http_only: true,
-            secure: state.config.chalk.cookies_secure(),
-            path: "/",
-            max_age_secs: Some(SESSION_DURATION_HOURS * 3600),
-        },
-    );
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::SET_COOKIE, cookie),
-            (header::LOCATION, "/".to_string()),
-        ],
-    )
-        .into_response()
+    issue_session(&state, None, client_ip(&req), SessionKind::MagicLink)
+        .await
+        .unwrap_or_else(|| {
+            MagicLoginTemplate {
+                sso: false,
+                error: Some("Internal error".to_string()),
+                notice: None,
+            }
+            .into_response()
+        })
 }
 
 // -- Password reset (set-password) flow --
@@ -1314,13 +1275,41 @@ fn ip_from_headers(headers: &HeaderMap) -> Option<String> {
     extract_client_ip(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()))
 }
 
-/// Session creation + cookie + redirect, shared by the one-step and two-step
-/// login paths so the two can never drift.
-async fn finish_login(
+/// How a session was earned, which decides its cookie and its audit line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionKind {
+    /// Password (and 2FA) or SSO, on a page the console served: Strict.
+    Console,
+    /// An e-mailed link, arriving as a cross-site navigation: Lax, or the
+    /// cookie would not accompany the redirect that follows.
+    MagicLink,
+}
+
+impl SessionKind {
+    fn same_site(self) -> SameSite {
+        match self {
+            SessionKind::Console => SameSite::Strict,
+            SessionKind::MagicLink => SameSite::Lax,
+        }
+    }
+
+    fn audit(self) -> (&'static str, &'static str) {
+        match self {
+            SessionKind::Console => ("login", "Admin logged in"),
+            SessionKind::MagicLink => ("magic_login", "Admin logged in via magic link"),
+        }
+    }
+}
+
+/// The one place a console session is created: the row (identity stamped so
+/// attribution needs no join), the audit line, the cookie and the redirect.
+/// `None` when the row could not be stored; the caller renders its own error.
+async fn issue_session(
     state: &Arc<AppState>,
     actor: Option<chalk_core::models::console_user::Actor>,
     ip: Option<String>,
-) -> Response {
+    kind: SessionKind,
+) -> Option<Response> {
     let token = generate_session_token();
     let session = AdminSession {
         token: token.clone(),
@@ -1333,35 +1322,52 @@ async fn finish_login(
     };
     if let Err(e) = state.repo.create_admin_session(&session).await {
         warn!("Failed to create session: {}", e);
-        return LoginTemplate {
-            sso: false,
-            error: Some("Internal error".to_string()),
-        }
-        .into_response();
+        return None;
     }
+    let (action, details) = kind.audit();
     let _ = state
         .repo
-        .log_admin_action("login", Some("Admin logged in"), ip.as_deref())
+        .log_admin_action(action, Some(details), ip.as_deref())
         .await;
     let cookie = set_cookie(
         SESSION_COOKIE_NAME,
         &token,
         &CookieAttrs {
-            same_site: SameSite::Strict,
+            same_site: kind.same_site(),
             http_only: true,
             secure: state.config.chalk.cookies_secure(),
             path: "/",
             max_age_secs: Some(SESSION_DURATION_HOURS * 3600),
         },
     );
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::SET_COOKIE, cookie),
-            (header::LOCATION, "/".to_string()),
-        ],
+    Some(
+        (
+            StatusCode::SEE_OTHER,
+            [
+                (header::SET_COOKIE, cookie),
+                (header::LOCATION, "/".to_string()),
+            ],
+        )
+            .into_response(),
     )
-        .into_response()
+}
+
+/// Session creation for the password, two-step and SSO paths, so they can
+/// never drift.
+async fn finish_login(
+    state: &Arc<AppState>,
+    actor: Option<chalk_core::models::console_user::Actor>,
+    ip: Option<String>,
+) -> Response {
+    issue_session(state, actor, ip, SessionKind::Console)
+        .await
+        .unwrap_or_else(|| {
+            LoginTemplate {
+                sso: false,
+                error: Some("Internal error".to_string()),
+            }
+            .into_response()
+        })
 }
 
 // ---------------------------------------------------------------------------

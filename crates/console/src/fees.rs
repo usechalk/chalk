@@ -174,12 +174,22 @@ pub async fn open_repair(
             // the compare-and-set refused, so withdraw the record rather than
             // leave a repair open on a device that is not in repair.
             if let Err(e) = &outcome {
-                tracing::error!("repair {} opened but the status write failed: {e}", record.id);
+                tracing::error!(
+                    "repair {} opened but the status write failed: {e}",
+                    record.id
+                );
             }
             if let Err(e) = repairs.close_repair(&record.id, None).await {
                 tracing::error!("could not withdraw repair {}: {e}", record.id);
             }
-            back(&id, if outcome.is_ok() { WRONG_STATUS } else { "failed" })
+            back(
+                &id,
+                if outcome.is_ok() {
+                    WRONG_STATUS
+                } else {
+                    "failed"
+                },
+            )
         }
     }
 }

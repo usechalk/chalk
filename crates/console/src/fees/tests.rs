@@ -405,7 +405,16 @@ fn conforms_to_tla_charge_ledger() {
 /// cents, "1.-5" as ninety-five and overflowed on a long number.
 #[test]
 fn signed_or_oversized_money_is_refused_and_negatives_render_negative() {
-    for junk in ["-0.50", "-5", "1.-5", "+5", "1.+5", ".50", "5.", "99999999999999999999"] {
+    for junk in [
+        "-0.50",
+        "-5",
+        "1.-5",
+        "+5",
+        "1.+5",
+        ".50",
+        "5.",
+        "99999999999999999999",
+    ] {
         assert_eq!(parse_dollars_to_cents(junk), None, "{junk:?}");
     }
     assert_eq!(parse_dollars_to_cents("0"), Some(0));
@@ -471,9 +480,18 @@ async fn a_stale_tab_cannot_waive_a_settled_charge() {
     let id = f.repo.list_charges_for_user("u-maya").await.unwrap()[0]
         .id
         .clone();
-    post(f.state.clone(), &format!("/charges/{id}/settle"), "user=u-maya").await;
-    let (_, location) =
-        post(f.state.clone(), &format!("/charges/{id}/waive"), "user=u-maya").await;
+    post(
+        f.state.clone(),
+        &format!("/charges/{id}/settle"),
+        "user=u-maya",
+    )
+    .await;
+    let (_, location) = post(
+        f.state.clone(),
+        &format!("/charges/{id}/waive"),
+        "user=u-maya",
+    )
+    .await;
     assert!(location.contains("/users/u-maya"), "got {location}");
     let charge = f.repo.get_charge(&id).await.unwrap().unwrap();
     assert_eq!(
@@ -502,8 +520,12 @@ async fn the_disposition_redirect_encodes_the_user() {
     let id = f.repo.list_charges_for_user("u-maya").await.unwrap()[0]
         .id
         .clone();
-    let (_, location) =
-        post(f.state.clone(), &format!("/charges/{id}/waive"), "user=a%2Fb%3Fc").await;
+    let (_, location) = post(
+        f.state.clone(),
+        &format!("/charges/{id}/waive"),
+        "user=a%2Fb%3Fc",
+    )
+    .await;
     assert_eq!(location, "/users/a%2Fb%3Fc");
 }
 
@@ -521,7 +543,12 @@ async fn closing_a_repair_does_not_reactivate_a_retired_device() {
     set_status(&f, AssetStatus::Retired).await;
     let (_, location) = post(f.state.clone(), "/devices/dev-1/repairs/close", "").await;
     assert!(location.contains("notice=repair_closed"), "got {location}");
-    assert!(f.repo.open_repair_for_asset("dev-1").await.unwrap().is_none());
+    assert!(f
+        .repo
+        .open_repair_for_asset("dev-1")
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(status_of(&f).await, AssetStatus::Retired);
 }
 
@@ -538,7 +565,12 @@ async fn opening_a_repair_on_a_lost_device_is_refused() {
     )
     .await;
     assert!(location.contains("notice=wrong_status"), "got {location}");
-    assert!(f.repo.open_repair_for_asset("dev-1").await.unwrap().is_none());
+    assert!(f
+        .repo
+        .open_repair_for_asset("dev-1")
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(status_of(&f).await, AssetStatus::Lost);
 }
 
@@ -560,5 +592,12 @@ async fn a_second_open_repair_is_refused_by_the_repository() {
     };
     assert!(f.repo.create_repair(&record("r1")).await.unwrap());
     assert!(!f.repo.create_repair(&record("r2")).await.unwrap());
-    assert_eq!(f.repo.repair_history_for_asset("dev-1").await.unwrap().len(), 1);
+    assert_eq!(
+        f.repo
+            .repair_history_for_asset("dev-1")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }

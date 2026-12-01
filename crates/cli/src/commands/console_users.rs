@@ -16,8 +16,7 @@ use chalk_core::db::repository::ConsoleUserRepository;
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
 use chalk_core::models::console_user::{
-    normalize_console_email, validate_console_password, ConsoleRole, ConsoleUser,
-    ConsoleUserStatus,
+    normalize_console_email, validate_console_password, ConsoleRole, ConsoleUser, ConsoleUserStatus,
 };
 
 use super::common;

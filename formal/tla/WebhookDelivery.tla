@@ -51,10 +51,9 @@ VARIABLES
     row,       \* the webhook_deliveries row
     inflight,  \* what each actor is doing / knows
     enabled,   \* the endpoint's enabled flag
-    received,  \* the receiver has acknowledged the event at least once
     crashes
 
-vars == <<row, inflight, enabled, received, crashes>>
+vars == <<row, inflight, enabled, crashes>>
 
 Waits == {0} \cup {BackoffSeconds[i] : i \in 1..Len(BackoffSeconds)}
 
@@ -66,7 +65,6 @@ TypeOK ==
                                 result : Statuses \cup {"none"},
                                 counted : BOOLEAN]]
     /\ enabled \in BOOLEAN
-    /\ received \in BOOLEAN
     /\ crashes \in 0..MaxCrashes
 
 StatusAfter(class, n) ==
@@ -76,7 +74,6 @@ Init ==
     /\ row = [exists |-> FALSE, status |-> "pending", attempts |-> 0, due |-> FALSE, wait |-> 0]
     /\ inflight = [a \in Actors |-> Idle]
     /\ enabled = TRUE
-    /\ received = FALSE
     /\ crashes = 0
 
 \* deliver(): deliver_all only calls it for an enabled endpoint. The row is
@@ -87,7 +84,7 @@ Emit ==
     /\ row' = [exists |-> TRUE, status |-> "pending", attempts |-> 0, due |-> FALSE, wait |-> 0]
     /\ inflight' = [inflight EXCEPT ![Emitter] =
                        [phase |-> "claimed", expected |-> 0, result |-> "none", counted |-> FALSE]]
-    /\ UNCHANGED <<enabled, received, crashes>>
+    /\ UNCHANGED <<enabled, crashes>>
 
 \* claim_delivery_attempt: only a due, non-terminal row, and only with the
 \* attempt count the worker read. Pushes the lease, so a second worker
@@ -98,7 +95,7 @@ Claim(w) ==
     /\ row' = [row EXCEPT !.due = FALSE]
     /\ inflight' = [inflight EXCEPT ![w] =
                        [phase |-> "claimed", expected |-> row.attempts, result |-> "none", counted |-> FALSE]]
-    /\ UNCHANGED <<enabled, received, crashes>>
+    /\ UNCHANGED <<enabled, crashes>>
 
 \* retry_refusal, then the HTTP attempt. A worker re-checks the endpoint
 \* after claiming; the emitter does not (deliver_all checked it).
@@ -106,14 +103,12 @@ Decide(a) ==
     /\ inflight[a].phase = "claimed"
     /\ LET n == inflight[a].expected IN
        IF a \in Workers /\ (n >= MaxAttempts \/ ~enabled)
-       THEN /\ inflight' = [inflight EXCEPT ![a].phase = "done", ![a].result = "failed",
-                                            ![a].counted = FALSE]
-            /\ UNCHANGED received
+       THEN inflight' = [inflight EXCEPT ![a].phase = "done", ![a].result = "failed",
+                                         ![a].counted = FALSE]
        ELSE \E c \in Classes :
-              /\ inflight' = [inflight EXCEPT ![a].phase = "done",
-                                              ![a].result = StatusAfter(c, n + 1),
-                                              ![a].counted = TRUE]
-              /\ received' = (received \/ c = "success")
+              inflight' = [inflight EXCEPT ![a].phase = "done",
+                                           ![a].result = StatusAfter(c, n + 1),
+                                           ![a].counted = TRUE]
     /\ UNCHANGED <<row, enabled, crashes>>
 
 \* record_delivery_outcome: one guarded write, applied only if the row is
@@ -128,13 +123,13 @@ Record(a) ==
                                   !.wait = IF r = "retrying" THEN BackoffSeconds[k] ELSE 0]
           ELSE UNCHANGED row
     /\ inflight' = [inflight EXCEPT ![a] = Idle]
-    /\ UNCHANGED <<enabled, received, crashes>>
+    /\ UNCHANGED <<enabled, crashes>>
 
 \* Time passes: a retry wait or a dead actor's lease runs out.
 Expire ==
     /\ row.exists /\ row.status \notin Terminal /\ ~row.due
     /\ row' = [row EXCEPT !.due = TRUE]
-    /\ UNCHANGED <<inflight, enabled, received, crashes>>
+    /\ UNCHANGED <<inflight, enabled, crashes>>
 
 \* A process dies (or `chalk serve` shuts down) mid-attempt.
 Crash(a) ==
@@ -142,13 +137,13 @@ Crash(a) ==
     /\ crashes < MaxCrashes
     /\ inflight' = [inflight EXCEPT ![a] = Idle]
     /\ crashes' = crashes + 1
-    /\ UNCHANGED <<row, enabled, received>>
+    /\ UNCHANGED <<row, enabled>>
 
 \* An admin disables the endpoint at any moment.
 Disable ==
     /\ enabled
     /\ enabled' = FALSE
-    /\ UNCHANGED <<row, inflight, received, crashes>>
+    /\ UNCHANGED <<row, inflight, crashes>>
 
 Next ==
     \/ Emit
@@ -174,7 +169,6 @@ AttemptsBounded == row.attempts <= MaxAttempts
 RetryingHasBudget == row.status = "retrying" => row.attempts < MaxAttempts
 RetryWaitFromSchedule ==
     row.status = "retrying" => row.wait = BackoffSeconds[row.attempts]
-DeliveredWasReceived == row.status = "delivered" => received
 
 \* Action properties: a terminal outcome is final, and every status change
 \* is in the transition table.

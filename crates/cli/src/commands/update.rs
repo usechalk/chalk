@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use std::io::Write;
 use std::path::Path;
-use tracing::{info, warn};
+use tracing::info;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_API_URL: &str = "https://api.github.com/repos/usechalk/chalk/releases/latest";
@@ -20,6 +20,8 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+    /// Bytes in the asset, as the release lists it.
+    size: u64,
 }
 
 /// Return the expected binary asset name for the current platform.
@@ -81,19 +83,23 @@ fn should_update(latest: &str, current: &str) -> bool {
 ///
 /// When `check_only` is true, only report whether a newer version exists.
 /// Otherwise, download the matching binary and replace the current executable.
+///
+/// Exits 0 only when this binary is at least the latest release (already,
+/// or by installing it). A check that could not reach GitHub, or a tag that
+/// cannot be compared, is an error: it used to print a message and exit 0,
+/// so `chalk update && systemctl restart chalk` reported success with the
+/// old binary still in place.
 pub async fn run(check_only: bool) -> anyhow::Result<()> {
+    run_against(GITHUB_API_URL, check_only).await
+}
+
+async fn run_against(api_url: &str, check_only: bool) -> anyhow::Result<()> {
     println!("Chalk v{CURRENT_VERSION}");
     println!("Checking for updates...");
 
-    let release = match check_latest_release().await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("Failed to check for updates: {e}");
-            println!("Could not check for updates (are you offline?)");
-            println!("Error: {e}");
-            return Ok(());
-        }
-    };
+    let release = check_latest_release(api_url)
+        .await
+        .context("Could not check for updates (are you offline?)")?;
 
     let latest = release.tag_name.trim_start_matches('v');
     if !should_update(latest, CURRENT_VERSION) {
@@ -102,8 +108,8 @@ pub async fn run(check_only: bool) -> anyhow::Result<()> {
                 "This build is newer than the latest release (v{latest}); not downgrading."
             ),
             Some(_) => println!("You are running the latest version."),
-            None => println!(
-                "Could not compare the latest release tag ({}) with this version; not updating.",
+            None => bail!(
+                "Could not compare the latest release tag ({}) with this version (v{CURRENT_VERSION}); not updating.",
                 release.tag_name
             ),
         }
@@ -128,13 +134,13 @@ pub async fn run(check_only: bool) -> anyhow::Result<()> {
         .with_context(|| format!("No release asset found for this platform ({expected})"))?;
 
     println!("Downloading {expected}...");
-    download_and_replace(&asset.browser_download_url).await?;
+    download_and_replace(&asset.browser_download_url, asset.size).await?;
     println!("Updated to v{latest} successfully!");
 
     Ok(())
 }
 
-async fn check_latest_release() -> anyhow::Result<GitHubRelease> {
+async fn check_latest_release(api_url: &str) -> anyhow::Result<GitHubRelease> {
     let client = reqwest::Client::builder()
         .user_agent(format!("chalk/{CURRENT_VERSION}"))
         .build()?;
@@ -142,7 +148,7 @@ async fn check_latest_release() -> anyhow::Result<GitHubRelease> {
     info!("Checking GitHub for latest release");
 
     let release: GitHubRelease = client
-        .get(GITHUB_API_URL)
+        .get(api_url)
         .send()
         .await?
         .error_for_status()?
@@ -152,7 +158,23 @@ async fn check_latest_release() -> anyhow::Result<GitHubRelease> {
     Ok(release)
 }
 
-async fn download_and_replace(url: &str) -> anyhow::Result<()> {
+/// Refuse a download that is not the size the release lists.
+///
+/// A stream can end early without an error (a proxy, a captive portal, a
+/// CDN hiccup), and a 200 can carry an HTML page instead of a binary. Either
+/// used to be installed over a working `chalk`, leaving one that cannot run
+/// — not even to update itself again.
+fn verify_size(written: u64, expected: u64) -> anyhow::Result<()> {
+    if written != expected {
+        bail!(
+            "Downloaded {written} bytes but the release lists {expected}; \
+             not installing a damaged binary"
+        );
+    }
+    Ok(())
+}
+
+async fn download_and_replace(url: &str, expected_size: u64) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .user_agent(format!("chalk/{CURRENT_VERSION}"))
         .build()?;
@@ -176,12 +198,15 @@ async fn download_and_replace(url: &str) -> anyhow::Result<()> {
         .context("Failed to create temporary file for download")?;
 
     let mut stream = response.bytes_stream();
+    let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Error reading download stream")?;
         tmp.write_all(&chunk)
             .context("Error writing to temporary file")?;
+        written += chunk.len() as u64;
     }
     tmp.flush()?;
+    verify_size(written, expected_size)?;
     install_binary(tmp, &current_exe)
 }
 
@@ -208,11 +233,7 @@ fn install_binary(tmp: tempfile::NamedTempFile, target: &Path) -> anyhow::Result
         tmp.persist(target)
             .map_err(|e| anyhow::anyhow!("Failed to install new binary: {}", e.error))?;
         // Make the rename itself durable. Best effort: the swap has happened.
-        if let Some(dir) = target.parent() {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
+        super::common::sync_parent_dir(target);
         Ok(())
     }
 
@@ -224,7 +245,7 @@ fn install_binary(tmp: tempfile::NamedTempFile, target: &Path) -> anyhow::Result
         let backup_path = dir.join(".chalk.bak");
         std::fs::rename(target, &backup_path).context("Failed to back up current binary")?;
         if let Err(e) = tmp.persist(target) {
-            warn!("Failed to install new binary, restoring backup: {}", e.error);
+            tracing::warn!("Failed to install new binary, restoring backup: {}", e.error);
             let _ = std::fs::rename(&backup_path, target);
             bail!("Failed to install new binary: {}", e.error);
         }
@@ -331,5 +352,35 @@ mod tests {
         // This build's own version must be orderable, or no update could
         // ever be offered.
         assert!(parse_version(CURRENT_VERSION).is_some());
+
+        // VerifySize: a short body is refused, and the check runs before
+        // the swap.
+        let src = include_str!("update.rs");
+        let download = &src[src.find("async fn download_and_replace(").unwrap()..];
+        let download = &download[..download.find("\n}\n").unwrap()];
+        let checked = verify_size(9, 10).is_err()
+            && verify_size(10, 10).is_ok()
+            && download.find("verify_size(") < download.find("install_binary(")
+            && download.contains("verify_size(");
+        spec.assert_value("VerifySize", checked);
+    }
+
+    /// A short or wrong download used to be installed over the working
+    /// binary.
+    #[test]
+    fn a_download_of_the_wrong_size_is_not_installed() {
+        let err = verify_size(1_000, 9_000_000).unwrap_err();
+        assert!(err.to_string().contains("not installing"), "{err}");
+        assert!(verify_size(0, 9_000_000).is_err(), "an empty body is not a binary");
+        assert!(verify_size(9_000_000, 9_000_000).is_ok());
+    }
+
+    /// An update check that could not reach GitHub used to exit 0.
+    #[tokio::test]
+    async fn a_failed_update_check_is_an_error() {
+        let err = run_against("http://127.0.0.1:1/releases/latest", true)
+            .await
+            .expect_err("an unreachable release feed must fail the command");
+        assert!(err.to_string().contains("Could not check for updates"), "{err}");
     }
 }

@@ -813,7 +813,12 @@ async fn an_ignore_from_a_stale_page_does_not_touch_a_matched_device() {
     d.assigned_user_sourced_id = Some("u-1".into());
     f.repo.create_asset(&d).await.unwrap();
 
-    post(f.state.clone(), "/devices/a/ignore", "back=/devices/unmatched").await;
+    post(
+        f.state.clone(),
+        "/devices/a/ignore",
+        "back=/devices/unmatched",
+    )
+    .await;
     let a = f.repo.get_asset("a").await.unwrap().unwrap();
     assert_eq!(a.match_state, MatchState::Matched);
     assert_eq!(a.assigned_user_sourced_id.as_deref(), Some("u-1"));
@@ -822,7 +827,10 @@ async fn an_ignore_from_a_stale_page_does_not_touch_a_matched_device() {
         .list_events(&AssetEventFilter::for_asset("a"), PageRequest::new(10, 0))
         .await
         .unwrap();
-    assert_eq!(events.total, 0, "no audit row for a change that did not happen");
+    assert_eq!(
+        events.total, 0,
+        "no audit row for a change that did not happen"
+    );
 }
 
 /// Regression (HumanDecisionIsFinal): a second tab's resolve used to replace
@@ -840,14 +848,29 @@ async fn a_second_tab_cannot_silently_replace_a_decision() {
         .await
         .unwrap();
 
-    post(f.state.clone(), "/devices/a/resolve", "user=u-1&back=/devices/unmatched").await;
-    post(f.state.clone(), "/devices/a/resolve", "user=u-2&back=/devices/unmatched").await;
+    post(
+        f.state.clone(),
+        "/devices/a/resolve",
+        "user=u-1&back=/devices/unmatched",
+    )
+    .await;
+    post(
+        f.state.clone(),
+        "/devices/a/resolve",
+        "user=u-2&back=/devices/unmatched",
+    )
+    .await;
     let a = f.repo.get_asset("a").await.unwrap().unwrap();
     assert_eq!(a.assigned_user_sourced_id.as_deref(), Some("u-1"));
     assert_eq!(a.match_state, MatchState::Manual);
 
     // Ignoring it from a stale page is refused too.
-    post(f.state.clone(), "/devices/a/ignore", "back=/devices/unmatched").await;
+    post(
+        f.state.clone(),
+        "/devices/a/ignore",
+        "back=/devices/unmatched",
+    )
+    .await;
     let a = f.repo.get_asset("a").await.unwrap().unwrap();
     assert_eq!(a.match_state, MatchState::Manual);
 }
@@ -865,7 +888,12 @@ async fn resolving_overrides_an_automatic_match() {
         .upsert_user(&user("u-2", "John", "Roe"))
         .await
         .unwrap();
-    post(f.state.clone(), "/devices/a/resolve", "user=u-2&back=/devices/unmatched").await;
+    post(
+        f.state.clone(),
+        "/devices/a/resolve",
+        "user=u-2&back=/devices/unmatched",
+    )
+    .await;
     let a = f.repo.get_asset("a").await.unwrap().unwrap();
     assert_eq!(a.assigned_user_sourced_id.as_deref(), Some("u-2"));
     assert_eq!(a.match_state, MatchState::Manual);
@@ -919,7 +947,11 @@ async fn scoped_fixture() -> ScopedFx {
         repo.upsert_org(&org(sid, name)).await.unwrap();
     }
     repo.upsert_user(&user("u-1", "Jane", "Doe")).await.unwrap();
-    for (id, school) in [("d-in", Some("org-a")), ("d-out", Some("org-b")), ("d-pool", None)] {
+    for (id, school) in [
+        ("d-in", Some("org-a")),
+        ("d-out", Some("org-b")),
+        ("d-pool", None),
+    ] {
         let mut a = device(id, MatchState::Unmatched, None);
         a.school_org_sourced_id = school.map(str::to_string);
         repo.create_asset(&a).await.unwrap();
@@ -1062,10 +1094,19 @@ async fn conforms_to_tla_device_inventory_scope() {
             other => panic!("the spec names a listing this test does not drive: {other}"),
         };
         assert_eq!(status, StatusCode::OK, "{listing}");
-        assert!(!body.contains(out_tag), "{listing} leaked another school's device");
-        assert!(!body.contains(pool_tag), "{listing} leaked the unassigned pool");
+        assert!(
+            !body.contains(out_tag),
+            "{listing} leaked another school's device"
+        );
+        assert!(
+            !body.contains(pool_tag),
+            "{listing} leaked the unassigned pool"
+        );
         if listing != "history" {
-            assert!(body.contains("CB-d-in"), "{listing} must still show its own device");
+            assert!(
+                body.contains("CB-d-in"),
+                "{listing} must still show its own device"
+            );
         }
     }
 
@@ -1102,8 +1143,12 @@ async fn conforms_to_tla_device_inventory_scope() {
             "device_detail" => fx.send("GET", "/devices/d-out", "").await,
             "resolve_picker" => fx.send("GET", "/devices/d-out/resolve?q=jane", "").await,
             "resolve_submit" => {
-                fx.send("POST", "/devices/d-out/resolve", "user=u-1&back=/devices/unmatched")
-                    .await
+                fx.send(
+                    "POST",
+                    "/devices/d-out/resolve",
+                    "user=u-1&back=/devices/unmatched",
+                )
+                .await
             }
             "ignore_submit" => {
                 fx.send("POST", "/devices/d-out/ignore", "back=/devices/unmatched")
@@ -1124,9 +1169,16 @@ async fn conforms_to_tla_device_inventory_scope() {
         if spec.strings("WritingHandlers").contains(&handler) {
             assert_eq!(status, StatusCode::SEE_OTHER, "{handler}");
         } else {
-            assert_eq!(status, StatusCode::NOT_FOUND, "{handler}: out of scope reads as absent");
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{handler}: out of scope reads as absent"
+            );
         }
-        assert!(fx.untouched("d-out").await, "{handler} wrote across the boundary");
+        assert!(
+            fx.untouched("d-out").await,
+            "{handler} wrote across the boundary"
+        );
         assert!(fx.untouched("d-pool").await, "{handler} wrote to the pool");
     }
 
@@ -1137,10 +1189,16 @@ async fn conforms_to_tla_device_inventory_scope() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     let events = fx
         .repo
-        .list_events(&AssetEventFilter::for_asset("d-in"), PageRequest::new(10, 0))
+        .list_events(
+            &AssetEventFilter::for_asset("d-in"),
+            PageRequest::new(10, 0),
+        )
         .await
         .unwrap();
     let ignore = &events.items[0];
-    assert_eq!(ignore.actor, "Sam Site", "the technician, not console:admin");
+    assert_eq!(
+        ignore.actor, "Sam Site",
+        "the technician, not console:admin"
+    );
     assert_eq!(ignore.actor_kind, ActorKind::Technician);
 }

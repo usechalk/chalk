@@ -239,12 +239,21 @@ pub async fn access_page(
         )
             .into_response();
     };
-    let authz = store
-        .get_console_authz(&id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    // An unreadable grant must not render as "district-wide, role preset":
+    // the form would then offer to save exactly that, and one click would
+    // widen a site-scoped account to the whole district.
+    let authz = match store.get_console_access(&id).await {
+        Ok(Some(access)) => access.authz,
+        Ok(None) => ConsoleAuthz::default(),
+        Err(e) => {
+            tracing::error!("get_console_access({id}) failed: {e}");
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<h1>This account's access could not be read. Try again.</h1>".to_string()),
+            )
+                .into_response();
+        }
+    };
     let sets = store
         .list_permission_sets()
         .await

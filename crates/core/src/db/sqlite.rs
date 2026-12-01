@@ -8420,7 +8420,10 @@ mod tests {
         let a = repo.get_asset("dev-g").await.unwrap().unwrap();
         assert_eq!(a.status, AssetStatus::Active);
         let events = repo
-            .list_events(&AssetEventFilter::for_asset("dev-g"), PageRequest::new(10, 0))
+            .list_events(
+                &AssetEventFilter::for_asset("dev-g"),
+                PageRequest::new(10, 0),
+            )
             .await
             .unwrap();
         assert_eq!(events.total, 2, "only the two moves that happened");
@@ -8487,12 +8490,23 @@ mod tests {
             actor: "test".into(),
         };
         assert!(repo.create_attestation(&ask("a1")).await.unwrap());
-        assert!(!repo.create_attestation(&ask("a2")).await.unwrap(), "pending");
+        assert!(
+            !repo.create_attestation(&ask("a2")).await.unwrap(),
+            "pending"
+        );
         assert!(repo.close_custody("loan-att", None, "test").await.unwrap());
-        repo.respond_attestation("tok-a1", true, crate::models::attestation::AttestCondition::Good, None)
-            .await
-            .unwrap();
-        assert!(!repo.create_attestation(&ask("a3")).await.unwrap(), "returned");
+        repo.respond_attestation(
+            "tok-a1",
+            true,
+            crate::models::attestation::AttestCondition::Good,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !repo.create_attestation(&ask("a3")).await.unwrap(),
+            "returned"
+        );
         assert_eq!(repo.list_attestations().await.unwrap().len(), 1);
     }
 

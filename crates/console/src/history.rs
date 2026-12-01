@@ -95,7 +95,9 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
                     // console in `source`; the sentence must name it too, not
                     // tell an operator Google matched an iPad Jamf assigned.
                     Some("annotated_user") => match console_label(p) {
-                        Some(console) => format!("Matched by the user {console} reports for the device"),
+                        Some(console) => {
+                            format!("Matched by the user {console} reports for the device")
+                        }
                         None => "Matched by the Google user set on the device".to_string(),
                     },
                     Some("recent_user") => {

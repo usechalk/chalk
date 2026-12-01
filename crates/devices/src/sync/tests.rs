@@ -1290,8 +1290,16 @@ async fn an_ingest_failure_records_the_page_to_retry() {
     let engine = h.engine(config(), FakeRoster::new(Vec::new())).await;
     assert!(engine.run_sync(false).await.is_err());
     let last = h.state.writes().pop().unwrap();
-    assert_eq!(last.status, DeviceSyncCursorStatus::Error, "never left `running`");
-    assert_eq!(last.page_token.as_deref(), Some("page-2"), "the unfinished page");
+    assert_eq!(
+        last.status,
+        DeviceSyncCursorStatus::Error,
+        "never left `running`"
+    );
+    assert_eq!(
+        last.page_token.as_deref(),
+        Some("page-2"),
+        "the unfinished page"
+    );
     assert!(last.error_message.unwrap().contains("unavailable"));
 }
 
@@ -1326,7 +1334,11 @@ async fn last_full_sync_at_never_moves_backwards() {
         .unwrap()
         .unwrap();
     assert_eq!(got.last_full_sync_at, Some(newer));
-    assert_eq!(got.page_token.as_deref(), Some("page-3"), "the rest still lands");
+    assert_eq!(
+        got.page_token.as_deref(),
+        Some("page-3"),
+        "the rest still lands"
+    );
 }
 
 /// Regression (DeviceMatchingLadder, HumanDecisionIsFinal): a run's write
@@ -1354,7 +1366,12 @@ async fn a_human_decision_made_mid_run_is_never_overwritten() {
         .await;
 
     let roster = FakeRoster::new(vec![user("u-jdoe", "jdoe@school.edu")]);
-    let summary = h.engine(config(), roster).await.run_sync(false).await.unwrap();
+    let summary = h
+        .engine(config(), roster)
+        .await
+        .run_sync(false)
+        .await
+        .unwrap();
 
     let row = h.assets.by_device_id("dev-1").unwrap();
     assert_eq!(row.match_state, MatchState::Manual);
@@ -1392,7 +1409,11 @@ async fn an_assignment_another_run_already_made_is_not_recorded_twice() {
         .await;
 
     let roster = FakeRoster::new(vec![user("u-jdoe", "jdoe@school.edu")]);
-    h.engine(config(), roster).await.run_sync(false).await.unwrap();
+    h.engine(config(), roster)
+        .await
+        .run_sync(false)
+        .await
+        .unwrap();
     assert!(h.assets.compound_events.lock().unwrap().is_empty());
     let row = h.assets.by_device_id("dev-1").unwrap();
     assert_eq!(row.assigned_user_sourced_id.as_deref(), Some("u-jdoe"));
@@ -1405,8 +1426,14 @@ fn the_snapshot_guard_pins_state_and_assignee() {
     snap.assigned_user_sourced_id = Some("u-1".into());
     let guard = snapshot_guard(&snap);
     assert!(guard.admits(MatchState::Matched, Some("u-1")));
-    assert!(!guard.admits(MatchState::Matched, Some("u-2")), "re-assigned meanwhile");
-    assert!(!guard.admits(MatchState::Manual, Some("u-1")), "a human decided");
+    assert!(
+        !guard.admits(MatchState::Matched, Some("u-2")),
+        "re-assigned meanwhile"
+    );
+    assert!(
+        !guard.admits(MatchState::Manual, Some("u-1")),
+        "a human decided"
+    );
     assert!(!guard.admits(MatchState::Unmatched, None));
 }
 
@@ -1464,5 +1491,8 @@ fn conforms_to_tla_chromeos_device_sync() {
         WalkState::Walking.token_to_keep(failed.as_ref(), resume.as_ref()),
         failed
     );
-    assert_eq!(WalkState::Walking.token_to_keep(None, resume.as_ref()), None);
+    assert_eq!(
+        WalkState::Walking.token_to_keep(None, resume.as_ref()),
+        None
+    );
 }

@@ -1818,9 +1818,10 @@ async fn sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTemplate 
         // caught here, as a JoinError, instead of ending this one with the
         // run row still Running.
         let (worker_repo, label) = (repo.clone(), provider_label.clone());
-        let worker = tokio::spawn(async move {
-            run_admin_console_sync(&*worker_repo, &config, &label).await
-        });
+        let worker =
+            tokio::spawn(
+                async move { run_admin_console_sync(&*worker_repo, &config, &label).await },
+            );
         match worker.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::error!(error = %e, "sync_trigger failed"),
@@ -2723,7 +2724,8 @@ async fn console_users_create(
     if form.name.trim().is_empty() {
         return redirect_err("Enter a display name.");
     }
-    if let Err(message) = chalk_core::models::console_user::validate_console_password(&form.password)
+    if let Err(message) =
+        chalk_core::models::console_user::validate_console_password(&form.password)
     {
         return redirect_err(&message);
     }
@@ -3112,8 +3114,7 @@ async fn google_sync_trigger(State(state): State<Arc<AppState>>) -> SyncResultTe
     // roster into Workspace concurrently race on account creation.
     let Some(guard) = SyncInFlight::claim(&state.google_sync_in_flight) else {
         return SyncResultTemplate {
-            message: "A Google Workspace sync is already running. Refresh in a minute."
-                .to_string(),
+            message: "A Google Workspace sync is already running. Refresh in a minute.".to_string(),
         };
     };
 
@@ -6476,7 +6477,13 @@ pub(crate) mod tests {
                 | SyncStatus::Failed => {}
             }
         }
-        let name = |s: &SyncStatus| serde_json::to_value(s).unwrap().as_str().unwrap().to_string();
+        let name = |s: &SyncStatus| {
+            serde_json::to_value(s)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
         spec.assert_strings("RunStatuses", all.iter().map(name));
         spec.assert_strings(
             "TerminalStatuses",
@@ -6626,7 +6633,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
-        let after = state.repo.get_sso_partner("mkt-app").await.unwrap().unwrap();
+        let after = state
+            .repo
+            .get_sso_partner("mkt-app")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(after.name, "Reading App Renamed");
         assert_eq!(after.protocol, SsoProtocol::Link, "still a link tile");
         assert_eq!(after.audience, partner.audience, "audience kept");

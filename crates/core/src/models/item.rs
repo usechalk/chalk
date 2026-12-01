@@ -134,12 +134,45 @@ mod tests {
     #[test]
     fn the_low_stock_alert_fires_on_the_crossing_only() {
         let t = Some(5);
-        assert!(StockLevel { before: 6, after: 5 }.crossed_low(t));
-        assert!(StockLevel { before: 9, after: 0 }.crossed_low(t));
-        assert!(!StockLevel { before: 5, after: 4 }.crossed_low(t), "already low");
-        assert!(!StockLevel { before: 8, after: 6 }.crossed_low(t), "still above");
-        assert!(!StockLevel { before: 4, after: 7 }.crossed_low(t), "a return");
-        assert!(!StockLevel { before: 6, after: 5 }.crossed_low(None));
+        assert!(StockLevel {
+            before: 6,
+            after: 5
+        }
+        .crossed_low(t));
+        assert!(StockLevel {
+            before: 9,
+            after: 0
+        }
+        .crossed_low(t));
+        assert!(
+            !StockLevel {
+                before: 5,
+                after: 4
+            }
+            .crossed_low(t),
+            "already low"
+        );
+        assert!(
+            !StockLevel {
+                before: 8,
+                after: 6
+            }
+            .crossed_low(t),
+            "still above"
+        );
+        assert!(
+            !StockLevel {
+                before: 4,
+                after: 7
+            }
+            .crossed_low(t),
+            "a return"
+        );
+        assert!(!StockLevel {
+            before: 6,
+            after: 5
+        }
+        .crossed_low(None));
     }
 
     #[test]

@@ -303,8 +303,14 @@ mod tests {
     /// sign in. They fail closed now.
     #[test]
     fn unreadable_stored_values_fail_closed() {
-        assert_eq!(ConsoleUserStatus::from_stored("suspended"), ConsoleUserStatus::Disabled);
-        assert_eq!(ConsoleUserStatus::from_stored("active"), ConsoleUserStatus::Active);
+        assert_eq!(
+            ConsoleUserStatus::from_stored("suspended"),
+            ConsoleUserStatus::Disabled
+        );
+        assert_eq!(
+            ConsoleUserStatus::from_stored("active"),
+            ConsoleUserStatus::Active
+        );
         assert_eq!(ConsoleRole::from_stored("superuser"), ConsoleRole::ReadOnly);
         assert_eq!(ConsoleRole::from_stored("admin"), ConsoleRole::Admin);
     }

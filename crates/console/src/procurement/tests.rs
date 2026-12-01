@@ -255,7 +255,14 @@ fn conforms_to_tla_procurement_records() {
     spec.assert_predicate(
         "Notices",
         [
-            "created", "deleted", "in_use", "duplicate", "bad_input", "failed", "nope", "",
+            "created",
+            "deleted",
+            "in_use",
+            "duplicate",
+            "bad_input",
+            "failed",
+            "nope",
+            "",
         ],
         |c| *c,
         |c| !notice_message(c).is_empty(),
@@ -275,7 +282,10 @@ async fn deleting_what_is_already_gone_does_not_claim_it_is_in_use() {
 
     // A referenced one is still "in use".
     post(&fx, "/devices/purchase-orders", "po_number=PO-9").await;
-    let id = fx.repo.list_purchase_orders().await.unwrap()[0].po.id.clone();
+    let id = fx.repo.list_purchase_orders().await.unwrap()[0]
+        .po
+        .id
+        .clone();
     let mut a = chalk_core::models::asset::Asset::new("dev-po");
     a.po_number = Some("PO-9".into());
     fx.repo.create_asset(&a).await.unwrap();

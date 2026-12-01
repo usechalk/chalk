@@ -378,8 +378,7 @@ pub async fn issue_item(
     };
     match items.create_holding(&holding).await {
         Ok(Some(level)) => {
-            alert_on_low_stock_crossing(&state, &item, level, &format!("issuing {quantity}"))
-                .await;
+            alert_on_low_stock_crossing(&state, &item, level, &format!("issuing {quantity}")).await;
             detail_back(&id, "issued")
         }
         Ok(None) => detail_back(&id, "not_enough"),
