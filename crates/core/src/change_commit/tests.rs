@@ -979,3 +979,318 @@ async fn one_bad_item_does_not_abandon_the_others() {
 }
 
 use crate::models::change_set::{ChangeSet, ChangeSetKind, NewChangeSetItem};
+
+// ---------------------------------------------------------------------------
+// The TLA+ model (formal/tla/ChangeSetLifecycle.tla) and its regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conforms_to_tla_change_set_lifecycle() {
+    use crate::models::change_set::ChangeSetDisplayStatus;
+    let spec = chalk_formal::Spec::load("ChangeSetLifecycle");
+    spec.assert_strings(
+        "SetStatuses",
+        ChangeSetStatus::ALL.iter().map(|s| s.as_str()),
+    );
+    spec.assert_relation(
+        "SetTransitions",
+        ChangeSetStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |from, to| from.can_transition_to(*to),
+    );
+    spec.assert_strings(
+        "ItemStatuses",
+        ChangeSetItemStatus::ALL.iter().map(|s| s.as_str()),
+    );
+    spec.assert_predicate(
+        "RetryableItemStatuses",
+        ChangeSetItemStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| s.is_retryable(),
+    );
+    spec.assert_predicate(
+        "SettledItemStatuses",
+        ChangeSetItemStatus::ALL.iter().copied(),
+        |s| s.as_str(),
+        |s| s.is_terminal(),
+    );
+    spec.assert_mapping(
+        "OutcomeStatus",
+        ["applied", "failed", "indeterminate", "silent"],
+        |name| *name,
+        |name| {
+            let answer = match *name {
+                "applied" => Some(RemoteResult::Applied),
+                "failed" => Some(RemoteResult::Failed {
+                    message: "refused".into(),
+                }),
+                "indeterminate" => Some(RemoteResult::Indeterminate {
+                    detail: "timed out".into(),
+                }),
+                _ => None,
+            };
+            outcome_status(answer.as_ref()).as_str()
+        },
+    );
+    spec.assert_strings(
+        "DisplayStatuses",
+        ChangeSetDisplayStatus::ALL.iter().map(|s| s.as_str()),
+    );
+}
+
+/// The regression: a device deleted after planning (asset_id goes NULL) used
+/// to leave its item `pending` under a `committed` set — read as partial
+/// forever, counted as "skipped" in the outcome. It is failed with a reason.
+#[tokio::test]
+async fn a_device_deleted_after_planning_fails_its_item_with_a_reason() {
+    let f = fixture().await;
+    device(&f, "a", AssetStatus::Active, None).await;
+    device(&f, "b", AssetStatus::Active, None).await;
+    let (id, hash, count) = plan_status(&f, AssetStatus::Repair).await;
+    // ON DELETE SET NULL, as the schema does when the asset row goes.
+    sqlx::query("UPDATE change_set_items SET asset_id = NULL WHERE target_ref = 'CB-b'")
+        .execute(f.repo.pool())
+        .await
+        .unwrap();
+
+    let outcome = commit_change_set(&f.sets, &id, &hash, count, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.applied, 1);
+    assert_eq!(outcome.failed, 1);
+    assert_eq!(outcome.skipped, 0, "skipped means a person said no");
+
+    let progress = f.sets.item_status_counts(&id).await.unwrap();
+    assert_eq!(progress.pending, 0, "a finished commit decided every item");
+    let gone = items(&f, &id)
+        .await
+        .into_iter()
+        .find(|i| i.target_ref.as_deref() == Some("CB-b"))
+        .unwrap();
+    assert_eq!(gone.status, ChangeSetItemStatus::Failed);
+    assert!(gone.error.unwrap().contains("deleted"));
+}
+
+/// One payload type for the console, the CLI and the worker.
+#[test]
+fn the_commit_job_payload_round_trips() {
+    let set = ChangeSet::planned("cs-1", ChangeSetKind::BulkEdit, "admin", "h", 3);
+    let payload = CommitJobPayload::for_set(&set);
+    let job = payload.job();
+    assert_eq!(job.kind, JobKind::ChangeSetCommit);
+    assert_eq!(job.payload["changeSetId"], "cs-1");
+    assert_eq!(job.payload["planHash"], "h");
+    assert_eq!(job.payload["expectedItemCount"], 3);
+
+    let stored = Job {
+        id: "j".into(),
+        kind: job.kind,
+        status: JobStatus::Queued,
+        payload: job.payload,
+        run_after: None,
+        attempt: 0,
+        max_attempts: 1,
+        started_at: None,
+        finished_at: None,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert_eq!(CommitJobPayload::from_job(&stored).unwrap(), payload);
+    let broken = Job {
+        payload: serde_json::json!({"changeSetId": "cs-1"}),
+        ..stored
+    };
+    assert!(CommitJobPayload::from_job(&broken).is_err());
+}
+
+/// A committed set with a failure, ready to be re-armed.
+async fn failed_commit(f: &Fx, id: &str) -> Arc<dyn JobRepository> {
+    device(&f, "a", AssetStatus::Active, None).await;
+    google_move_set(f, id, &[("a", "g-a")]).await;
+    commit_with(f, Arc::new(UnavailableWriter::new("no write-back")), id, 1).await;
+    f.repo.clone()
+}
+
+#[tokio::test]
+async fn a_finished_commit_is_re_armed_and_a_commit_job_queued() {
+    let f = fixture().await;
+    let jobs = failed_commit(&f, "cs-1").await;
+
+    let done = rearm_for_retry(&f.sets, &jobs, "cs-1")
+        .await
+        .unwrap()
+        .expect("a committed set with a failure re-arms");
+    assert_eq!(done.items, 1);
+    let set = f.sets.get_change_set("cs-1").await.unwrap().unwrap();
+    assert_eq!(set.status, ChangeSetStatus::Planned);
+
+    let job = jobs.get_job(&done.job_id).await.unwrap().unwrap();
+    let payload = CommitJobPayload::from_job(&job).unwrap();
+    assert_eq!(payload, CommitJobPayload::for_set(&set));
+
+    // A re-armed set may have partly landed, so it can no longer be
+    // discarded as if nothing happened.
+    assert!(!f.sets.discard_change_set("cs-1").await.unwrap());
+}
+
+/// The regressions: re-arm had no guard. A discarded set came back to life
+/// and was committed; a set whose commit was still running went back to
+/// `planned` under it, so a second worker could apply the same items.
+#[tokio::test]
+async fn re_arming_refuses_a_discarded_set_and_a_live_commit() {
+    let f = fixture().await;
+    let jobs: Arc<dyn JobRepository> = f.repo.clone();
+
+    // Discarded: nothing to come back from.
+    google_move_set(&f, "cs-d", &[("a", "g-a")]).await;
+    assert!(f.sets.discard_change_set("cs-d").await.unwrap());
+    assert!(matches!(
+        rearm_for_retry(&f.sets, &jobs, "cs-d").await.unwrap(),
+        Err(RearmRefusal::NotRearmable { .. })
+    ));
+    assert_eq!(
+        f.sets.get_change_set("cs-d").await.unwrap().unwrap().status,
+        ChangeSetStatus::Discarded
+    );
+
+    // Committing, freshly claimed: the commit may still be running.
+    google_move_set(&f, "cs-c", &[("b", "g-b")]).await;
+    assert!(f
+        .sets
+        .claim_for_commit("cs-c", "h", 1)
+        .await
+        .unwrap()
+        .is_claimed());
+    assert!(matches!(
+        rearm_for_retry(&f.sets, &jobs, "cs-c").await.unwrap(),
+        Err(RearmRefusal::NotRearmable {
+            shown: crate::models::change_set::ChangeSetDisplayStatus::Committing
+        })
+    ));
+
+    // Interrupted by the clock, but its commit job is still running: refused.
+    sqlx::query("UPDATE change_sets SET claimed_at = ?1 WHERE id = 'cs-c'")
+        .bind((Utc::now() - chrono::Duration::hours(2)).to_rfc3339())
+        .execute(f.repo.pool())
+        .await
+        .unwrap();
+    let job = jobs
+        .enqueue(
+            &CommitJobPayload::for_set(&f.sets.get_change_set("cs-c").await.unwrap().unwrap())
+                .job(),
+        )
+        .await
+        .unwrap();
+    assert!(jobs.claim(&job.id, Utc::now()).await.unwrap());
+    assert_eq!(
+        rearm_for_retry(&f.sets, &jobs, "cs-c").await.unwrap(),
+        Err(RearmRefusal::CommitStillRunning {
+            job_id: job.id.clone()
+        })
+    );
+
+    // Once that job is over (swept or failed), the stuck set re-arms.
+    jobs.finish(&job.id, JobStatus::Failed, Some("worker died"))
+        .await
+        .unwrap();
+    let done = rearm_for_retry(&f.sets, &jobs, "cs-c")
+        .await
+        .unwrap()
+        .expect("interrupted, and no commit job running");
+    assert_eq!(done.items, 1);
+}
+
+#[tokio::test]
+async fn re_arming_with_nothing_to_retry_changes_nothing() {
+    let f = fixture().await;
+    let jobs: Arc<dyn JobRepository> = f.repo.clone();
+    device(&f, "a", AssetStatus::Active, None).await;
+    let (id, hash, count) = plan_status(&f, AssetStatus::Repair).await;
+    commit_change_set(&f.sets, &id, &hash, count, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rearm_for_retry(&f.sets, &jobs, &id).await.unwrap(),
+        Err(RearmRefusal::NothingToRetry)
+    );
+    assert_eq!(
+        rearm_for_retry(&f.sets, &jobs, "nope").await.unwrap(),
+        Err(RearmRefusal::NotFound)
+    );
+}
+
+/// The regression: the console's exclude marked an item by bare id, so a
+/// form naming an applied item of ANOTHER, committed set overwrote it to
+/// `skipped` — erasing the audit truth of a write that happened.
+#[tokio::test]
+async fn excluding_is_scoped_to_the_set_and_to_pending_items() {
+    let f = fixture().await;
+    device(&f, "a", AssetStatus::Active, None).await;
+    let (done_id, hash, count) = plan_status(&f, AssetStatus::Repair).await;
+    commit_change_set(&f.sets, &done_id, &hash, count, "admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let applied = items(&f, &done_id).await[0].id;
+
+    let (open_id, _, _) = plan_status(&f, AssetStatus::Storage).await;
+    let open_item = items(&f, &open_id).await[0].id;
+
+    assert!(
+        !f.sets.exclude_item(&open_id, applied).await.unwrap(),
+        "an item of another set"
+    );
+    assert!(
+        !f.sets.exclude_item(&done_id, applied).await.unwrap(),
+        "an applied item of a committed set"
+    );
+    assert_eq!(
+        items(&f, &done_id).await[0].status,
+        ChangeSetItemStatus::Applied
+    );
+
+    assert!(f.sets.exclude_item(&open_id, open_item).await.unwrap());
+    assert!(
+        !f.sets.exclude_item(&open_id, open_item).await.unwrap(),
+        "already struck out"
+    );
+    assert_eq!(
+        items(&f, &open_id).await[0].status,
+        ChangeSetItemStatus::Skipped
+    );
+}
+
+/// claim_for_commit stamps claimed_at, which the interrupted window runs from.
+#[tokio::test]
+async fn the_claim_stamps_when_the_commit_started() {
+    let f = fixture().await;
+    device(&f, "a", AssetStatus::Active, None).await;
+    let (id, hash, count) = plan_status(&f, AssetStatus::Repair).await;
+    assert!(f
+        .sets
+        .get_change_set(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .claimed_at
+        .is_none());
+    let before = Utc::now();
+    assert!(f
+        .sets
+        .claim_for_commit(&id, &hash, count)
+        .await
+        .unwrap()
+        .is_claimed());
+    let claimed = f
+        .sets
+        .get_change_set(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .claimed_at
+        .expect("stamped by the claim");
+    assert!(claimed >= before - chrono::Duration::seconds(1));
+}

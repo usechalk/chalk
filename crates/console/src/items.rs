@@ -316,7 +316,7 @@ pub async fn item_detail(
         id: item.id.clone(),
         name: item.name.clone(),
         kind: item.item_type.as_str(),
-        is_accessory: item.item_type == ItemType::Accessory,
+        is_accessory: item.item_type.is_returnable(),
         notes: item.notes.clone().unwrap_or_default(),
         total: item.quantity_total,
         issued: issued + consumed,
