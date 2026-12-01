@@ -324,6 +324,24 @@ pub trait SsoPartnerRepository: Send + Sync {
     async fn list_sso_partners(&self) -> Result<Vec<SsoPartner>>;
     async fn list_sso_partners_for_role(&self, role: &str) -> Result<Vec<SsoPartner>>;
     async fn delete_sso_partner(&self, id: &str) -> Result<bool>;
+
+    /// Turn a partner on or off, writing only `enabled` and `updated_at`.
+    /// Returns whether the partner exists.
+    ///
+    /// The console's toggle used to read the whole row and write it all
+    /// back, so a toggle racing an edit lost one of them: the edit's new
+    /// redirect URIs reverted, or the toggle silently undone. SQLite and
+    /// Postgres write the one column; this default (for test doubles) is the
+    /// read-modify-write it replaces.
+    async fn set_sso_partner_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let Some(mut partner) = self.get_sso_partner(id).await? else {
+            return Ok(false);
+        };
+        partner.enabled = enabled;
+        partner.updated_at = Utc::now();
+        self.upsert_sso_partner(&partner).await?;
+        Ok(true)
+    }
 }
 
 #[async_trait]

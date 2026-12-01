@@ -2564,6 +2564,17 @@ impl SsoPartnerRepository for PostgresRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn set_sso_partner_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE sso_partners SET enabled = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(enabled)
+                .bind(Utc::now())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 // -- OidcCodeRepository --
