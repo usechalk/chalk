@@ -13,29 +13,22 @@ env:
   # Drop this once every action below has bumped to a Node-24 default
   # release.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Incremental compilation only pays off when the same target dir is rebuilt
+  # after a small edit. A CI runner starts fresh every time, so incremental
+  # just writes ~GBs of dep-graph state nobody reads and slows the build.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  check:
-    name: Check, Lint, Test & Build
+  # The Rust work is split into parallel jobs (lint, test, release build,
+  # formal) instead of one serial job: CI wall time is now the slowest job,
+  # not the sum of all of them. There is no disk-freeing step any more: dev
+  # builds carry line tables only (Cargo.toml [profile.dev]), which roughly
+  # halved target/, and each job builds one profile.
+  lint:
+    name: Lint & Clippy
     runs-on: ubuntu-latest
 
     steps:
-      # ubuntu-latest ships with ~14 GB free; Wave B grew our cache (target
-      # debug+release across 10 crates, several large transitive deps) past
-      # what fits during restore, surfacing as "No space left on device"
-      # while the cache action wrote its diagnostics. Drop the preinstalled
-      # Android/.NET/Haskell stuff we don't use to claw back ~25 GB.
-      - name: Free runner disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: false
-          docker-images: true
-          swap-storage: false
-
       - uses: actions/checkout@v7
 
       # No toolchain version here on purpose. rust-toolchain.toml is the single
@@ -46,19 +39,12 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
-      # Cache the cargo registry/git only — `target/` had grown to multiple
-      # GB and restoring it ate the disk we just freed. Cold target builds
-      # cost ~1-2 minutes with the registry warm, which is the right
-      # trade-off.
-      - name: Cache cargo registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
+      # Caches compiled DEPENDENCIES (plus the registry), keyed on Cargo.lock,
+      # the toolchain and the job, and prunes workspace crates before saving.
+      # That is what the old whole-`target/` cache got wrong: it cached our own
+      # crates too, with full debuginfo, until restoring it filled the disk.
+      # Dependencies change rarely, so most runs compile only our crates.
+      - uses: Swatinem/rust-cache@v2
 
       # Fails if a retired product claim reappears on a published surface.
       # Runs before the Rust steps because it takes ~1s and a messaging
@@ -113,6 +99,28 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # No toolchain version here on purpose. rust-toolchain.toml is the single
+      # source of truth and rustup (preinstalled on the runner) honors it, so
+      # CI and every developer machine run byte-identical clippy and rustfmt.
+      # Naming `stable` here instead is what let CI drift ahead of local and
+      # fail on lints that did not exist locally.
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # Caches compiled DEPENDENCIES (plus the registry), keyed on Cargo.lock,
+      # the toolchain and the job, and prunes workspace crates before saving.
+      # That is what the old whole-`target/` cache got wrong: it cached our own
+      # crates too, with full debuginfo, until restoring it filled the disk.
+      # Dependencies change rarely, so most runs compile only our crates.
+      - uses: Swatinem/rust-cache@v2
+
       - name: Run tests
         run: cargo test --all
 
@@ -133,6 +141,28 @@ jobs:
       # broken test suite and is really a broken command.
       - name: Run Postgres-backed tests
         run: cargo test --all --lib --tests -- --ignored
+
+  release:
+    name: Release build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # No toolchain version here on purpose. rust-toolchain.toml is the single
+      # source of truth and rustup (preinstalled on the runner) honors it, so
+      # CI and every developer machine run byte-identical clippy and rustfmt.
+      # Naming `stable` here instead is what let CI drift ahead of local and
+      # fail on lints that did not exist locally.
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      # Caches compiled DEPENDENCIES (plus the registry), keyed on Cargo.lock,
+      # the toolchain and the job, and prunes workspace crates before saving.
+      # That is what the old whole-`target/` cache got wrong: it cached our own
+      # crates too, with full debuginfo, until restoring it filled the disk.
+      # Dependencies change rarely, so most runs compile only our crates.
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build release
         run: cargo build --release
