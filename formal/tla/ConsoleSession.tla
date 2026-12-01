@@ -35,7 +35,7 @@
 \* @covers crates/core/src/totp.rs
 \* @covers crates/core/src/cookies.rs
 \* @covers crates/core/src/models/audit.rs
-EXTENDS Naturals, FiniteSets
+EXTENDS Integers, FiniteSets
 
 \* ---- Conformance definitions: literal, and read by the Rust test --------
 TotpStates == {"off", "pending", "on"}
@@ -236,7 +236,8 @@ RedeemMagic(b) ==
 Request(b) ==
     /\ br[b].pc = "signed_in"
     /\ IF status = "active" \/ br[b].via = "magic"
-       THEN UNCHANGED <<br, servedDisabled>>
+       THEN /\ servedDisabled' = (servedDisabled \/ (status = "disabled" /\ br[b].via # "magic"))
+            /\ UNCHANGED br
        ELSE /\ br' = [br EXCEPT ![b] = Fresh]
             /\ UNCHANGED servedDisabled
     /\ UNCHANGED <<now, status, totp, lastStep, recovery, challenge, magic,

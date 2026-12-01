@@ -1,11 +1,31 @@
 //! Shared helper functions used across SSO compatibility modules.
 //!
 //! These helpers are used by the OIDC, Clever-compat, ClassLink-compat,
-//! portal, and routes modules. Centralised here to avoid duplication.
+//! portal, and routes modules. Centralised here to avoid duplication: the
+//! authorization-code grant runs three ways (OIDC, Clever, ClassLink) and
+//! every one of them must mint, redeem, and honour codes and tokens by the
+//! same rules (formal/tla/OidcAuthorizationCode.tla).
 
 use axum::http::{header, HeaderMap};
 use base64::Engine;
+use chalk_core::db::repository::ChalkRepository;
+use chalk_core::error::Result;
+use chalk_core::models::access_token::AccessToken;
+use chalk_core::models::common::{RoleType, Status};
+use chalk_core::models::sso::{OidcAuthorizationCode, SsoPartner, SsoProtocol};
+use chalk_core::models::user::User;
+use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
+
+/// The portal session cookie, read by every endpoint that acts for a
+/// signed-in person.
+pub const PORTAL_COOKIE: &str = "chalk_portal";
+/// The only `grant_type` any of the token endpoints accepts.
+pub const GRANT_TYPE_AUTHORIZATION_CODE: &str = "authorization_code";
+/// How long an authorization code may wait to be redeemed.
+pub const CODE_TTL_MINUTES: i64 = 10;
+/// How long an access token (and the id_token issued with it) lives.
+pub const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 
 /// Extract a named cookie value from request headers.
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -62,6 +82,361 @@ pub fn extract_client_credentials(
         }
         _ => None,
     }
+}
+
+/// `uri` with `params` appended as a query string. A registered redirect URI
+/// may carry a query of its own (RFC 6749 §3.1.2 says it must be kept), so
+/// the separator is `&` when one is already there; the old `{uri}?code=`
+/// produced `?a=b?code=...` for such clients. Empty values are skipped, so an
+/// absent `state` is simply not sent.
+pub fn append_query(uri: &str, params: &[(&str, &str)]) -> String {
+    let mut out = uri.to_string();
+    let mut sep = if uri.contains('?') { '&' } else { '?' };
+    for (k, v) in params.iter().filter(|(_, v)| !v.is_empty()) {
+        out.push(sep);
+        out.push_str(&urlencoding::encode(k));
+        out.push('=');
+        out.push_str(&urlencoding::encode(v));
+        sep = '&';
+    }
+    out
+}
+
+/// The enabled partner of `protocol` registered with `client_id`.
+pub fn find_client<'a>(
+    partners: &'a [SsoPartner],
+    protocol: SsoProtocol,
+    client_id: &str,
+) -> Option<&'a SsoPartner> {
+    partners.iter().find(|p| {
+        p.protocol == protocol && p.enabled && p.oidc_client_id.as_deref() == Some(client_id)
+    })
+}
+
+/// Whether `secret` is the partner's client secret, compared in constant time
+/// so a token endpoint does not leak how much of a guess was right. A partner
+/// with no secret configured authenticates nobody.
+pub fn client_secret_matches(partner: &SsoPartner, secret: &str) -> bool {
+    let Some(expected) = partner.oidc_client_secret.as_deref() else {
+        return false;
+    };
+    if expected.len() != secret.len() {
+        return false;
+    }
+    expected
+        .bytes()
+        .zip(secret.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+// -- Who may sign in, and to what ------------------------------------------
+
+/// Whether an account may sign in at all: active in the roster and not
+/// disabled. A student who has left keeps their roster row (marked
+/// `tobedeleted` or disabled) and must lose IdP access with it.
+pub fn is_login_eligible(user: &User) -> bool {
+    user.status == Status::Active && user.enabled_user
+}
+
+/// The role name partner role lists are written in (the serde form).
+pub fn role_name(role: &RoleType) -> String {
+    format!("{role:?}").to_lowercase()
+}
+
+/// The classes, orgs (schools) and grades a partner's audience is matched
+/// against. Classes come from the user's active enrollments; orgs from the
+/// user record plus the schools of those enrollments.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudienceContext {
+    pub classes: Vec<String>,
+    pub orgs: Vec<String>,
+    pub grades: Vec<String>,
+}
+
+/// Compute a user's [`AudienceContext`].
+pub async fn audience_context(repo: &dyn ChalkRepository, user: &User) -> AudienceContext {
+    let mut orgs = user.orgs.clone();
+    let mut classes = Vec::new();
+    if let Ok(enrollments) = repo.list_enrollments_for_user(&user.sourced_id).await {
+        for e in enrollments {
+            if e.status == Status::Active {
+                classes.push(e.class);
+                if !orgs.contains(&e.school) {
+                    orgs.push(e.school);
+                }
+            }
+        }
+    }
+    AudienceContext {
+        classes,
+        orgs,
+        grades: user.grades.clone(),
+    }
+}
+
+/// Whether `user` may be signed in to `partner` right now: an eligible
+/// account, an allowed role, and within the partner's audience. The one
+/// check every path that hands a partner an identity makes.
+pub async fn user_may_use_partner(
+    repo: &dyn ChalkRepository,
+    user: &User,
+    partner: &SsoPartner,
+) -> bool {
+    if !is_login_eligible(user) {
+        return false;
+    }
+    let ctx = audience_context(repo, user).await;
+    partner.admits(&role_name(&user.role), &ctx.classes, &ctx.orgs, &ctx.grades)
+}
+
+/// The person a request's portal session belongs to: a live, unexpired
+/// session whose account is still eligible. `None` sends them to log in.
+pub async fn portal_session_user(
+    repo: &dyn ChalkRepository,
+    headers: &HeaderMap,
+    now: DateTime<Utc>,
+) -> Result<Option<User>> {
+    let Some(session_id) = extract_cookie(headers, PORTAL_COOKIE) else {
+        return Ok(None);
+    };
+    let Some(session) = repo.get_portal_session(&session_id).await? else {
+        return Ok(None);
+    };
+    if session.expires_at <= now {
+        return Ok(None);
+    }
+    Ok(repo
+        .get_user(&session.user_sourced_id)
+        .await?
+        .filter(is_login_eligible))
+}
+
+/// What an authorize endpoint should do once the client and redirect_uri
+/// have been validated.
+#[derive(Debug)]
+pub enum AuthorizeDecision {
+    /// No live session: send the browser to log in and come back.
+    Login,
+    /// Signed in, but the partner does not admit this user: bounce back to
+    /// the client with `error=access_denied` and no code.
+    Denied,
+    /// Signed in and admitted.
+    Granted(User),
+}
+
+/// Decide an authorize request for `partner`.
+pub async fn authorize_decision(
+    repo: &dyn ChalkRepository,
+    headers: &HeaderMap,
+    partner: &SsoPartner,
+    now: DateTime<Utc>,
+) -> Result<AuthorizeDecision> {
+    let Some(user) = portal_session_user(repo, headers, now).await? else {
+        return Ok(AuthorizeDecision::Login);
+    };
+    if user_may_use_partner(repo, &user, partner).await {
+        Ok(AuthorizeDecision::Granted(user))
+    } else {
+        Ok(AuthorizeDecision::Denied)
+    }
+}
+
+// -- Authorization codes ------------------------------------------------------
+
+/// Store a fresh authorization code and return the URL that hands it to the
+/// client.
+#[allow(clippy::too_many_arguments)]
+pub async fn mint_authorization_code(
+    repo: &dyn ChalkRepository,
+    code: String,
+    client_id: &str,
+    user_sourced_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    nonce: Option<String>,
+    oauth_state: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let row = OidcAuthorizationCode {
+        code: code.clone(),
+        client_id: client_id.to_string(),
+        user_sourced_id: user_sourced_id.to_string(),
+        redirect_uri: redirect_uri.to_string(),
+        scope: scope.to_string(),
+        nonce: nonce.filter(|n| !n.is_empty()),
+        created_at: now,
+        expires_at: now + Duration::minutes(CODE_TTL_MINUTES),
+    };
+    repo.create_oidc_code(&row).await?;
+    Ok(append_query(
+        redirect_uri,
+        &[("code", &code), ("state", oauth_state.unwrap_or(""))],
+    ))
+}
+
+/// Why a token endpoint refused an authorization code presented by an
+/// authenticated client. All of them answer `invalid_grant`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedeemRejection {
+    /// Unknown, or already redeemed (possibly by a request racing this one).
+    NotFound,
+    Expired,
+    ClientMismatch,
+    RedirectMismatch,
+}
+
+impl RedeemRejection {
+    pub const ALL: [RedeemRejection; 4] = [
+        RedeemRejection::NotFound,
+        RedeemRejection::Expired,
+        RedeemRejection::ClientMismatch,
+        RedeemRejection::RedirectMismatch,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RedeemRejection::NotFound => "not_found",
+            RedeemRejection::Expired => "expired",
+            RedeemRejection::ClientMismatch => "client_mismatch",
+            RedeemRejection::RedirectMismatch => "redirect_mismatch",
+        }
+    }
+
+    /// The `error_description` sent with `invalid_grant`.
+    pub fn description(&self) -> &'static str {
+        match self {
+            RedeemRejection::NotFound => "authorization code not found",
+            RedeemRejection::Expired => "authorization code expired",
+            RedeemRejection::ClientMismatch => "client_id mismatch",
+            RedeemRejection::RedirectMismatch => "redirect_uri mismatch",
+        }
+    }
+}
+
+/// The checks a consumed code must still pass: unexpired, minted for this
+/// client, and presented with the exact redirect_uri it was minted for. A row
+/// with no redirect_uri was never an authorization code (the access tokens
+/// once shared this table) and is refused.
+pub fn check_redemption(
+    row: &OidcAuthorizationCode,
+    client_id: &str,
+    redirect_uri: &str,
+    now: DateTime<Utc>,
+) -> std::result::Result<(), RedeemRejection> {
+    if row.expires_at <= now {
+        return Err(RedeemRejection::Expired);
+    }
+    if row.client_id != client_id {
+        return Err(RedeemRejection::ClientMismatch);
+    }
+    if row.redirect_uri.is_empty() || row.redirect_uri != redirect_uri {
+        return Err(RedeemRejection::RedirectMismatch);
+    }
+    Ok(())
+}
+
+/// Redeem an authorization code exactly once.
+///
+/// The row is deleted before anything else, and only the request whose
+/// DELETE actually removed it may continue. The OIDC endpoint used to ignore
+/// that result, and Clever/ClassLink checked the row before deleting it, so
+/// two requests racing on one code (a client retry, or a replay by anyone who
+/// saw it in a URL) both read the row, both deleted it, and both got tokens.
+pub async fn redeem_authorization_code(
+    repo: &dyn ChalkRepository,
+    code: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<OidcAuthorizationCode, RedeemRejection>> {
+    let Some(row) = repo.get_oidc_code(code).await? else {
+        return Ok(Err(RedeemRejection::NotFound));
+    };
+    if !repo.delete_oidc_code(code).await? {
+        return Ok(Err(RedeemRejection::NotFound));
+    }
+    Ok(check_redemption(&row, client_id, redirect_uri, now).map(|()| row))
+}
+
+// -- Access tokens --------------------------------------------------------------
+
+/// Issue and store an access token for a redeemed code.
+pub async fn issue_access_token(
+    repo: &dyn ChalkRepository,
+    client_id: &str,
+    user_sourced_id: &str,
+    scope: &str,
+    now: DateTime<Utc>,
+) -> Result<AccessToken> {
+    let token = AccessToken::issue(
+        generate_random_hex(64),
+        client_id,
+        user_sourced_id,
+        scope,
+        now,
+        ACCESS_TOKEN_TTL_SECS,
+    );
+    repo.create_access_token(&token).await?;
+    Ok(token)
+}
+
+/// The bearer token in an `Authorization: Bearer ...` header.
+pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// Why a protocol API refused a bearer token. All answer 401.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerRejection {
+    Missing,
+    /// Unknown, or issued to a client this API does not serve.
+    Invalid,
+    /// Expired or revoked.
+    Expired,
+}
+
+impl BearerRejection {
+    pub fn description(&self) -> &'static str {
+        match self {
+            BearerRejection::Missing => "Bearer token required",
+            BearerRejection::Invalid => "invalid access token",
+            BearerRejection::Expired => "access token expired",
+        }
+    }
+}
+
+/// Resolve the request's bearer token for an API that serves the clients for
+/// which `serves_client` holds (an enabled partner of that API's protocol).
+///
+/// Authorization codes live in their own table and are never bearer tokens;
+/// and a token issued to an OIDC client is not a Clever API credential, nor
+/// one issued to a partner that has since been disabled.
+pub async fn resolve_bearer(
+    repo: &dyn ChalkRepository,
+    headers: &HeaderMap,
+    now: DateTime<Utc>,
+    serves_client: impl Fn(&str) -> bool,
+) -> Result<std::result::Result<AccessToken, BearerRejection>> {
+    let Some(bearer) = bearer_token(headers) else {
+        return Ok(Err(BearerRejection::Missing));
+    };
+    let Some(token) = repo.get_access_token(bearer).await? else {
+        return Ok(Err(BearerRejection::Invalid));
+    };
+    if !serves_client(&token.client_id) {
+        return Ok(Err(BearerRejection::Invalid));
+    }
+    if !token.is_usable_at(now) {
+        return Ok(Err(BearerRejection::Expired));
+    }
+    Ok(Ok(token))
 }
 
 #[cfg(test)]

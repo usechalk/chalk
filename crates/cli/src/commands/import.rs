@@ -1,15 +1,63 @@
 use std::path::Path;
 use std::time::Instant;
 
+use anyhow::bail;
 use chalk_core::config::ChalkConfig;
+use chalk_core::connectors::SyncPayload;
+use chalk_core::db::repository::ChalkRepository;
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
+use chalk_core::models::sync::{SyncRun, SyncStatus};
 use chalk_core::oneroster_csv::read_oneroster_csv;
 use chalk_core::sync::{PasswordGenConfig, SyncEngine};
 use chalk_idp::auth::hash_password;
 use tracing::{error, info};
 
 use super::common;
+
+/// The sync-run statuses a roster import may report as success.
+pub const SUCCESS_STATUSES: [SyncStatus; 1] = [SyncStatus::Completed];
+
+/// Turn a finished sync run into the command's outcome.
+///
+/// `SyncEngine` records a failed persist as a failed sync run and returns it
+/// as `Ok`, so checking only the `Result` printed "Import completed" and
+/// exited 0 after, say, a foreign-key failure half way through the users.
+pub fn require_completed(run: SyncRun) -> anyhow::Result<SyncRun> {
+    if SUCCESS_STATUSES.contains(&run.status) {
+        return Ok(run);
+    }
+    bail!(
+        "{} import did not complete (status {:?}): {}",
+        run.provider,
+        run.status,
+        run.error_message.as_deref().unwrap_or("no error recorded")
+    )
+}
+
+/// Persist a parsed roster and insist the run completed.
+pub async fn persist_completed<R: ChalkRepository>(
+    engine: &SyncEngine<R>,
+    provider: &str,
+    payload: &SyncPayload,
+    password_config: Option<&PasswordGenConfig>,
+) -> anyhow::Result<SyncRun> {
+    let run = engine
+        .persist_payload_with_passwords(provider, payload, password_config)
+        .await?;
+    require_completed(run)
+}
+
+/// Print a completed run's counts.
+pub fn print_run(label: &str, run: &SyncRun, elapsed: std::time::Duration) {
+    println!("\n{label} completed in {:.1}s", elapsed.as_secs_f64());
+    println!("  Provider:    {}", run.provider);
+    println!("  Orgs:        {}", run.orgs_synced);
+    println!("  Users:       {}", run.users_synced);
+    println!("  Courses:     {}", run.courses_synced);
+    println!("  Classes:     {}", run.classes_synced);
+    println!("  Enrollments: {}", run.enrollments_synced);
+}
 
 /// Run the `import` command: read OneRoster CSV files and persist to the database.
 pub async fn run(config_path: &str, csv_dir: &str, dry_run: bool) -> anyhow::Result<()> {
@@ -69,26 +117,91 @@ pub async fn run(config_path: &str, csv_dir: &str, dry_run: bool) -> anyhow::Res
             hash_fn: Box::new(|password: &str| hash_password(password)),
         });
 
-    match engine
-        .persist_payload_with_passwords("csv-import", &payload, pw_config.as_ref())
-        .await
-    {
-        Ok(sync_run) => {
-            let duration = persist_start.elapsed();
-            println!("\nImport completed in {:.1}s", duration.as_secs_f64());
-            println!("  Provider:    {}", sync_run.provider);
-            println!("  Orgs:        {}", sync_run.orgs_synced);
-            println!("  Users:       {}", sync_run.users_synced);
-            println!("  Courses:     {}", sync_run.courses_synced);
-            println!("  Classes:     {}", sync_run.classes_synced);
-            println!("  Enrollments: {}", sync_run.enrollments_synced);
-        }
+    match persist_completed(&engine, "csv-import", &payload, pw_config.as_ref()).await {
+        Ok(sync_run) => print_run("Import", &sync_run, persist_start.elapsed()),
         Err(e) => {
             error!("Import failed: {e}");
             println!("Import failed: {e}");
-            return Err(e.into());
+            return Err(e);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chalk_core::db::sqlite::SqliteRepository;
+    use chalk_core::models::common::{EnrollmentRole, Status};
+    use chalk_core::models::enrollment::Enrollment;
+    use chrono::Utc;
+
+    async fn engine() -> SyncEngine<SqliteRepository> {
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        SyncEngine::new(SqliteRepository::new(
+            common::unwrap_sqlite_pool(pool).unwrap(),
+        ))
+    }
+
+    fn run_with(status: SyncStatus) -> SyncRun {
+        SyncRun {
+            id: 1,
+            provider: "csv-import".into(),
+            status,
+            started_at: Utc::now(),
+            completed_at: None,
+            error_message: Some("FOREIGN KEY constraint failed".into()),
+            users_synced: 0,
+            orgs_synced: 0,
+            courses_synced: 0,
+            classes_synced: 0,
+            enrollments_synced: 0,
+        }
+    }
+
+    /// Regression: a failed persist (recorded as a failed sync run, returned
+    /// as `Ok`) was reported as "Import completed" with exit status 0.
+    #[tokio::test]
+    async fn a_failed_persist_is_an_error_not_a_success() {
+        let engine = engine().await;
+        let payload = SyncPayload {
+            enrollments: vec![Enrollment {
+                sourced_id: "e1".into(),
+                status: Status::Active,
+                date_last_modified: Utc::now(),
+                metadata: None,
+                user: "nobody".into(),
+                class: "nothing".into(),
+                school: "nowhere".into(),
+                role: EnrollmentRole::Student,
+                primary: None,
+                begin_date: None,
+                end_date: None,
+            }],
+            ..Default::default()
+        };
+        let err = persist_completed(&engine, "csv-import", &payload, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not complete"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_clean_persist_succeeds() {
+        let engine = engine().await;
+        let run = persist_completed(&engine, "csv-import", &SyncPayload::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(run.status, SyncStatus::Completed);
+    }
+
+    #[test]
+    fn only_completed_runs_succeed() {
+        for status in [SyncStatus::Pending, SyncStatus::Running, SyncStatus::Failed] {
+            let err = require_completed(run_with(status)).unwrap_err();
+            assert!(err.to_string().contains("FOREIGN KEY"), "{err}");
+        }
+        assert!(require_completed(run_with(SyncStatus::Completed)).is_ok());
+    }
 }

@@ -1808,8 +1808,20 @@ pub trait ChangeSetRepository: Send + Sync {
     async fn finish_commit(&self, id: &str) -> Result<()>;
 
     /// Move `planned` -> `discarded`. Returns `false` if the set was not
-    /// `planned` — a set already committing or committed is never discardable.
+    /// `planned` — a set already committing or committed is never discardable
+    /// — or if a commit ever claimed it (`claimed_at` set): a re-armed set is
+    /// `planned` again, but part of it may already have landed.
     async fn discard_change_set(&self, id: &str) -> Result<bool>;
+
+    /// Strike one item out of a plan: `pending` -> `skipped`, in one
+    /// conditional `UPDATE` that also requires the item to belong to
+    /// `change_set_id` and that set to still be `planned`. Returns `false`
+    /// when any of that does not hold, and changes nothing.
+    ///
+    /// The item id arrives from a browser form. Without the set scoping, a
+    /// stale or crafted form could strike out (and so overwrite the audit
+    /// truth of) an applied item of a *different*, already-committed set.
+    async fn exclude_item(&self, change_set_id: &str, item_id: i64) -> Result<bool>;
 
     /// Re-arm items in `('pending','failed','indeterminate')` back to
     /// `pending` and move the set back to `planned`, so a new commit job can

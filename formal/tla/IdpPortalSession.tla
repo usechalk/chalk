@@ -124,15 +124,15 @@ Begin(b, m, right) ==
 
 (* The credential check completes. Valid means the secret matched (and for *)
 (* a badge, that it is still active). A valid login for an inactive or     *)
-(* disabled account creates no session. Any valid login gives its          *)
-(* reservation back; an invalid one keeps it, which is what the lockout    *)
-(* counts. A new session replaces the browser's cookie.                    *)
+(* disabled account is refused and creates no session. A login that        *)
+(* succeeds gives its reservation back; any other keeps it, which is what  *)
+(* the lockout counts. A new session replaces the browser's cookie.        *)
 Finish(b) ==
     /\ pc[b] = "verifying"
     /\ LET a == att[b]
            valid == a.right /\ (a.method = "qr_badge" => badge = "active")
-       IN /\ count' = IF valid THEN count - 1 ELSE count
-          /\ failedNow' = IF valid THEN failedNow ELSE failedNow + 1
+       IN /\ count' = IF valid /\ active THEN count - 1 ELSE count
+          /\ failedNow' = IF valid /\ active THEN failedNow ELSE failedNow + 1
           /\ IF valid /\ active
              THEN /\ jar' = [jar EXCEPT ![b] = "live"]
                   /\ madeOk' = [madeOk EXCEPT ![b] = MethodEnabled(a.method) /\ active]

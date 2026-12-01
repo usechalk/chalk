@@ -7140,7 +7140,7 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
 // -- change sets (migration 022) --
 
 const CHANGE_SET_COLUMNS: &str = "id, kind, status, created_by, plan_hash, expected_item_count, \
-     summary, created_at, committed_at";
+     summary, created_at, committed_at, claimed_at";
 
 const CHANGE_SET_ITEM_COLUMNS: &str = "id, change_set_id, asset_id, target_ref, google_device_id, \
      op, field, old_value, new_value, remote_target, status, error, applied_at";
@@ -7157,6 +7157,9 @@ fn change_set_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<ChangeSet> {
         created_at: parse_datetime(&r.get::<String, _>("created_at")),
         committed_at: r
             .get::<Option<String>, _>("committed_at")
+            .map(|s| parse_datetime(&s)),
+        claimed_at: r
+            .get::<Option<String>, _>("claimed_at")
             .map(|s| parse_datetime(&s)),
     })
 }
@@ -7187,7 +7190,7 @@ impl ChangeSetRepository for SqliteRepository {
         let mut tx = self.pool.begin().await?;
 
         let sql = format!(
-            "INSERT INTO change_sets ({CHANGE_SET_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+            "INSERT INTO change_sets ({CHANGE_SET_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
         );
         super::dyn_query(&sql)
             .bind(&set.id)
@@ -7199,6 +7202,7 @@ impl ChangeSetRepository for SqliteRepository {
             .bind(set.summary.to_string())
             .bind(datetime_to_str(&set.created_at))
             .bind(set.committed_at.as_ref().map(datetime_to_str))
+            .bind(set.claimed_at.as_ref().map(datetime_to_str))
             .execute(&mut *tx)
             .await?;
 
@@ -7360,10 +7364,13 @@ impl ChangeSetRepository for SqliteRepository {
             });
         }
 
+        // claimed_at is what the interrupted-commit window runs from.
         let result = sqlx::query(
-            "UPDATE change_sets SET status = 'committing' WHERE id = ?1 AND status = 'planned'",
+            "UPDATE change_sets SET status = 'committing', claimed_at = ?2 \
+             WHERE id = ?1 AND status = 'planned'",
         )
         .bind(id)
+        .bind(datetime_to_str(&Utc::now()))
         .execute(&mut *tx)
         .await?;
 
@@ -7541,8 +7548,11 @@ impl ChangeSetRepository for SqliteRepository {
 
     async fn discard_change_set(&self, id: &str) -> Result<bool> {
         let op = "discard_change_set";
+        // `claimed_at IS NULL`: a re-armed set is `planned` again, but part of
+        // it may already have landed, so "discarded — nothing was changed"
+        // would be false. Only a set no commit ever claimed is discardable.
         let sql = format!(
-            "UPDATE change_sets SET status = ?1 WHERE id = ?2 AND {}",
+            "UPDATE change_sets SET status = ?1 WHERE id = ?2 AND claimed_at IS NULL AND {}",
             change_set_move_guard(op, "?3")
         );
         let result = super::dyn_query(&sql)
@@ -7550,6 +7560,21 @@ impl ChangeSetRepository for SqliteRepository {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn exclude_item(&self, change_set_id: &str, item_id: i64) -> Result<bool> {
+        // One statement: the scoping, the pending check and the planned
+        // check cannot be split by a concurrent claim.
+        let result = sqlx::query(
+            "UPDATE change_set_items SET status = 'skipped', error = NULL, applied_at = NULL \
+             WHERE id = ?1 AND change_set_id = ?2 AND status = 'pending' \
+             AND EXISTS (SELECT 1 FROM change_sets WHERE id = ?2 AND status = 'planned')",
+        )
+        .bind(item_id)
+        .bind(change_set_id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 

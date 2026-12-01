@@ -350,6 +350,11 @@ class SchemaTests(unittest.TestCase):
         self.assertIn("needs at least 1 item", errs)
         self.assertIn("at least 20 characters", errs)
 
+    def test_const_is_type_strict(self):
+        arch = copy.deepcopy(BASE_ARCH)
+        arch["version"] = True  # Python says True == 1; JSON Schema does not
+        self.assertIn("must be 1", "\n".join(lint.validate_schema(arch, self.schema)))
+
     def test_unsupported_schema_keyword_is_loud(self):
         self.assertIn("unsupported keyword", lint.validate_schema({}, {"if": {}})[0])
 

@@ -4538,7 +4538,7 @@ fn device_run_from_row(r: &PgRow) -> Result<DeviceSyncRun> {
 
 const CHANGE_SET_COLUMNS: &str =
     "id, kind, status, created_by, plan_hash, expected_item_count, summary, created_at, \
-     committed_at";
+     committed_at, claimed_at";
 
 fn change_set_from_row(r: &PgRow) -> Result<ChangeSet> {
     let summary: String = r.get("summary");
@@ -4553,6 +4553,7 @@ fn change_set_from_row(r: &PgRow) -> Result<ChangeSet> {
             .map_err(|e| ChalkError::Serialization(format!("change_sets.summary: {e}")))?,
         created_at: r.get("created_at"),
         committed_at: r.get("committed_at"),
+        claimed_at: r.get("claimed_at"),
     })
 }
 
@@ -5680,8 +5681,8 @@ impl ChangeSetRepository for PostgresRepository {
 
         sqlx::query(
             "INSERT INTO change_sets (id, kind, status, created_by, plan_hash, \
-             expected_item_count, summary, created_at, committed_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             expected_item_count, summary, created_at, committed_at, claimed_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&set.id)
         .bind(set.kind.as_str())
@@ -5692,6 +5693,7 @@ impl ChangeSetRepository for PostgresRepository {
         .bind(summary)
         .bind(set.created_at)
         .bind(set.committed_at)
+        .bind(set.claimed_at)
         .execute(&mut *tx)
         .await?;
 
@@ -5876,10 +5878,13 @@ impl ChangeSetRepository for PostgresRepository {
             });
         }
 
+        // claimed_at is what the interrupted-commit window runs from.
         let result = sqlx::query(
-            "UPDATE change_sets SET status = 'committing' WHERE id = $1 AND status = 'planned'",
+            "UPDATE change_sets SET status = 'committing', claimed_at = $2 \
+             WHERE id = $1 AND status = 'planned'",
         )
         .bind(id)
+        .bind(Utc::now())
         .execute(&mut *tx)
         .await?;
 
@@ -6075,8 +6080,10 @@ impl ChangeSetRepository for PostgresRepository {
 
     async fn discard_change_set(&self, id: &str) -> Result<bool> {
         let op = "discard_change_set";
+        // Only a set no commit ever claimed: a re-armed set is planned again
+        // but may have partly landed (see the SQLite driver).
         let sql = format!(
-            "UPDATE change_sets SET status = $1 WHERE id = $2 AND {}",
+            "UPDATE change_sets SET status = $1 WHERE id = $2 AND claimed_at IS NULL AND {}",
             change_set_move_guard(op, "$3")
         );
         let result = super::dyn_query(&sql)
@@ -6084,6 +6091,23 @@ impl ChangeSetRepository for PostgresRepository {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn exclude_item(&self, change_set_id: &str, item_id: i64) -> Result<bool> {
+        // FOR SHARE on the set row: a concurrent claim (which updates that
+        // row) waits for this statement, so an item is never struck out of a
+        // set that has already started committing.
+        let result = sqlx::query(
+            "UPDATE change_set_items SET status = 'skipped', error = NULL, applied_at = NULL \
+             WHERE id = $1 AND change_set_id = $2 AND status = 'pending' \
+             AND EXISTS (SELECT 1 FROM change_sets WHERE id = $2 AND status = 'planned' \
+             FOR SHARE)",
+        )
+        .bind(item_id)
+        .bind(change_set_id)
+        .execute(&self.pool)
+        .await?;
         Ok(result.rows_affected() == 1)
     }
 

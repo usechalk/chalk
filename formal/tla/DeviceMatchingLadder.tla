@@ -15,20 +15,23 @@
 (* A sync run reads the whole fleet once (its snapshot) and then walks it *)
 (* for minutes. For each device it plans an assignment from the snapshot  *)
 (* and the ladder's verdict, and writes it with its audit event in ONE    *)
-(* transaction guarded on the row's CURRENT match_state being automatic   *)
-(* (apply_patch_if_match_state). The queue's actions are guarded the same *)
-(* way: resolve only over an undecided row, ignore only over an unmatched *)
-(* one.                                                                    *)
+(* transaction guarded on the row still being exactly what the snapshot   *)
+(* saw (apply_patch_guarded with an AssetGuard on match_state and         *)
+(* assignee). The queue's actions are guarded too: resolve only over an   *)
+(* undecided row, ignore only over an unmatched one.                      *)
 (*                                                                         *)
 (* TLC found, against the code as it was: a run's unguarded write from its *)
 (* stale snapshot overwrote a human's resolve or ignore made mid-run      *)
 (* (HumanDecisionIsFinal); an ignore from a stale page turned a device a  *)
 (* sync had just matched into "shared" with an owner, under an audit row  *)
 (* claiming it had been unmatched (OwnerMatchesState, IgnoreEventsTell-   *)
-(* TheTruth); a second tab's resolve silently replaced the first's; and   *)
-(* two engines whose snapshots disagreed left a row `unmatched` with an   *)
-(* owner, because a plan wrote only the fields that differed from its     *)
-(* snapshot. plan_assignment now writes both fields whenever it writes.   *)
+(* TheTruth); and a second tab's resolve silently replaced the first's.   *)
+(* A guard on match_state alone was not enough either: two runs whose     *)
+(* snapshots disagreed left a row `unmatched` with an owner (the patch    *)
+(* carries only fields that differ from the snapshot), and writing both   *)
+(* fields instead still wrote "assigned" history rows for assignments     *)
+(* another run had already made (NoAuditWithoutAChange). Guarding on the  *)
+(* assignee too is what makes the snapshot and the row the same thing.    *)
 (*                                                                         *)
 (* Abstractions: a device's evidence is, per rule, the set of LIVE roster *)
 (* users its address resolves to (an address two users share resolves to *)
@@ -115,12 +118,23 @@ Emit(d, e) ==
     /\ evTick' = [evTick EXCEPT ![d] = 1 - @]
 
 \* ---- plan_assignment ----------------------------------------------------
-\* Returns the planned row, or None for "write nothing". A human-owned
-\* snapshot plans nothing; otherwise the plan is the verdict's row, and it
-\* is written (both fields) only when it differs from the snapshot.
+\* The row the verdict asks for. A human-owned snapshot plans nothing (see
+\* `writes` below); otherwise the plan is written only when it differs from
+\* the snapshot.
 PlannedRow(snap, v) ==
     IF v # None THEN [state |-> "matched", owner |-> v]
     ELSE [state |-> "unmatched", owner |-> None]
+
+\* The write lands only on the row the snapshot saw: same match_state, same
+\* assignee (AssetGuard { match_states: [snapshot state], assignee }). A row a
+\* human decided, or another engine re-assigned, since the snapshot is left
+\* for the next run to judge afresh.
+RowGuard(d, snap) == state[d] = snap.state /\ owner[d] = snap.owner
+
+\* The patch carries only the fields that differ from the snapshot (the
+\* guard makes "the snapshot" and "the row" the same thing when it lands).
+PatchedState(d, snap, plan) == IF plan.state # snap.state THEN plan.state ELSE state[d]
+PatchedOwner(d, snap, plan) == IF plan.owner # snap.owner THEN plan.owner ELSE owner[d]
 
 \* ---- Sync engines -------------------------------------------------------
 
@@ -139,9 +153,9 @@ SyncDevice(s, d) ==
     IN
     /\ sync[s].walking
     /\ d \in sync[s].todo
-    /\ IF writes /\ state[d] \in AutomaticStates      \* the guard, on the CURRENT row
-       THEN /\ state' = [state EXCEPT ![d] = plan.state]
-            /\ owner' = [owner EXCEPT ![d] = plan.owner]
+    /\ IF writes /\ RowGuard(d, snap)                \* the guard, on the CURRENT row
+       THEN /\ state' = [state EXCEPT ![d] = PatchedState(d, snap, plan)]
+            /\ owner' = [owner EXCEPT ![d] = PatchedOwner(d, snap, plan)]
             /\ IF plan.owner # snap.owner
                THEN Emit(d, [kind |-> IF plan.owner # None THEN "assigned" ELSE "unassigned",
                              rule |-> RuleFired(ann[d], rec[d]),
@@ -149,7 +163,7 @@ SyncDevice(s, d) ==
                ELSE UNCHANGED <<lastEvent, evTick>>
        ELSE UNCHANGED <<state, owner, lastEvent, evTick>>
     /\ sync' = [sync EXCEPT ![s].todo = @ \ {d},
-                            ![s].walking = (@ \ {d}) # {}]
+                            ![s].walking = (sync[s].todo \ {d}) # {}]
     /\ UNCHANGED <<ann, rec, view, decided, rosterChanges>>
 
 \* ---- Operators in the unmatched queue ----------------------------------
