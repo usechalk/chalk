@@ -8,7 +8,8 @@
 //! # Three properties this module is built around
 //!
 //! **Pagination and filtering are SQL, never Rust.** Every filter here maps
-//! onto a field of [`AssetFilter`] and every page onto a [`PageRequest`], both
+//! onto a field of [`AssetFilter`] and every page onto a
+//! [`PageRequest`](chalk_core::models::page::PageRequest), both
 //! of which the repository pushes into `WHERE`/`LIMIT`/`OFFSET`. Nothing loads
 //! a `Vec` and narrows it — at 20k devices that is a timeout rather than a slow
 //! page, and `console/src/lib.rs`'s `users_list` is the counter-example this
@@ -41,7 +42,7 @@ use axum::response::{Html, IntoResponse, Response};
 use chalk_core::models::asset::{AssetFilter, AssetRow, AssetSort, AssetSource, AssetStatus};
 use chalk_core::models::common::OrgType;
 use chalk_core::models::device_action::DeprovisionReason;
-use chalk_core::models::page::{PageRequest, SortDirection};
+use chalk_core::models::page::SortDirection;
 use chrono::{Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 
@@ -61,6 +62,9 @@ pub const REGION_ID: &str = "devices-region";
 /// alone, so this number appears in the column legend and in each affected
 /// cell's text. Changing it here changes both.
 pub const AUE_SOON_MONTHS: u32 = 12;
+
+/// Most rows one CSV export carries.
+pub const MAX_EXPORT: i64 = 50_000;
 
 // ---------------------------------------------------------------------------
 // Query parsing
@@ -634,7 +638,7 @@ pub async fn devices_page(
     // windowed query plus its count and nothing more.
     let total_unfiltered = if page.total == 0 {
         assets
-            .count_assets(&AssetFilter::default())
+            .count_assets(&principal.scope_asset_filter(AssetFilter::default()))
             .await
             .unwrap_or(0)
     } else {
@@ -652,11 +656,14 @@ pub async fn devices_page(
         .await
         .unwrap_or(0);
 
+    // Inside the site boundary, like the queue it links to: a count the
+    // queue would never show this principal is a number about fleets they
+    // may not see.
     let unmatched_count = assets
-        .count_assets(&AssetFilter {
+        .count_assets(&principal.scope_asset_filter(AssetFilter {
             match_state: Some(chalk_core::models::asset::MatchState::Unmatched),
             ..Default::default()
-        })
+        }))
         .await
         .unwrap_or(0);
 
@@ -778,12 +785,14 @@ pub async fn export_csv(
 
     // Capped rather than streamed. A cap this size covers any district that
     // would use the console for this, and streaming would mean holding a
-    // database cursor open for the length of a browser download.
-    const MAX_EXPORT: i64 = 50_000;
+    // database cursor open for the length of a browser download. Read in
+    // page-sized windows: a single listing is clamped to 500 rows, which is
+    // how this export once ended silently at row 500.
     let page = match assets
-        .list_assets(
+        .list_assets_window(
             &principal.scope_asset_filter(query.to_asset_filter()),
-            PageRequest::new(MAX_EXPORT, 0),
+            0,
+            MAX_EXPORT,
         )
         .await
     {

@@ -53,7 +53,7 @@ CONSTANTS
 \* Two partners: one that admits the user (role + audience), one that does not.
 Partners == {"admits", "refuses"}
 \* What a browser's chalk_portal cookie points at.
-Cookie == {"none", "live", "expired", "deleted"}
+Cookie == {"none", "live", "gone"}   \* gone: expired, or deleted at logout
 
 VARIABLES
     qrOn, picOn,    \* IdpConfig.qr_badge_login / picture_passwords (per boot)
@@ -94,7 +94,9 @@ TypeOK ==
     /\ launch \in [partner: Partners, active: BOOLEAN] \cup {NONE}
 
 Init ==
-    /\ qrOn \in BOOLEAN /\ picOn \in BOOLEAN
+    \* One gated method on, the other off: both gates are exercised both ways.
+    /\ qrOn \in BOOLEAN
+    /\ picOn = ~qrOn
     /\ active = TRUE
     /\ badge = "active"
     /\ count = 0 /\ epoch = 0 /\ failedNow = 0
@@ -174,13 +176,13 @@ Launch(b, p) ==
 (* POST /portal/logout: the row is deleted and the cookie cleared.         *)
 Logout(b) ==
     /\ jar[b] # "none"
-    /\ jar' = [jar EXCEPT ![b] = "deleted"]
+    /\ jar' = [jar EXCEPT ![b] = "gone"]
     /\ UNCHANGED <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
                    madeOk, followed, launch>>
 
 ExpireSession(b) ==
     /\ jar[b] = "live"
-    /\ jar' = [jar EXCEPT ![b] = "expired"]
+    /\ jar' = [jar EXCEPT ![b] = "gone"]
     /\ UNCHANGED <<qrOn, picOn, active, badge, count, epoch, failedNow, pc, att,
                    madeOk, followed, launch>>
 

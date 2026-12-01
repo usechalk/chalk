@@ -56,47 +56,38 @@
         }
       },
       "moduleConstraints": [
-        {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
-        {"sourceTag": "tier:types", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types"]},
-        {
-          "sourceTag": "tier:ports",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports"]
-        },
-        {
-          "sourceTag": "tier:persistence",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:persistence"]
-        },
-        {
-          "sourceTag": "tier:connector",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:connector"]
-        },
-        {
-          "sourceTag": "tier:service",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:connector", "tier:service"]
-        },
         {
           "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
           "bannedExternalImports": ["sqlx"],
           "description": "Only the persistence tier (db) links sqlx; everything above it goes through db::repository."
         },
         {
           "sourceTag": "tier:types",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types"],
           "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
           "description": "Types are plain data: no database, network or runtime."
         },
         {
           "sourceTag": "tier:ports",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports"],
           "bannedExternalImports": ["sqlx", "reqwest", "lettre", "tokio"],
           "description": "Repository traits stay implementation-free."
         },
         {
           "sourceTag": "tier:persistence",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:persistence"],
           "bannedExternalImports": ["reqwest", "lettre"],
           "description": "Persistence makes no network calls."
         },
-        {"sourceTag": "tier:connector", "bannedExternalImports": ["sqlx", "lettre"]},
+        {
+          "sourceTag": "tier:connector",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:connector"],
+          "bannedExternalImports": ["sqlx", "lettre"]
+        },
         {
           "sourceTag": "tier:service",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:types", "tier:ports", "tier:connector", "tier:service"],
           "bannedExternalImports": ["sqlx", "lettre"],
           "description": "Services reach storage through db::repository and mail through mail::Notifier."
         }
@@ -165,17 +156,32 @@
           "description": "The shell never depends on a feature, nor on a provider crate."
         },
         {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:shell", "tier:feature"]},
-        {"sourceTag": "scope:api", "onlyDependOnModulesWithTags": ["tier:shell", "scope:api"]},
-        {"sourceTag": "scope:helpdesk", "onlyDependOnModulesWithTags": ["tier:shell", "scope:helpdesk"]},
-        {"sourceTag": "scope:fleet", "onlyDependOnModulesWithTags": ["tier:shell", "scope:fleet"]},
-        {"sourceTag": "scope:circulation", "onlyDependOnModulesWithTags": ["tier:shell", "scope:circulation"]},
+        {
+          "sourceTag": "scope:api",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:api"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {
+          "sourceTag": "scope:helpdesk",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:helpdesk"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {
+          "sourceTag": "scope:fleet",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:fleet"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
+        {
+          "sourceTag": "scope:circulation",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:circulation"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        },
         {"sourceTag": "scope:sync", "onlyDependOnModulesWithTags": ["tier:shell", "scope:sync"]},
-        {"sourceTag": "scope:admin", "onlyDependOnModulesWithTags": ["tier:shell", "scope:admin"]},
-        {"sourceTag": "scope:api", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
-        {"sourceTag": "scope:helpdesk", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
-        {"sourceTag": "scope:fleet", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
-        {"sourceTag": "scope:circulation", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]},
-        {"sourceTag": "scope:admin", "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]}
+        {
+          "sourceTag": "scope:admin",
+          "onlyDependOnModulesWithTags": ["tier:shell", "scope:admin"],
+          "bannedExternalImports": ["chalk-google-sync", "chalk-ad-sync"]
+        }
       ]
     },
     "chalk-idp": {
@@ -200,14 +206,14 @@
         "classlink_compat": {"tags": ["tier:feature"], "description": "ClassLink-compatible OAuth2 endpoints."}
       },
       "moduleConstraints": [
-        {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
-        {"sourceTag": "tier:shell", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:shell"]},
-        {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:shell"]},
         {
           "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
           "bannedExternalImports": ["axum", "askama*", "tower", "tower-*"],
           "description": "Protocol and credential logic stays framework-free."
-        }
+        },
+        {"sourceTag": "tier:shell", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:shell"]},
+        {"sourceTag": "tier:feature", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:shell"]}
       ]
     },
     "chalk-google-sync": {
@@ -235,10 +241,7 @@
         },
         {
           "sourceTag": "tier:engine",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client", "tier:engine"]
-        },
-        {
-          "sourceTag": "tier:engine",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client", "tier:engine"],
           "bannedExternalImports": ["reqwest", "jsonwebtoken"],
           "description": "Engines reach Google only through the clients."
         }
@@ -259,14 +262,17 @@
         "entra": {"tags": ["tier:engine"], "description": "Entra ID provisioning over Microsoft Graph."}
       },
       "moduleConstraints": [
-        {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
+        {
+          "sourceTag": "tier:foundation",
+          "onlyDependOnModulesWithTags": ["tier:foundation"],
+          "bannedExternalImports": ["ldap3"]
+        },
         {"sourceTag": "tier:client", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client"]},
         {
           "sourceTag": "tier:engine",
-          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client", "tier:engine"]
-        },
-        {"sourceTag": "tier:foundation", "bannedExternalImports": ["ldap3"]},
-        {"sourceTag": "tier:engine", "bannedExternalImports": ["ldap3"]}
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:client", "tier:engine"],
+          "bannedExternalImports": ["ldap3"]
+        }
       ]
     },
     "chalk-devices": {
@@ -284,13 +290,13 @@
       },
       "moduleConstraints": [
         {"sourceTag": "tier:foundation", "onlyDependOnModulesWithTags": ["tier:foundation"]},
-        {"sourceTag": "tier:engine", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]},
-        {"sourceTag": "tier:adapter", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]},
         {
           "sourceTag": "tier:engine",
+          "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"],
           "bannedExternalImports": ["reqwest"],
           "description": "Engines make no HTTP calls; adapters do."
-        }
+        },
+        {"sourceTag": "tier:adapter", "onlyDependOnModulesWithTags": ["tier:foundation", "tier:engine"]}
       ]
     },
     "chalk-telemetry": {
@@ -304,9 +310,12 @@
         "reporter": {"tags": ["tier:service"], "description": "Sends reports over HTTP."}
       },
       "moduleConstraints": [
-        {"sourceTag": "tier:types", "onlyDependOnModulesWithTags": ["tier:types"]},
-        {"sourceTag": "tier:service", "onlyDependOnModulesWithTags": ["tier:types"]},
-        {"sourceTag": "tier:types", "bannedExternalImports": ["reqwest", "tokio"]}
+        {
+          "sourceTag": "tier:types",
+          "onlyDependOnModulesWithTags": ["tier:types"],
+          "bannedExternalImports": ["reqwest", "tokio"]
+        },
+        {"sourceTag": "tier:service", "onlyDependOnModulesWithTags": ["tier:types"]}
       ]
     },
     "chalk-cli": {
@@ -325,7 +334,7 @@
     },
     "chalk-agent": {
       "root": "crates/agent",
-      "description": "Agent-facing integration surface over core.",
+      "description": "AI sync-diagnostics and configuration-assistant trait boundary (static guidance today).",
       "tags": ["layer:integration"],
       "modules": {"crate": {"tags": ["tier:root"], "description": "Single-file crate."}}
     },
@@ -337,7 +346,7 @@
     },
     "chalk-formal": {
       "root": "crates/formal",
-      "description": "TLA+ conformance tooling for tests (Spec::load).",
+      "description": "Conformance glue between the TLA+ specs in formal/tla and the Rust code (Spec::load); a dev-dependency of every crate.",
       "tags": ["layer:foundation", "type:test-util"],
       "devDependencyOnly": true,
       "modules": {"crate": {"tags": ["tier:root"], "description": "Single-file crate."}}
@@ -366,7 +375,8 @@
     {
       "sourceTag": "layer:foundation",
       "notDependOnLibsWithTags": ["*"],
-      "bannedExternalImports": ["axum", "askama*", "tower", "tower-*", "sqlx", "tokio", "reqwest", "clap", "tracing-subscriber"]
+      "bannedExternalImports": ["*"],
+      "description": "No dependencies on purpose: chalk-formal is compiled into every test binary (see its Cargo.toml)."
     }
   ],
   "moduleConstraints": [
@@ -419,6 +429,11 @@
       "from": "chalk-console::sync_settings",
       "to": "chalk-console::crate",
       "reason": "Same AppState root cause, plus sync_settings::ad_sync_trigger calls crate::run_ad_sync_for_tenant, a sync runner that lives in lib.rs. Fix: the AppState move, and move run_ad_sync_for_tenant (with run_google_sync_for_tenant / run_admin_console_sync) into sync_settings or a console sync service module."
+    },
+    {
+      "from": "chalk-console::auth",
+      "to": "chalk-console::account",
+      "reason": "Sign-in spends a TOTP recovery code with account::without_recovery_code, while account uses auth::hash_token: the shell depends on a feature (and a cycle). Fix: recovery-code storage (recovery_digest, without_recovery_code) is credential logic; move it into auth, or into chalk-core next to totp, and let the account page call it."
     },
     {
       "from": "chalk-console::history",

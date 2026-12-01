@@ -5296,6 +5296,18 @@ impl ConsoleUserRepository for PostgresRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn claim_totp_step(&self, id: &str, step: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE console_users SET totp_last_step = $2 \
+             WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
+        )
+        .bind(id)
+        .bind(step)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn create_totp_challenge(
         &self,
         token: &str,

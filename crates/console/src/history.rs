@@ -91,9 +91,13 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
                     // and a rule firing are the two things this log exists to
                     // tell apart.
                     Some("manual") => "Attached to a person by an administrator".to_string(),
-                    Some("annotated_user") => {
-                        "Matched by the Google user set on the device".to_string()
-                    }
+                    // The MDM engines reuse the rule string and name their
+                    // console in `source`; the sentence must name it too, not
+                    // tell an operator Google matched an iPad Jamf assigned.
+                    Some("annotated_user") => match console_label(p) {
+                        Some(console) => format!("Matched by the user {console} reports for the device"),
+                        None => "Matched by the Google user set on the device".to_string(),
+                    },
                     Some("recent_user") => {
                         "Matched by the most recent sign-in on the device".to_string()
                     }
@@ -119,9 +123,9 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
             let source = string_field(p, "source").unwrap_or_else(|| "an import".to_string());
             let merged = string_field(p, "mergeRule");
             (
-                match source.as_str() {
-                    "google" => "Imported from Google Workspace".to_string(),
-                    other => format!("Imported from {other}"),
+                match AssetSource::parse(&source) {
+                    Ok(known) => format!("Imported from {}", crate::devices::source_label(known)),
+                    Err(_) => format!("Imported from {source}"),
                 },
                 // A merge is the interesting case: it means this Google device
                 // was joined onto a record that already existed, and *which*
@@ -176,6 +180,13 @@ pub fn describe(event: &AssetEvent) -> (String, String) {
     }
 }
 
+/// The console an MDM event names in its `source`, in words. `None` for
+/// Google's own events, which carry no `source` on an assignment.
+fn console_label(payload: Option<&Value>) -> Option<&'static str> {
+    let source = AssetSource::parse(&string_field(payload, "source")?).ok()?;
+    (source != AssetSource::Google).then(|| crate::devices::source_label(source))
+}
+
 /// `old → new` for the events that carry them.
 fn change_detail(payload: Option<&Value>) -> String {
     let old = string_field(payload, "old");
@@ -205,12 +216,20 @@ fn string_field(payload: Option<&Value>, key: &str) -> Option<String> {
 /// `system:google-sync` is the actor on the overwhelming majority of rows, and
 /// rendering it verbatim makes the log look like a machine talking to itself.
 pub fn describe_actor(event: &AssetEvent) -> String {
-    match event.actor.as_str() {
-        "system:google-sync" => "Google sync".to_string(),
-        "console:admin" => "An administrator".to_string(),
-        other => other.to_string(),
-    }
+    KNOWN_ACTORS
+        .iter()
+        .find(|(actor, _)| *actor == event.actor)
+        .map_or_else(|| event.actor.clone(), |(_, label)| (*label).to_string())
 }
+
+/// The fixed actors that write device history, and how each reads. One
+/// table for both the log's wording and its actor filter, so an engine that
+/// starts writing events (the MDM sync did) is named in both or neither.
+pub const KNOWN_ACTORS: &[(&str, &str)] = &[
+    ("system:google-sync", "Google sync"),
+    ("system:mdm-sync", "MDM sync"),
+    ("console:admin", "An administrator"),
+];
 
 // ---------------------------------------------------------------------------
 // Views
@@ -401,23 +420,29 @@ pub struct HistoryRegionTemplate {
 pub async fn history_page(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HistoryQuery>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     headers: HeaderMap,
 ) -> Response {
     let (Some(assets), Some(events)) = (state.assets.clone(), state.asset_events.clone()) else {
         return not_configured();
     };
 
-    let filter = query.to_filter();
     let mut query = query;
+    let visible = scope_history_query(&principal, &mut query);
+    let filter = query.to_filter();
 
-    let mut page = match events
-        .list_events(&filter, query.to_nav(0).page_request())
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!("history query failed: {e}");
-            return load_failed();
+    let mut page = if !visible {
+        chalk_core::models::page::Page::new(Vec::new(), 0, query.to_nav(0).page_request())
+    } else {
+        match events
+            .list_events(&filter, query.to_nav(0).page_request())
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("history query failed: {e}");
+                return load_failed();
+            }
         }
     };
 
@@ -489,14 +514,12 @@ pub async fn history_page(
             &query.event_type,
         ),
         actor_options: options(
-            &[
-                ("", "Anyone"),
-                ("system:google-sync", "Google sync"),
-                ("console:admin", "An administrator"),
-            ],
+            &std::iter::once(("", "Anyone"))
+                .chain(KNOWN_ACTORS.iter().copied())
+                .collect::<Vec<_>>(),
             &query.actor,
         ),
-        schools: load_schools(&state, &query.school).await,
+        schools: load_schools(&state, &principal, &query.school).await,
         events: events_view,
         nav,
         query,
@@ -1055,15 +1078,48 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Schools for the filter dropdown. A failure here narrows the filter bar; it
-/// must not take the log down with it.
-async fn load_schools(state: &AppState, current: &str) -> Vec<SchoolOption> {
+/// Narrow the district-wide history to the principal's site boundary (GP-2).
+///
+/// The event filter names one school at a time (events have no school of
+/// their own; it is resolved through the device), so a site-scoped principal
+/// reads the log one granted school at a time: the school they picked when
+/// it is theirs, otherwise their first. Devices with no school stay out of
+/// a scoped log. Returns `false` when the principal may see no school at all.
+pub fn scope_history_query(principal: &crate::authz::Principal, query: &mut HistoryQuery) -> bool {
+    let Some(granted) = principal.scope.schools() else {
+        return true;
+    };
+    let picked = query.school.trim();
+    if granted.iter().any(|s| s == picked) {
+        return true;
+    }
+    match granted.first() {
+        Some(first) => {
+            query.school = first.clone();
+            true
+        }
+        None => {
+            query.school.clear();
+            false
+        }
+    }
+}
+
+/// Schools for the filter dropdown — only those inside the principal's site
+/// boundary. A failure here narrows the filter bar; it must not take the log
+/// down with it.
+async fn load_schools(
+    state: &AppState,
+    principal: &crate::authz::Principal,
+    current: &str,
+) -> Vec<SchoolOption> {
     use chalk_core::models::common::OrgType;
     match state.repo.list_orgs().await {
         Ok(orgs) => {
             let mut schools: Vec<SchoolOption> = orgs
                 .into_iter()
                 .filter(|o| o.org_type == OrgType::School)
+                .filter(|o| principal.permits_school(Some(&o.sourced_id)))
                 .map(|o| SchoolOption {
                     selected: o.sourced_id == current,
                     sourced_id: o.sourced_id,

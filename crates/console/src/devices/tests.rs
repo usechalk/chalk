@@ -115,6 +115,17 @@ impl AssetRepository for SpyAssets {
     ) -> Result<bool> {
         self.inner.apply_patch_with_event(id, patch, event).await
     }
+    async fn apply_patch_if_match_state(
+        &self,
+        id: &str,
+        expected: &[MatchState],
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
+        self.inner
+            .apply_patch_if_match_state(id, expected, patch, events)
+            .await
+    }
 }
 
 struct Fixture {

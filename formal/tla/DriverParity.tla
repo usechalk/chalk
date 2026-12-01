@@ -86,11 +86,12 @@ Init ==
 
 \* ---- Deleting the parent row, as the engine does it ------------------------
 
-Restricted(d) == \E k \in {"restrict"} : dep[d][k] = "linked"
+Restricted(d) == dep[d]["restrict"] = "linked"
 
-\* The dependents after the parent row is deleted (and, for a REPLACE,
-\* re-inserted in the same statement, so NO ACTION is satisfied again).
-AfterDelete(d, reinserted) ==
+\* The dependents after the parent row is deleted. NO ACTION is checked at
+\* the end of the statement: a plain DELETE with one linked fails (see
+\* DeleteOn), while a REPLACE has re-inserted the key by then, so it holds.
+AfterDelete(d) ==
     [k \in OnDeleteActions |->
         CASE dep[d][k] # "linked"        -> dep[d][k]
           [] k = "cascade"               -> "none"
@@ -99,36 +100,40 @@ AfterDelete(d, reinserted) ==
 
 \* ---- Operations, applied to both drivers in lockstep ------------------------
 
-Upsert(v) ==
-    /\ \A d \in Drivers :
-        IF parent[d] = "absent" \/ UpsertStrategy[d] = "update_in_place"
-        THEN /\ parent'[d] = "present" /\ version'[d] = v
-             /\ dep'[d] = dep[d] /\ failed'[d] = FALSE
-        ELSE IF Restricted(d)
-             THEN /\ parent'[d] = parent[d] /\ version'[d] = version[d]
-                  /\ dep'[d] = dep[d] /\ failed'[d] = TRUE
-             ELSE /\ parent'[d] = "present" /\ version'[d] = v
-                  /\ dep'[d] = AfterDelete(d, TRUE) /\ failed'[d] = FALSE
-    /\ DOMAIN parent' = Drivers /\ DOMAIN version' = Drivers
-    /\ DOMAIN dep' = Drivers /\ DOMAIN failed' = Drivers
+\* What one driver's row looks like after an operation: parent, payload,
+\* dependents, and whether the statement failed (and so changed nothing).
+Row(d) == [p |-> parent[d], v |-> version[d], dep |-> dep[d], failed |-> FALSE]
+Failed(d) == [Row(d) EXCEPT !.failed = TRUE]
+
+UpsertOn(d, v) ==
+    IF parent[d] = "absent" \/ UpsertStrategy[d] = "update_in_place"
+    THEN [Row(d) EXCEPT !.p = "present", !.v = v]
+    ELSE IF Restricted(d)
+         THEN Failed(d)
+         ELSE [Row(d) EXCEPT !.p = "present", !.v = v, !.dep = AfterDelete(d)]
+
+DeleteOn(d) ==
+    IF \E k \in {"restrict", "no_action"} : dep[d][k] = "linked"
+    THEN Failed(d)
+    ELSE [Row(d) EXCEPT !.p = "absent", !.dep = AfterDelete(d)]
+
+Apply(rows) ==
+    /\ parent'  = [d \in Drivers |-> rows[d].p]
+    /\ version' = [d \in Drivers |-> rows[d].v]
+    /\ dep'     = [d \in Drivers |-> rows[d].dep]
+    /\ failed'  = [d \in Drivers |-> rows[d].failed]
     /\ UNCHANGED verdict
+
+Upsert(v) == Apply([d \in Drivers |-> UpsertOn(d, v)])
 
 LinkDependent(k) ==
     /\ \A d \in Drivers : parent[d] = "present" /\ dep[d][k] = "none"
-    /\ dep' = [d \in Drivers |-> [dep[d] EXCEPT ![k] = "linked"]]
-    /\ failed' = [d \in Drivers |-> FALSE]
-    /\ UNCHANGED <<parent, version, verdict>>
+    /\ Apply([d \in Drivers |-> [Row(d) EXCEPT !.dep = [dep[d] EXCEPT ![k] = "linked"]]])
 
 \* An explicit DELETE (delete_org, delete_user, ...): the same on both.
 DeleteParent ==
     /\ \A d \in Drivers : parent[d] = "present"
-    /\ \A d \in Drivers :
-        IF \E k \in {"restrict", "no_action"} : dep[d][k] = "linked"
-        THEN /\ parent'[d] = parent[d] /\ dep'[d] = dep[d] /\ failed'[d] = TRUE
-        ELSE /\ parent'[d] = "absent" /\ dep'[d] = AfterDelete(d, FALSE)
-             /\ failed'[d] = FALSE
-    /\ DOMAIN parent' = Drivers /\ DOMAIN dep' = Drivers /\ DOMAIN failed' = Drivers
-    /\ UNCHANGED <<version, verdict>>
+    /\ Apply([d \in Drivers |-> DeleteOn(d)])
 
 \* ---- Time comparisons ------------------------------------------------------
 

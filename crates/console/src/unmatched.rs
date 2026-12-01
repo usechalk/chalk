@@ -585,15 +585,19 @@ async fn render_queue(
         }
     }
 
+    // Both counts inside the principal's site boundary: the headline is
+    // "N of M devices are attached", and a site technician must not read the
+    // district's numbers (nor see "no devices yet" turn into a claim about
+    // fleets they cannot see).
     let total_devices = assets
-        .count_assets(&AssetFilter::default())
+        .count_assets(&principal.scope_asset_filter(AssetFilter::default()))
         .await
         .unwrap_or(0);
     let matched_devices = assets
-        .count_assets(&AssetFilter {
+        .count_assets(&principal.scope_asset_filter(AssetFilter {
             assigned: Some(true),
             ..Default::default()
-        })
+        }))
         .await
         .unwrap_or(0);
 
@@ -733,6 +737,7 @@ pub async fn resolve_picker(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<ResolveQuery>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     headers: HeaderMap,
 ) -> Response {
     let Some(assets) = state.assets.clone() else {
@@ -740,8 +745,10 @@ pub async fn resolve_picker(
     };
 
     let asset = match assets.get_asset(&id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return device_not_found(),
+        // Out of the site boundary reads as absent (GP-2): a guessed id must
+        // not reveal the device, its Google user, or a roster to pick from.
+        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref()) => a,
+        Ok(_) => return device_not_found(),
         Err(e) => {
             tracing::error!("resolve picker could not load device {id}: {e}");
             return load_failed();
@@ -829,9 +836,15 @@ pub struct ResolveForm {
 /// transaction with its audit event. `manual` is what stops the next sync
 /// overwriting the decision: the sync engine refuses to touch `manual` and
 /// `ignored` rows, so an operator's judgement outlives the automation.
+///
+/// Guarded on the row still being undecided ([`RESOLVABLE_FROM`]): a human
+/// outranks a rule, so a device a sync matched meanwhile is still resolved,
+/// but a decision another operator made in another tab is not silently
+/// replaced by one taken from a stale page.
 pub async fn resolve_submit(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     Form(form): Form<ResolveForm>,
 ) -> Response {
     let Some(assets) = state.assets.clone() else {
@@ -841,6 +854,15 @@ pub async fn resolve_submit(
     let user_id = form.user.trim();
     if user_id.is_empty() {
         return back_to(&form.back, "Pick a person before assigning.");
+    }
+
+    match load_in_scope(assets.as_ref(), &principal, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return back_to(&form.back, GONE),
+        Err(e) => {
+            tracing::error!("resolve could not load device {id}: {e}");
+            return back_to(&form.back, "Could not save the assignment. Nothing changed.");
+        }
     }
 
     // Confirm the roster user exists before writing. The FK would catch it
@@ -865,8 +887,8 @@ pub async fn resolve_submit(
     };
     let event = NewAssetEvent {
         asset_id: id.clone(),
-        actor: actor_id(&state),
-        actor_kind: ActorKind::Admin,
+        actor: principal.actor.audit_actor(),
+        actor_kind: actor_kind(&principal),
         event_type: AssetEventType::Assigned,
         payload: Some(serde_json::json!({
             "user": user.sourced_id,
@@ -875,12 +897,15 @@ pub async fn resolve_submit(
         })),
     };
 
-    match assets.apply_patch_with_event(&id, &patch, &event).await {
+    match assets
+        .apply_patch_if_match_state(&id, RESOLVABLE_FROM, &patch, std::slice::from_ref(&event))
+        .await
+    {
         Ok(true) => back_to(
             &form.back,
             &format!("Attached to {}, {}.", user.family_name, user.given_name),
         ),
-        Ok(false) => back_to(&form.back, "That device is no longer in the inventory."),
+        Ok(false) => back_to(&form.back, &refusal(assets.as_ref(), &id).await),
         Err(e) => {
             tracing::error!("resolve failed for device {id}: {e}");
             back_to(
@@ -888,6 +913,50 @@ pub async fn resolve_submit(
                 "Could not save the assignment. Nothing changed.",
             )
         }
+    }
+}
+
+/// Match states the queue's resolve may write over: anything a human has not
+/// already decided. A rule's verdict is outranked; another operator's is not.
+pub const RESOLVABLE_FROM: &[MatchState] = &[MatchState::Matched, MatchState::Unmatched];
+
+/// Match states the queue's ignore may write over: only a device still in
+/// the queue. A device matched since the page loaded has an owner, and
+/// "shared, no owner expected" with an owner attached is a contradiction.
+pub const IGNORABLE_FROM: &[MatchState] = &[MatchState::Unmatched];
+
+/// What the operator is told when a device left the queue in the meantime.
+const GONE: &str = "That device is no longer in the inventory.";
+const DECIDED: &str = "That device was decided about since this page loaded. Nothing changed.";
+
+/// Load a device, treating one outside the principal's site boundary exactly
+/// like one that does not exist (GP-2): a guessed id confirms nothing.
+async fn load_in_scope(
+    assets: &dyn chalk_core::db::repository::AssetRepository,
+    principal: &crate::authz::Principal,
+    id: &str,
+) -> chalk_core::error::Result<Option<Asset>> {
+    Ok(assets
+        .get_asset(id)
+        .await?
+        .filter(|a| principal.permits_school(a.school_org_sourced_id.as_deref())))
+}
+
+/// Why a guarded write wrote nothing: the row vanished, or its state moved.
+async fn refusal(assets: &dyn chalk_core::db::repository::AssetRepository, id: &str) -> String {
+    match assets.get_asset(id).await {
+        Ok(Some(_)) => DECIDED.to_string(),
+        _ => GONE.to_string(),
+    }
+}
+
+/// How the audit log classifies the operator: an administrator or a
+/// technician, by console role.
+fn actor_kind(principal: &crate::authz::Principal) -> ActorKind {
+    if principal.actor.role == chalk_core::models::console_user::ConsoleRole::Admin {
+        ActorKind::Admin
+    } else {
+        ActorKind::Technician
     }
 }
 
@@ -906,18 +975,20 @@ pub struct IgnoreForm {
 pub async fn ignore_submit(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     Form(form): Form<IgnoreForm>,
 ) -> Response {
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
 
-    match ignore_one(&state, assets.as_ref(), &id).await {
-        Ok(true) => back_to(
+    match ignore_one(assets.as_ref(), &principal, &id).await {
+        Ok(IgnoreOutcome::Ignored) => back_to(
             &form.back,
             "Marked as shared. It will stay in the inventory.",
         ),
-        Ok(false) => back_to(&form.back, "That device is no longer in the inventory."),
+        Ok(IgnoreOutcome::Gone) => back_to(&form.back, GONE),
+        Ok(IgnoreOutcome::Decided) => back_to(&form.back, DECIDED),
         Err(e) => {
             tracing::error!("ignore failed for device {id}: {e}");
             back_to(&form.back, "Could not save. Nothing changed.")
@@ -925,19 +996,34 @@ pub async fn ignore_submit(
     }
 }
 
+/// What became of one ignore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreOutcome {
+    Ignored,
+    /// Absent, or outside the principal's site boundary.
+    Gone,
+    /// No longer in the queue: matched, resolved or ignored meanwhile.
+    Decided,
+}
+
 async fn ignore_one(
-    state: &AppState,
     assets: &dyn chalk_core::db::repository::AssetRepository,
+    principal: &crate::authz::Principal,
     id: &str,
-) -> chalk_core::error::Result<bool> {
+) -> chalk_core::error::Result<IgnoreOutcome> {
+    if load_in_scope(assets, principal, id).await?.is_none() {
+        return Ok(IgnoreOutcome::Gone);
+    }
     let patch = AssetPatch {
         match_state: Some(MatchState::Ignored),
         ..Default::default()
     };
+    // `old` is a fact only because the write is guarded on it: the row is
+    // ignored exactly when it was still unmatched.
     let event = NewAssetEvent {
         asset_id: id.to_string(),
-        actor: actor_id(state),
-        actor_kind: ActorKind::Admin,
+        actor: principal.actor.audit_actor(),
+        actor_kind: actor_kind(principal),
         event_type: AssetEventType::FieldChanged,
         payload: Some(serde_json::json!({
             "field": "match_state",
@@ -946,7 +1032,17 @@ async fn ignore_one(
             "via": "unmatched_queue",
         })),
     };
-    assets.apply_patch_with_event(id, &patch, &event).await
+    if assets
+        .apply_patch_if_match_state(id, IGNORABLE_FROM, &patch, std::slice::from_ref(&event))
+        .await?
+    {
+        return Ok(IgnoreOutcome::Ignored);
+    }
+    Ok(if assets.get_asset(id).await?.is_some() {
+        IgnoreOutcome::Decided
+    } else {
+        IgnoreOutcome::Gone
+    })
 }
 
 /// Ticked row ids plus the return path.
@@ -996,7 +1092,11 @@ impl BulkForm {
 /// its own transaction and its own audit row, so a failure part-way through
 /// leaves a partial result that is fully recorded rather than an all-or-nothing
 /// write whose audit trail claims more than happened.
-pub async fn bulk_ignore_submit(State(state): State<Arc<AppState>>, body: String) -> Response {
+pub async fn bulk_ignore_submit(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+    body: String,
+) -> Response {
     let form = BulkForm::parse(&body);
     let Some(assets) = state.assets.clone() else {
         return not_configured();
@@ -1006,50 +1106,56 @@ pub async fn bulk_ignore_submit(State(state): State<Arc<AppState>>, body: String
         return back_to(&form.back, "Tick at least one device first.");
     }
 
-    let mut ignored = 0usize;
-    let mut missing = 0usize;
-    let mut failed = 0usize;
+    let mut tally = BulkTally::default();
     for id in &form.ids {
-        match ignore_one(&state, assets.as_ref(), id).await {
-            Ok(true) => ignored += 1,
-            Ok(false) => missing += 1,
+        match ignore_one(assets.as_ref(), &principal, id).await {
+            Ok(IgnoreOutcome::Ignored) => tally.ignored += 1,
+            Ok(IgnoreOutcome::Gone) => tally.missing += 1,
+            Ok(IgnoreOutcome::Decided) => tally.decided += 1,
             Err(e) => {
                 tracing::error!("bulk ignore failed for device {id}: {e}");
-                failed += 1;
+                tally.failed += 1;
             }
         }
     }
 
-    back_to(&form.back, &bulk_summary(ignored, missing, failed))
+    back_to(&form.back, &bulk_summary(&tally))
+}
+
+/// How a bulk ignore went, device by device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkTally {
+    pub ignored: usize,
+    pub missing: usize,
+    pub decided: usize,
+    pub failed: usize,
 }
 
 /// States exactly what happened, including the parts that did not work.
 /// A bulk action that reports only its successes is how an operator comes to
 /// believe a fleet is tidier than it is.
-fn bulk_summary(ignored: usize, missing: usize, failed: usize) -> String {
+fn bulk_summary(t: &BulkTally) -> String {
     let mut parts = vec![format!(
-        "Marked {ignored} {} as shared.",
-        if ignored == 1 { "device" } else { "devices" }
+        "Marked {} {} as shared.",
+        t.ignored,
+        if t.ignored == 1 { "device" } else { "devices" }
     )];
-    if missing > 0 {
-        parts.push(format!("{missing} were no longer in the inventory."));
+    if t.missing > 0 {
+        parts.push(format!("{} were no longer in the inventory.", t.missing));
     }
-    if failed > 0 {
+    if t.decided > 0 {
         parts.push(format!(
-            "{failed} could not be saved — check the server log."
+            "{} had been decided about since the page loaded and were left alone.",
+            t.decided
+        ));
+    }
+    if t.failed > 0 {
+        parts.push(format!(
+            "{} could not be saved — check the server log.",
+            t.failed
         ));
     }
     parts.join(" ")
-}
-
-/// The signed-in operator, for the audit trail.
-///
-/// The console authenticates a single admin rather than individual staff
-/// accounts, so there is no per-person identity to record yet. Recording
-/// `console:admin` is honest about that; inventing a name would put a
-/// fabricated actor in an immutable audit trail.
-fn actor_id(_state: &AppState) -> String {
-    "console:admin".to_string()
 }
 
 /// Name of the one-shot flash cookie.

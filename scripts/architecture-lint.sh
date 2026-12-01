@@ -46,8 +46,9 @@ from collections import defaultdict
 # ---------------------------------------------------------------------------
 # Lexer. Comments (doc comments included) vanish, and string/char literals
 # become a single opaque `str` token, so neither a doc link [`crate::db::X`]
-# nor "crate::x" inside a string can count as a reference. Line numbers are
-# kept on every token for error messages.
+# nor "crate::x" inside a string can count as a reference. A literal's val
+# starts with a quote character, so it can never compare equal to an ident or
+# punctuation token. Line numbers are kept on every token for error messages.
 # ---------------------------------------------------------------------------
 
 IDENT_CHARS = re.compile(r"[A-Za-z0-9_\u0080-\U0010ffff]*")
@@ -100,7 +101,7 @@ def lex(src):
                 if src[i] == "\\":
                     i += 1
                 i += 1
-            toks.append(Tok("str", src[j:i], start))
+            toks.append(Tok("str", '"' + src[j:i], start))
             line += src.count("\n", j, i)
             i += 1
         elif c in "bcr" and RAW_STR.match(src, i):
@@ -108,7 +109,7 @@ def lex(src):
             close = '"' + m.group(1)
             j = src.find(close, m.end())
             j = n if j < 0 else j
-            toks.append(Tok("str", src[m.end() : j], line))
+            toks.append(Tok("str", '"' + src[m.end() : j], line))
             line += src.count("\n", i, j)
             i = j + len(close)
         elif c == "b" and src.startswith("'", i + 1):
@@ -116,7 +117,7 @@ def lex(src):
             while i < n and src[i] != "'":
                 i += 2 if src[i] == "\\" else 1
             i += 1
-            toks.append(Tok("str", "", line))
+            toks.append(Tok("str", "'", line))
         elif c == "'":
             # A char literal ('a', '\n', '{') or a lifetime / label ('a, 'static).
             if src.startswith("\\", i + 1):
@@ -124,13 +125,13 @@ def lex(src):
                 while i < n and src[i] != "'":
                     i += 2 if src[i] == "\\" else 1
                 i += 1
-                toks.append(Tok("str", "", line))
+                toks.append(Tok("str", "'", line))
             elif i + 2 < n and src[i + 2] == "'":
-                toks.append(Tok("str", "", line))
+                toks.append(Tok("str", "'", line))
                 i += 3
             else:
                 i = IDENT_CHARS.match(src, i + 1).end()
-                toks.append(Tok("lifetime", "", line))
+                toks.append(Tok("lifetime", "'", line))
         elif c == "r" and src.startswith("#", i + 1) and i + 2 < n and _is_ident_start(src[i + 2]):
             m = IDENT_CHARS.match(src, i + 2)  # raw identifier r#type
             toks.append(Tok("ident", src[i + 2 : m.end()], line))
@@ -204,7 +205,9 @@ def parse_use_tree(toks, i, prefix, out):
                 if i == before:
                     i += 1  # malformed input: make progress rather than spin
             return i + 1
-        return i
+        break  # e.g. `use $crate::a::$name;` in a macro: keep the known prefix
+    if len(segs) > len(prefix):
+        out.append((segs, None, toks[min(i, n - 1)].line))
     return i
 
 
@@ -323,7 +326,7 @@ def _template_path(attr):
         return None
     for k in range(2, len(vals) - 2):
         if vals[k] == ("ident", "path") and vals[k + 1] == ("punct", "=") and vals[k + 2][0] == "str":
-            return vals[k + 2][1]
+            return vals[k + 2][1][1:]
     return None
 
 
@@ -365,7 +368,7 @@ def scan(toks, base_scope):
                     tpl = _template_path(attr)
                     if tpl is not None:
                         fs.templates.append((t.line, scope, tpl))
-                    i = close + 1
+                    i = j + 1  # scan inside: #[derive(sqlx::FromRow)] is a reference
                     continue
             elif v == "{":
                 depth += 1
@@ -421,17 +424,16 @@ TEMPLATE_LINK = re.compile(r'^\s*(?:extends|include|import)\s+"([^"]+)"')
 
 def template_refs(template_dir, path, seen=None):
     """Return [(file, line, segs)] for every path in the template's code
-    blocks, following extends/include/import transitively."""
+    blocks, following extends/include/import transitively. Raises OSError
+    when a template cannot be read, so a template dir the lint does not know
+    about is a failure rather than a silent gap."""
     seen = set() if seen is None else seen
     if path in seen:
         return []
     seen.add(path)
     full = os.path.join(template_dir, path)
-    try:
-        with open(full, encoding="utf-8") as fh:
-            text = TEMPLATE_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), fh.read())
-    except (OSError, UnicodeDecodeError):
-        return []
+    with open(full, encoding="utf-8") as fh:
+        text = TEMPLATE_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), fh.read())
     out = []
     for m in TEMPLATE_CODE.finditer(text):
         code = m.group(1) if m.group(1) is not None else m.group(2)
@@ -482,7 +484,6 @@ class CrateModel:
         self.rel_dir = rel_dir  # relative to the workspace root, for messages
         self.files = {}  # rel path (from workspace root) -> (module path, FileScan)
         self.modules = {()}  # every module path (file, dir or inline), test code excluded
-        self.file_modules = set()  # module paths backed by a file or directory
 
     def top_level(self):
         return {m[0] for m in self.modules if m}
@@ -524,7 +525,6 @@ def build_crate(name, crate_dir, rel_dir):
         cm.files[rel] = (mp, fs)
         for k in range(1, len(mp) + 1):
             cm.modules.add(mp[:k])
-            cm.file_modules.add(mp[:k])
         cm.modules.update(im for im in fs.inline_mods if not under_test(im))
     return cm
 
@@ -815,11 +815,11 @@ class Result:
         return not self.errors
 
 
-def cargo_line(manifest, dep):
+def cargo_line(ws_root, manifest, dep):
     """'path:line' of the line declaring `dep` in a Cargo.toml, for messages."""
     pat = re.compile(rf"^\s*(\[[a-z-]*dependencies\.{re.escape(dep)}\]|{re.escape(dep)}\s*(=|\.))")
     try:
-        with open(manifest, encoding="utf-8") as fh:
+        with open(os.path.join(ws_root, manifest), encoding="utf-8") as fh:
             for k, line in enumerate(fh, 1):
                 if pat.match(line):
                     return f"{manifest}:{k}"
@@ -957,7 +957,7 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
                 if target.get("devDependencyOnly") and kind != "dev":
                     problems.append(f"violates: {dname} is devDependencyOnly, but this is a {kind} dependency")
                 if problems and not excepted(name, dname):
-                    err(f"crate edge {name} -> {dname} ({kind} dependency, {cargo_line(toml, dname)}) is not "
+                    err(f"crate edge {name} -> {dname} ({kind} dependency, {cargo_line(ws_root, toml, dname)}) is not "
                         f"allowed:\n    {name} {fmt_tags(proj['tags'])} -> {dname} {fmt_tags(target['tags'])}\n"
                         + "\n".join(f"    - {p}" for p in problems))
             elif kind in ("normal", "build"):
@@ -965,7 +965,7 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
                 ban = banned_by(proj["tags"], dname, dep_constraints)
                 if ban and not excepted(name, f"extern:{dname}"):
                     err(f"crate {name} {fmt_tags(proj['tags'])} has a {kind} dependency on {dname} "
-                        f"({cargo_line(toml, dname)}), banned for {ban[0]} by bannedExternalImports {ban[1]!r}")
+                        f"({cargo_line(ws_root, toml, dname)}), banned for {ban[0]} by bannedExternalImports {ban[1]!r}")
 
     # -- 4..6. modules, module edges, cycles, per crate ---------------------
     for name in live:
@@ -996,7 +996,13 @@ def run(root, metadata=None, manifest="architecture.json", schema="architecture.
         for rel, (mp, fs) in sorted(cm.files.items()):
             refs = [(f"{rel}:{line}", scope, segs) for line, scope, segs, _ in fs.refs]
             for line, scope, tpl in fs.templates:
-                for tfile, tline, segs in template_refs(template_dir, tpl):
+                try:
+                    trefs = template_refs(template_dir, tpl)
+                except (OSError, UnicodeDecodeError) as e:
+                    err(f"{name}: {rel}:{line} names template {tpl!r}, which the lint cannot read under "
+                        f"{crate_rel[name]}/templates ({e.__class__.__name__}) - its references would go unchecked")
+                    continue
+                for tfile, tline, segs in trefs:
                     trel = os.path.relpath(tfile, ws_root).replace(os.sep, "/")
                     refs.append((f"{trel}:{tline} (template of {rel}:{line})", scope, segs))
             for where, scope, segs in refs:
@@ -1080,7 +1086,11 @@ def main(argv):
     if args and (args[0] != "--graph" or len(args) > 2):
         print(USAGE, file=sys.stderr)
         return 2
-    res = run(os.getcwd())
+    try:
+        res = run(os.getcwd())
+    except subprocess.CalledProcessError as e:
+        print(f"architecture-lint: `cargo metadata` failed:\n{e.stderr}", file=sys.stderr)
+        return 1
     if args:
         print_graph(res, args[1] if len(args) > 1 else None)
     if not res.ok:

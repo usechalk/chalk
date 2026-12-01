@@ -263,6 +263,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
         "052_change_set_claimed_at",
         include_str!("../../../../migrations/postgres/052_change_set_claimed_at.sql"),
     ),
+    (
+        "053_console_totp_last_step",
+        include_str!("../../../../migrations/postgres/053_console_totp_last_step.sql"),
+    ),
 ];
 
 /// Every SQLite migration, in apply order, paired with its filename for test
@@ -485,6 +489,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (
         "052_change_set_claimed_at.sql",
         include_str!("../../../../migrations/sqlite/052_change_set_claimed_at.sql"),
+    ),
+    (
+        "053_console_totp_last_step.sql",
+        include_str!("../../../../migrations/sqlite/053_console_totp_last_step.sql"),
     ),
 ];
 

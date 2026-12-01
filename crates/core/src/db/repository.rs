@@ -1015,6 +1015,13 @@ pub trait ConsoleUserRepository: Send + Sync {
     async fn swap_totp_recovery(&self, id: &str, expected: &str, replacement: &str)
         -> Result<bool>;
 
+    /// Accept a TOTP code from time step `step`: records it as the account's
+    /// last accepted step and returns `true` only if `step` is strictly
+    /// later than the last one (one conditional UPDATE). `false` means this
+    /// code, or a later one, was already used: a replay (RFC 6238 §5.2,
+    /// ConsoleSession `TotpCodeAcceptedOnce`).
+    async fn claim_totp_step(&self, id: &str, step: i64) -> Result<bool>;
+
     /// Store a short-lived post-password challenge; login step two redeems it.
     async fn create_totp_challenge(
         &self,

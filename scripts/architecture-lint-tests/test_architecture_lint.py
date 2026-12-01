@@ -23,7 +23,8 @@ MARKER = "<<'PYEOF'\n"
 
 
 def load_lint():
-    text = open(SCRIPT, encoding="utf-8").read()
+    with open(SCRIPT, encoding="utf-8") as fh:
+        text = fh.read()
     start = text.index(MARKER) + len(MARKER)
     end = text.rindex("\nPYEOF")
     # Pad with newlines so tracebacks point at the right line of the .sh.
@@ -223,6 +224,14 @@ class UseTreeTests(unittest.TestCase):
         """
         self.assertEqual(lint.expand_use(src), [("crate::a::b", "b"), ("crate::a::d", "d"), ("crate::e", "e")])
 
+    def test_macro_use_keeps_the_known_prefix(self):
+        self.assertEqual(lint.expand_use("macro_rules! m { ($n:ident) => { use $crate::models::$n; }; }"),
+                         [("crate::models", None)])
+
+    def test_attribute_paths_are_references(self):
+        self.assertEqual(ref_paths('#[derive(Debug, sqlx::FromRow)]\n#[serde(with = "crate::db::Str")]\nstruct S;'),
+                         ["sqlx::FromRow"])
+
     def test_pub_use_and_visibility_are_not_paths(self):
         src = "pub(crate) use crate::db::Repo;\npub(in crate::models) fn f() {}\npub(super) struct S;\n"
         self.assertEqual(ref_paths(src), ["crate::db::Repo"])
@@ -278,6 +287,15 @@ class CfgTestTests(unittest.TestCase):
         """
         self.assertEqual(ref_paths(src), ["crate::db::Kept", "crate::db::NotTest::run", "crate::models::After::run"])
 
+    def test_a_string_saying_test_is_not_cfg_test(self):
+        src = """
+        #[cfg(all(feature = "test", unix))]
+        fn kept() { crate::db::Kept::run(); }
+        #[cfg(any(test, feature = "x"))]
+        fn also_kept() { crate::db::AlsoKept::run(); }
+        """
+        self.assertEqual(ref_paths(src), ["crate::db::Kept::run", "crate::db::AlsoKept::run"])
+
     def test_cfg_test_mod_declaration_is_recorded(self):
         fs = scan_src("#[cfg(test)]\n#[path = \"x.rs\"]\nmod helpers;\npub mod real;\n", ("db",))
         self.assertEqual(fs.test_mods, [("db", "helpers")])
@@ -312,7 +330,8 @@ class ResolutionTests(unittest.TestCase):
 
 class SchemaTests(unittest.TestCase):
     def setUp(self):
-        self.schema = json.load(open(SCHEMA))
+        with open(SCHEMA, encoding="utf-8") as fh:
+            self.schema = json.load(fh)
 
     def test_repo_manifest_is_valid(self):
         arch = lint.load_json_strict(os.path.join(REPO, "architecture.json"))
@@ -440,6 +459,10 @@ class WorkspaceTests(FixtureCase):
         e = self.assertError(self.lint(), "module edge webhooks::models -> db")
         self.assertIn("crates/core/templates/base.html:1", e)
 
+    def test_unreadable_template_is_loud(self):
+        self.core()["webhooks/models.rs"] += '#[template(path = "missing.html")]\nstruct T;\n'
+        self.assertError(self.lint(), "names template 'missing.html'", "cannot read")
+
     def test_forbidden_crate_edge_fails(self):
         self.crates["fx-core"]["deps"] = ["fx-web"]
         e = self.assertError(self.lint(), "crate edge fx-core -> fx-web (normal dependency")
@@ -465,7 +488,7 @@ class WorkspaceTests(FixtureCase):
         self.core()["db/mod.rs"] += "use sqlx::Pool;\n"
         self.assertClean(self.lint())
         self.core()["models/mod.rs"] += "#[derive(sqlx::FromRow)]\npub struct Row;\n"
-        self.assertError(self.lint(), "module models [tier:types] uses crate sqlx", "models/mod.rs:4")
+        self.assertError(self.lint(), "module models [tier:types] uses crate sqlx", "models/mod.rs:3")
 
     def setup_cycle(self):
         self.core()["lib.rs"] += "pub mod jobs;\n"

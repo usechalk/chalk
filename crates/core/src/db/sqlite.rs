@@ -349,15 +349,56 @@ fn metadata_to_str(v: &Option<serde_json::Value>) -> Option<String> {
     v.as_ref().map(|val| val.to_string())
 }
 
+/// `INSERT ... ON CONFLICT (key) DO UPDATE SET` every column except `key` and
+/// `keep`, with placeholders `?1..?n` in `columns` order — an upsert that
+/// updates the existing row **in place**, exactly like the Postgres driver's.
+///
+/// Never `INSERT OR REPLACE`. SQLite's REPLACE resolves a conflict by
+/// deleting the old row and inserting a new one, and with foreign keys on
+/// (sqlx enables them on every connection) that delete fires each
+/// dependent's `ON DELETE` action: upserting an org during a roster sync
+/// cascaded away every `user_orgs` membership and nulled the school on every
+/// device, ticket and item there; upserting an academic session dropped its
+/// `class_terms`; and upserting an asset with any history failed outright on
+/// `asset_events`' RESTRICT key — the device sync's second run — or, with no
+/// history yet, cascaded away its custody and repair records.
+/// `DriverParity.tla` models both strategies; the parity tests pin this one.
+fn upsert_sql(table: &str, columns: &[&str], key: &str, keep: &[&str]) -> String {
+    let placeholders: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
+    let updates: Vec<String> = columns
+        .iter()
+        .filter(|c| **c != key && !keep.contains(c))
+        .map(|c| format!("{c} = excluded.{c}"))
+        .collect();
+    format!(
+        "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT ({key}) DO UPDATE SET {}",
+        columns.join(", "),
+        placeholders.join(", "),
+        updates.join(", ")
+    )
+}
+
 // -- OrgRepository --
 
 #[async_trait]
 impl OrgRepository for SqliteRepository {
     async fn upsert_org(&self, org: &Org) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO orgs (sourced_id, status, date_last_modified, metadata, name, org_type, identifier, parent_sourced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-        )
+        let sql = upsert_sql(
+            "orgs",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "name",
+                "org_type",
+                "identifier",
+                "parent_sourced_id",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&org.sourced_id)
         .bind(status_to_str(&org.status))
         .bind(datetime_to_str(&org.date_last_modified))
@@ -458,10 +499,24 @@ impl OrgRepository for SqliteRepository {
 #[async_trait]
 impl AcademicSessionRepository for SqliteRepository {
     async fn upsert_academic_session(&self, session: &AcademicSession) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO academic_sessions (sourced_id, status, date_last_modified, metadata, title, start_date, end_date, session_type, parent_sourced_id, school_year)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        )
+        let sql = upsert_sql(
+            "academic_sessions",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "title",
+                "start_date",
+                "end_date",
+                "session_type",
+                "parent_sourced_id",
+                "school_year",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&session.sourced_id)
         .bind(status_to_str(&session.status))
         .bind(datetime_to_str(&session.date_last_modified))
@@ -810,24 +865,28 @@ impl UserRepository for SqliteRepository {
     }
 
     async fn get_user_counts(&self) -> Result<UserCounts> {
+        // COUNT, never SUM: SUM over zero rows is NULL, which decoding as an
+        // integer turned into a panic on every fresh install (`chalk status`,
+        // the console dashboard). COUNT(expr) skips NULLs and is 0 on an empty
+        // table — the same answer Postgres' COUNT(*) FILTER gives.
         let row = sqlx::query(
             "SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN role = 'student' THEN 1 ELSE 0 END) as students,
-                SUM(CASE WHEN role = 'teacher' THEN 1 ELSE 0 END) as teachers,
-                SUM(CASE WHEN role = 'administrator' THEN 1 ELSE 0 END) as administrators,
-                SUM(CASE WHEN role NOT IN ('student', 'teacher', 'administrator') THEN 1 ELSE 0 END) as other
-             FROM users"
+                COUNT(CASE WHEN role = 'student' THEN 1 END) as students,
+                COUNT(CASE WHEN role = 'teacher' THEN 1 END) as teachers,
+                COUNT(CASE WHEN role = 'administrator' THEN 1 END) as administrators,
+                COUNT(CASE WHEN role NOT IN ('student', 'teacher', 'administrator') THEN 1 END) as other
+             FROM users",
         )
         .fetch_one(&self.pool)
         .await?;
 
         Ok(UserCounts {
-            total: row.get::<i32, _>("total") as i64,
-            students: row.get::<i32, _>("students") as i64,
-            teachers: row.get::<i32, _>("teachers") as i64,
-            administrators: row.get::<i32, _>("administrators") as i64,
-            other: row.get::<i32, _>("other") as i64,
+            total: row.try_get("total")?,
+            students: row.try_get("students")?,
+            teachers: row.try_get("teachers")?,
+            administrators: row.try_get("administrators")?,
+            other: row.try_get("other")?,
         })
     }
 }
@@ -839,10 +898,22 @@ impl CourseRepository for SqliteRepository {
     async fn upsert_course(&self, course: &Course) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(
-            "INSERT OR REPLACE INTO courses (sourced_id, status, date_last_modified, metadata, title, school_year, course_code, org_sourced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
-        )
+        let sql = upsert_sql(
+            "courses",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "title",
+                "school_year",
+                "course_code",
+                "org_sourced_id",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&course.sourced_id)
         .bind(status_to_str(&course.status))
         .bind(datetime_to_str(&course.date_last_modified))
@@ -1020,10 +1091,24 @@ impl ClassRepository for SqliteRepository {
     async fn upsert_class(&self, class: &Class) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(
-            "INSERT OR REPLACE INTO classes (sourced_id, status, date_last_modified, metadata, title, class_code, class_type, location, course_sourced_id, school_sourced_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-        )
+        let sql = upsert_sql(
+            "classes",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "title",
+                "class_code",
+                "class_type",
+                "location",
+                "course_sourced_id",
+                "school_sourced_id",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&class.sourced_id)
         .bind(status_to_str(&class.status))
         .bind(datetime_to_str(&class.date_last_modified))
@@ -1193,10 +1278,25 @@ fn enrollment_from_row(r: &sqlx::sqlite::SqliteRow) -> Enrollment {
 #[async_trait]
 impl EnrollmentRepository for SqliteRepository {
     async fn upsert_enrollment(&self, enrollment: &Enrollment) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO enrollments (sourced_id, status, date_last_modified, metadata, user_sourced_id, class_sourced_id, school_sourced_id, role, is_primary, begin_date, end_date)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
-        )
+        let sql = upsert_sql(
+            "enrollments",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "user_sourced_id",
+                "class_sourced_id",
+                "school_sourced_id",
+                "role",
+                "is_primary",
+                "begin_date",
+                "end_date",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&enrollment.sourced_id)
         .bind(status_to_str(&enrollment.status))
         .bind(datetime_to_str(&enrollment.date_last_modified))
@@ -1273,10 +1373,31 @@ impl EnrollmentRepository for SqliteRepository {
 #[async_trait]
 impl DemographicsRepository for SqliteRepository {
     async fn upsert_demographics(&self, demo: &Demographics) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO demographics (sourced_id, status, date_last_modified, metadata, birth_date, sex, american_indian_or_alaska_native, asian, black_or_african_american, native_hawaiian_or_other_pacific_islander, white, demographic_race_two_or_more_races, hispanic_or_latino_ethnicity, country_of_birth_code, state_of_birth_abbreviation, city_of_birth, public_school_residence_status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
-        )
+        let sql = upsert_sql(
+            "demographics",
+            &[
+                "sourced_id",
+                "status",
+                "date_last_modified",
+                "metadata",
+                "birth_date",
+                "sex",
+                "american_indian_or_alaska_native",
+                "asian",
+                "black_or_african_american",
+                "native_hawaiian_or_other_pacific_islander",
+                "white",
+                "demographic_race_two_or_more_races",
+                "hispanic_or_latino_ethnicity",
+                "country_of_birth_code",
+                "state_of_birth_abbreviation",
+                "city_of_birth",
+                "public_school_residence_status",
+            ],
+            "sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&demo.sourced_id)
         .bind(status_to_str(&demo.status))
         .bind(datetime_to_str(&demo.date_last_modified))
@@ -1757,9 +1878,13 @@ impl PicturePasswordRepository for SqliteRepository {
     async fn upsert_picture_password(&self, pp: &PicturePassword) -> Result<()> {
         let sequence_json = serde_json::to_string(&pp.image_sequence)
             .map_err(|e| crate::error::ChalkError::Serialization(e.to_string()))?;
-        sqlx::query(
-            "INSERT OR REPLACE INTO picture_passwords (user_sourced_id, image_sequence) VALUES (?1, ?2)"
-        )
+        let sql = upsert_sql(
+            "picture_passwords",
+            &["user_sourced_id", "image_sequence"],
+            "user_sourced_id",
+            &[],
+        );
+        super::dyn_query(&sql)
         .bind(&pp.user_sourced_id)
         .bind(&sequence_json)
         .execute(&self.pool)
@@ -1876,10 +2001,25 @@ impl IdpAuthLogRepository for SqliteRepository {
 #[async_trait]
 impl GoogleSyncStateRepository for SqliteRepository {
     async fn upsert_sync_state(&self, state: &GoogleSyncUserState) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO google_sync_state (user_sourced_id, google_id, google_email, google_ou, field_hash, sync_status, last_synced_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-        )
+        // `created_at` is kept on conflict, as Postgres does: it records when
+        // the user was first synced, not when the row was last touched.
+        let sql = upsert_sql(
+            "google_sync_state",
+            &[
+                "user_sourced_id",
+                "google_id",
+                "google_email",
+                "google_ou",
+                "field_hash",
+                "sync_status",
+                "last_synced_at",
+                "created_at",
+                "updated_at",
+            ],
+            "user_sourced_id",
+            &["created_at"],
+        );
+        super::dyn_query(&sql)
         .bind(&state.user_sourced_id)
         .bind(&state.google_id)
         .bind(&state.google_email)
@@ -2520,10 +2660,12 @@ impl OidcCodeRepository for SqliteRepository {
     }
 
     async fn delete_expired_oidc_codes(&self) -> Result<u64> {
-        let result =
-            sqlx::query("DELETE FROM oidc_authorization_codes WHERE expires_at < datetime('now')")
-                .execute(&self.pool)
-                .await?;
+        // Bound in the RFC 3339 shape `create_oidc_code` writes, never
+        // `datetime('now')`: see `DriverParity.tla` (ComparisonsAgree).
+        let result = sqlx::query("DELETE FROM oidc_authorization_codes WHERE expires_at < ?1")
+            .bind(datetime_to_str(&Utc::now()))
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected())
     }
 }
@@ -2547,10 +2689,15 @@ impl PortalSessionRepository for SqliteRepository {
     }
 
     async fn get_portal_session(&self, id: &str) -> Result<Option<PortalSession>> {
+        // `expires_at` is RFC 3339 text ("…T10:00:00+00:00") and SQLite's
+        // `datetime('now')` is "… 10:30:00": within one UTC day the space
+        // sorts below the `T`, so comparing the two returned a session that
+        // had expired earlier the same day. Bind now in the stored shape.
         let row = sqlx::query(
-            "SELECT id, user_sourced_id, created_at, expires_at FROM portal_sessions WHERE id = ?1 AND expires_at > datetime('now')"
+            "SELECT id, user_sourced_id, created_at, expires_at FROM portal_sessions WHERE id = ?1 AND expires_at > ?2"
         )
         .bind(id)
+        .bind(datetime_to_str(&Utc::now()))
         .fetch_optional(&self.pool)
         .await?;
 
@@ -2571,7 +2718,8 @@ impl PortalSessionRepository for SqliteRepository {
     }
 
     async fn delete_expired_portal_sessions(&self) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM portal_sessions WHERE expires_at < datetime('now')")
+        let result = sqlx::query("DELETE FROM portal_sessions WHERE expires_at < ?1")
+            .bind(datetime_to_str(&Utc::now()))
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
@@ -4500,9 +4648,11 @@ impl AssetRepository for SqliteRepository {
     }
 
     async fn upsert_asset(&self, asset: &Asset) -> Result<()> {
-        let sql = format!(
-            "INSERT OR REPLACE INTO assets ({ASSET_COLUMNS}) VALUES ({ASSET_INSERT_PLACEHOLDERS})"
-        );
+        // In place: `asset_events.asset_id` is ON DELETE RESTRICT, so a
+        // delete-and-reinsert fails for any asset with history (see
+        // `upsert_sql`). The whole row is still the caller's, as documented.
+        let columns: Vec<&str> = ASSET_COLUMNS.split(',').map(str::trim).collect();
+        let sql = upsert_sql("assets", &columns, "id", &[]);
         bind_asset(super::dyn_query(&sql), asset)
             .execute(&self.pool)
             .await?;
@@ -5182,6 +5332,18 @@ impl ConsoleUserRepository for SqliteRepository {
         .bind(id)
         .bind(expected)
         .bind(replacement)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn claim_totp_step(&self, id: &str, step: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE console_users SET totp_last_step = ?2 \
+             WHERE id = ?1 AND (totp_last_step IS NULL OR totp_last_step < ?2)",
+        )
+        .bind(id)
+        .bind(step)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
