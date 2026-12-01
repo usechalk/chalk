@@ -566,6 +566,7 @@ fn conforms_to_tla_console_authorization() {
             .iter()
             .map(|p| p.as_str()),
     );
+    let public_path_routes = spec.strings("PublicPathRoutes");
     let Value::Set(rows) = spec.value("RouteTable") else {
         panic!("RouteTable is a set");
     };
@@ -584,6 +585,16 @@ fn conforms_to_tla_console_authorization() {
             (kind.as_str(), perm.as_str()),
             "{method} {path}"
         );
+        // A declared route under a public path skips the gate, so the spec
+        // must know it as one whose handler authorizes itself.
+        if kind == "read" || kind == "write" {
+            let concrete = path.replace("{id}", "some-id");
+            assert_eq!(
+                crate::auth::is_public_path(&concrete),
+                public_path_routes.contains(path.as_str()),
+                "{path}"
+            );
+        }
     }
 }
 
@@ -771,14 +782,11 @@ async fn a_disabled_account_is_signed_out_on_its_next_request() {
         fx.repo.get_admin_session(&token).await.unwrap().is_none(),
         "the session is gone, not just refused"
     );
-    assert!(
-        !crate::auth::has_admin_session(&fx.state, &{
-            let mut h = axum::http::HeaderMap::new();
-            h.insert("cookie", format!("chalk_session={token}").parse().unwrap());
-            h
-        })
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", format!("chalk_session={token}").parse().unwrap());
+    assert!(crate::auth::admin_principal(&fx.state, &headers)
         .await
-    );
+        .is_none());
 }
 
 /// A session naming an account that no longer exists is signed out too.

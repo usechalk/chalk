@@ -589,7 +589,10 @@ async fn a_stale_selection_cannot_claim_a_job_inside_its_retry_delay() {
     // ... worker B claims, runs, fails, and re-queues it for later.
     assert!(repo.claim(&job.id, Utc::now()).await.unwrap());
     let later = Utc::now() + Duration::minutes(5);
-    assert!(repo.requeue(&job.id, Some(later), "transient").await.unwrap());
+    assert!(repo
+        .requeue(&job.id, Some(later), "transient")
+        .await
+        .unwrap());
 
     assert!(
         !repo.claim(&selected.id, Utc::now()).await.unwrap(),

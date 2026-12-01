@@ -314,9 +314,8 @@ impl<R: ChalkRepository> SyncEngine<R> {
                 Some(_) => Some(ChangeAction::Created),
                 None => None,
             };
-            let ready = |agent: &String| {
-                agent == &user.sourced_id || written.contains(agent.as_str())
-            };
+            let ready =
+                |agent: &String| agent == &user.sourced_id || written.contains(agent.as_str());
             if user.agents.iter().all(ready) {
                 self.repo.upsert_user(user).await?;
             } else {

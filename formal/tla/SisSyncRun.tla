@@ -20,7 +20,8 @@
 (* Properties: statuses move only along SyncTransitions and terminal is   *)
 (* terminal (a completed run is never re-marked failed); counts are       *)
 (* written before completion; entities persist in an order that respects  *)
-(* every foreign-key dependency; the caller is told success exactly when  *)
+(* every foreign-key dependency, self-references (user agents, which may  *)
+(* form cycles) in a second pass; the caller is told success exactly when *)
 (* the run completed; webhooks go out only for completed runs; and every  *)
 (* run settles unless recording the failure itself failed (then the       *)
 (* caller gets the error).                                                *)
@@ -45,6 +46,11 @@ DependsOn == { <<"user", "org">>, <<"course", "org">>, <<"class", "org">>,
                <<"class", "course">>, <<"class", "academic_session">>,
                <<"enrollment", "user">>, <<"enrollment", "class">>,
                <<"demographics", "user">> }
+\* sync::self_referencing: rows that reference rows of the SAME type. A
+\* user's agents are users, and OneRoster allows cycles (a student lists a
+\* guardian who lists the student), so no row order satisfies the foreign
+\* key: these persist in two passes, rows first, then the held-back links.
+SelfReferencing == {"user"}
 
 CONSTANTS Triggers,    \* the CLI and the console
           MaxFailures  \* injected failures per behaviour
@@ -57,6 +63,7 @@ VARIABLES
     status,    \* sync_runs.status per trigger's row (NoRun before it exists)
     pc,        \* where the engine is
     done,      \* entity phases persisted so far, as a count into PersistOrder
+    links,     \* a self-referencing phase's links: none | held | written
     counts,    \* the row's counts were written
     changes,   \* changeset entries accumulated (one per persisted phase)
     result,    \* what the engine returned: none | ok | err
@@ -64,7 +71,7 @@ VARIABLES
     exitOk,    \* `chalk sync` / the console reported success
     failures
 
-vars == <<status, pc, done, counts, changes, result, delivered, exitOk, failures>>
+vars == <<status, pc, done, links, counts, changes, result, delivered, exitOk, failures>>
 
 PCs == {"idle", "fetch", "persist", "passwords", "counts", "complete",
         "read", "markFailed", "returned"}
@@ -73,6 +80,7 @@ TypeOK ==
     /\ status \in [Triggers -> SyncStatuses \cup {NoRun}]
     /\ pc \in [Triggers -> PCs]
     /\ done \in [Triggers -> 0..Steps]
+    /\ links \in [Triggers -> {"none", "held", "written"}]
     /\ counts \in [Triggers -> BOOLEAN]
     /\ changes \in [Triggers -> 0..Steps]
     /\ result \in [Triggers -> {"none", "ok", "err"}]
@@ -84,6 +92,7 @@ Init ==
     /\ status = [t \in Triggers |-> NoRun]
     /\ pc = [t \in Triggers |-> "idle"]
     /\ done = [t \in Triggers |-> 0]
+    /\ links = [t \in Triggers |-> "none"]
     /\ counts = [t \in Triggers |-> FALSE]
     /\ changes = [t \in Triggers |-> 0]
     /\ result = [t \in Triggers |-> "none"]
@@ -103,45 +112,57 @@ Fail(t) ==
     /\ failures < MaxFailures
     /\ failures' = failures + 1
     /\ Go(t, "markFailed")
-    /\ UNCHANGED <<status, done, counts, changes, result, delivered, exitOk>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk>>
 
 \* create_sync_run: the row exists, `running`.
 Start(t) ==
     /\ pc[t] = "idle"
     /\ status' = [status EXCEPT ![t] = "running"]
     /\ Go(t, "fetch")
-    /\ UNCHANGED <<done, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<done, links, counts, changes, result, delivered, exitOk, failures>>
 
 Fetch(t) ==
     /\ pc[t] = "fetch"
     /\ Go(t, "persist")
-    /\ UNCHANGED <<status, done, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures>>
 
 \* One entity phase, in PERSIST_ORDER, each change recorded for the webhook.
+\* A self-referencing phase writes its rows with only the links already
+\* satisfiable and holds the rest back; nothing moves on until they are set.
 Persist(t) ==
     /\ pc[t] = "persist"
     /\ done[t] < Steps
+    /\ links[t] # "held"
     /\ done' = [done EXCEPT ![t] = @ + 1]
     /\ changes' = [changes EXCEPT ![t] = @ + 1]
+    /\ links' = [links EXCEPT ![t] =
+                   IF PersistOrder[done[t] + 1] \in SelfReferencing THEN "held" ELSE @]
     /\ IF done[t] + 1 = Steps THEN Go(t, "passwords") ELSE UNCHANGED pc
     /\ UNCHANGED <<status, counts, result, delivered, exitOk, failures>>
+
+\* Pass two: every row of the type now exists, so the held links can be set.
+PersistLinks(t) ==
+    /\ pc[t] = "persist"
+    /\ links[t] = "held"
+    /\ links' = [links EXCEPT ![t] = "written"]
+    /\ UNCHANGED <<status, pc, done, counts, changes, result, delivered, exitOk, failures>>
 
 Passwords(t) ==
     /\ pc[t] = "passwords"
     /\ Go(t, "counts")
-    /\ UNCHANGED <<status, done, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, delivered, exitOk, failures>>
 
 WriteCounts(t) ==
     /\ pc[t] = "counts"
     /\ counts' = [counts EXCEPT ![t] = TRUE]
     /\ Go(t, "complete")
-    /\ UNCHANGED <<status, done, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<status, done, links, changes, result, delivered, exitOk, failures>>
 
 Complete(t) ==
     /\ pc[t] = "complete"
     /\ SetStatus(t, "completed")
     /\ Go(t, "read")
-    /\ UNCHANGED <<done, counts, changes, result, delivered, exitOk, failures>>
+    /\ UNCHANGED <<done, links, counts, changes, result, delivered, exitOk, failures>>
 
 \* Read the settled row back. If THAT fails the run stays completed and the
 \* caller gets the error -- it is never re-marked failed.
@@ -153,7 +174,7 @@ ReadBack(t) ==
           /\ result' = [result EXCEPT ![t] = "err"]
     /\ (result'[t] = "ok") => UNCHANGED failures
     /\ Go(t, "returned")
-    /\ UNCHANGED <<status, done, counts, changes, delivered, exitOk>>
+    /\ UNCHANGED <<status, done, links, counts, changes, delivered, exitOk>>
 
 \* Record the failure. If even that write fails, the original error is
 \* returned and the row stays `running` (no sweeper exists for sync_runs).
@@ -169,7 +190,7 @@ MarkFailed(t) ==
           /\ result' = [result EXCEPT ![t] = "err"]
           /\ UNCHANGED status
     /\ Go(t, "returned")
-    /\ UNCHANGED <<done, counts, delivered, exitOk>>
+    /\ UNCHANGED <<done, links, counts, delivered, exitOk>>
 
 \* The caller: success, and webhook delivery, only for a completed run.
 Report(t) ==
@@ -178,10 +199,10 @@ Report(t) ==
     /\ delivered' = [delivered EXCEPT ![t] =
                        result[t] = "ok" /\ status[t] = "completed" /\ changes[t] > 0]
     /\ Go(t, "idle")
-    /\ UNCHANGED <<status, done, counts, changes, result, failures>>
+    /\ UNCHANGED <<status, done, links, counts, changes, result, failures>>
 
 Step(t) ==
-    \/ Fetch(t) \/ Persist(t) \/ Passwords(t) \/ WriteCounts(t)
+    \/ Fetch(t) \/ Persist(t) \/ PersistLinks(t) \/ Passwords(t) \/ WriteCounts(t)
     \/ Complete(t) \/ ReadBack(t) \/ MarkFailed(t) \/ Report(t)
 
 \* Each trigger runs one sync.
@@ -204,7 +225,13 @@ TerminalIsFinal ==
     [][\A t \in Triggers : status[t] \in TerminalStatuses => status'[t] = status[t]]_vars
 
 CompletedHasCounts ==
-    \A t \in Triggers : status[t] = "completed" => (counts[t] /\ done[t] = Steps)
+    \A t \in Triggers : status[t] = "completed" => (counts[t] /\ done[t] = Steps /\ links[t] = "written")
+
+\* Links are only set once every row of their type is written: a payload
+\* whose agents form a cycle, in any order, never trips the foreign key.
+LinksAfterAllRows ==
+    \A t \in Triggers : links[t] = "written" =>
+        \A e \in SelfReferencing : EntityIndex(e) <= done[t]
 
 \* Every phase persisted so far has every row it references persisted first.
 DependenciesPersistedFirst ==

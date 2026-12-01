@@ -23,6 +23,10 @@ use crate::AppState;
 /// no mailer, no public URL, no reachable requester — and when a survey was
 /// already sent for this ticket. Resolving is the trigger, but a re-resolve
 /// must not be a second ask.
+///
+/// A survey whose email the transport refused is withdrawn, so the next
+/// resolve asks again. (It used to stay: counted as sent on the analytics
+/// page, blocking every later attempt, with nobody ever holding its links.)
 pub async fn send_survey_on_resolve(state: &Arc<AppState>, ticket_id: &str) {
     let (Some(csat), Some(mailer), Some(tickets)) = (
         state.csat.clone(),
@@ -96,6 +100,9 @@ pub async fn send_survey_on_resolve(state: &Arc<AppState>, ticket_id: &str) {
     );
     if let Err(e) = mailer.send_email(&message).await {
         tracing::error!("could not send CSAT survey for ticket {ticket_id} to {to}: {e}");
+        if let Err(e) = csat.withdraw_csat(&survey.token).await {
+            tracing::error!("could not withdraw the unsent CSAT survey for {ticket_id}: {e}");
+        }
     }
 }
 

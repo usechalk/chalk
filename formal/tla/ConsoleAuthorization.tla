@@ -101,8 +101,14 @@ RouteTable == {
     <<"POST", "/logout", "self", "">>,
     <<"GET", "/login", "public", "">>,
     <<"POST", "/an/undeclared/surface", "undeclared", "">>,
-    <<"GET", "/an/undeclared/page", "undeclared", "">>
+    <<"GET", "/an/undeclared/page", "undeclared", "">>,
+    <<"GET", "/attachments/{id}", "read", "tickets.view">>
 }
+
+\* Declared routes that sit under a public path (is_public_path), so the
+\* gate never runs and the handler must apply the declaration itself
+\* (ticket_files::may_see -> console_may_see).
+PublicPathRoutes == {"/attachments/{id}"}
 
 \* What a store error resolves to: no permissions, no schools.
 FailClosedPermissions == {}
@@ -145,7 +151,8 @@ Snap(st, ro, as, si, un) ==
 Pcs == {"idle", "read_access", "read_set", "decide", "handler", "denied", "signed_out",
         "unavailable"}
 
-ReqRec == [pc: Pcs, route: RouteTable, setId: SetNames \cup {NoSet}, ro: Roles,
+ReqRec == [pc: Pcs, route: RouteTable, target: Everywhere,
+           setId: SetNames \cup {NoSet}, ro: Roles,
            perms: SUBSET Permissions, vis: SUBSET Everywhere, err: BOOLEAN,
            seen: SUBSET [status: {"active", "disabled"},
                          perms: SUBSET Permissions, vis: SUBSET Everywhere]]
@@ -159,7 +166,8 @@ TypeOK ==
     /\ setExists \in [SetNames -> BOOLEAN]
     /\ req \in [Reqs -> ReqRec]
 
-Idle == [pc |-> "idle", route |-> <<"GET", "/login", "public", "">>, setId |-> NoSet,
+Idle == [pc |-> "idle", route |-> <<"GET", "/login", "public", "">>, target |-> "a",
+         setId |-> NoSet,
          ro |-> "read_only", perms |-> {}, vis |-> {}, err |-> FALSE, seen |-> {}]
 
 Init ==
@@ -215,10 +223,13 @@ DeleteSet(s) ==
 
 \* ---- The request pipeline (auth_middleware + resolve_principal) ---------
 
-Start(r, t) ==
+\* A request for route t about a row at school g (only the self-authorizing
+\* routes look at a row before the handler; the rest use "a").
+Start(r, t, g) ==
     /\ req[r].pc = "idle"
+    /\ (t[2] \in PublicPathRoutes) \/ g = "a"
     /\ req' = [req EXCEPT ![r] = [Idle EXCEPT !.pc = "read_access", !.route = t,
-                 !.seen = {Snap(status, role, assigned, sites, unscoped)}]]
+                 !.target = g, !.seen = {Snap(status, role, assigned, sites, unscoped)}]]
     /\ UNCHANGED <<status, role, assigned, sites, unscoped, setExists>>
 
 \* get_console_access: role, status, set id and site grants in ONE
@@ -258,10 +269,21 @@ Allowed(t, perms) ==
       [] t[3] \in {"read", "write"} -> t[4] \in perms
       [] OTHER -> t[1] \in SafeMethods
 
+\* The ticket boundary a principal's scope bridges to (to_ticket_scope +
+\* TicketScope::permits): a scoped account never sees school-less rows.
+TicketVisible(g, vis) == IF vis = Everywhere THEN TRUE ELSE g \in vis \ {"null"}
+
+\* console_may_see: what a self-authorizing handler demands of a console
+\* principal — the declared permission and the row inside the boundary.
+HandlerAllows(t, perms, vis, g) == t[4] \in perms /\ TicketVisible(g, vis)
+
 Decide(r) ==
     /\ req[r].pc = "decide"
     /\ req' = [req EXCEPT ![r].pc =
-                 IF Allowed(req[r].route, req[r].perms) THEN "handler" ELSE "denied"]
+                 IF IF req[r].route[2] \in PublicPathRoutes
+                    THEN HandlerAllows(req[r].route, req[r].perms, req[r].vis, req[r].target)
+                    ELSE Allowed(req[r].route, req[r].perms)
+                 THEN "handler" ELSE "denied"]
     /\ UNCHANGED <<status, role, assigned, sites, unscoped, setExists>>
 
 Finish(r) ==
@@ -275,7 +297,7 @@ Next ==
     \/ Toggle
     \/ \E s \in SetNames : CreateSet(s) \/ DeleteSet(s)
     \/ \E r \in Reqs :
-          \/ \E t \in RouteTable : Start(r, t)
+          \/ \E t \in RouteTable, g \in Everywhere : Start(r, t, g)
           \/ ReadAccess(r) \/ ReadSet(r) \/ Decide(r) \/ Finish(r)
 
 Fairness == \A r \in Reqs :
@@ -298,6 +320,13 @@ NoWidening ==
 PermissionRequired ==
     \A r \in Reqs : (req[r].pc = "handler" /\ req[r].route[3] \in {"read", "write"})
         => req[r].route[4] \in req[r].perms
+
+\* A route under a public path still demands its declaration, applied by
+\* its handler: a console session reaches an attachment only with
+\* tickets.view and the ticket inside its boundary.
+PublicPathsAuthorizeThemselves ==
+    \A r \in Reqs : (req[r].pc = "handler" /\ req[r].route[2] \in PublicPathRoutes)
+        => (req[r].route[4] \in req[r].perms /\ TicketVisible(req[r].target, req[r].vis))
 
 \* A store error grants nothing and sees nothing.
 FailClosed ==

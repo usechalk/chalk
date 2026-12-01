@@ -65,17 +65,7 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
         println!("Provider: {}", connector.provider_name());
         println!("Base URL: {}", config.sis.base_url);
 
-        match connector.test_connection().await {
-            Ok(()) => {
-                println!("Connection test: SUCCESS");
-                info!("Dry run connection test passed");
-            }
-            Err(e) => {
-                println!("Connection test: FAILED - {e}");
-                error!("Dry run connection test failed: {e}");
-            }
-        }
-        return Ok(());
+        return dry_run_verdict(connector.test_connection().await);
     }
 
     // Full sync
@@ -159,6 +149,24 @@ pub async fn run(config_path: &str, dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The dry run's verdict. A failed connection test exits non-zero, like a
+/// failed sync — it used to print FAILED and exit 0, so a script checking
+/// credentials with `chalk sync --dry-run` never saw the failure.
+fn dry_run_verdict(test: chalk_core::error::Result<()>) -> anyhow::Result<()> {
+    match test {
+        Ok(()) => {
+            println!("Connection test: SUCCESS");
+            info!("Dry run connection test passed");
+            Ok(())
+        }
+        Err(e) => {
+            println!("Connection test: FAILED - {e}");
+            error!("Dry run connection test failed: {e}");
+            Err(anyhow::anyhow!("SIS connection test failed: {e}"))
+        }
+    }
+}
+
 /// Why a returned run is not a success, or `None` when it completed. Anything
 /// but `completed` is a failure to report: a run still `running` here means
 /// the engine could not settle it.
@@ -202,6 +210,16 @@ mod tests {
         assert!(failure_of(&run(SyncStatus::Running, None))
             .unwrap()
             .contains("running"));
+    }
+
+    #[test]
+    fn a_failed_dry_run_connection_test_exits_non_zero() {
+        assert!(dry_run_verdict(Ok(())).is_ok());
+        let err = dry_run_verdict(Err(chalk_core::error::ChalkError::Sync(
+            "401 from PowerSchool".into(),
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("401 from PowerSchool"));
     }
 
     /// The spec this command's exit status is modelled in.

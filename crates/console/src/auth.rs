@@ -71,7 +71,7 @@ const PUBLIC_PATHS: &[&str] = &[
 ];
 
 /// Check if a path should bypass session authentication.
-fn is_public_path(path: &str) -> bool {
+pub(crate) fn is_public_path(path: &str) -> bool {
     PUBLIC_PATHS.iter().any(|p| path.starts_with(p))
 }
 

@@ -68,7 +68,7 @@ async fn fixture() -> Fx {
     let tickets: Arc<dyn TicketRepository> = repo.clone();
     let chalk_repo: Arc<dyn ChalkRepository> = repo.clone();
 
-    // A password is set, so `has_admin_session` does not take the
+    // A password is set, so `admin_principal` does not take the
     // local-development shortcut and the tests exercise the real check.
     let mut config = ChalkConfig::generate_default();
     config.chalk.admin_password_hash = Some("$argon2id$fake".into());

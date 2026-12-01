@@ -1574,8 +1574,10 @@ pub async fn analytics_page(
 
     // CSAT: sent/answered/average. Absent repository shows as zero sent, and
     // the card stays hidden.
+    // Scoped like every other figure here: a site account sees its own
+    // schools' satisfaction, not the district's.
     let csat_stats = match state.csat.as_ref() {
-        Some(repo) => repo.csat_stats().await.ok(),
+        Some(repo) => repo.csat_stats(&scope).await.ok(),
         None => None,
     };
     let (csat_sent, csat_responded, csat_average) = match csat_stats {

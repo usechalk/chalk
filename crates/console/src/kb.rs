@@ -13,14 +13,41 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chalk_core::models::kb::KbArticle;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::AppState;
 
 pub const KB_PATH: &str = "/kb";
 pub const PORTAL_KB_PATH: &str = "/help/kb";
+
+/// The value the "Published" checkbox submits.
+pub const PUBLISH_CHECKED: &str = "1";
+
+/// Shown, with the form still filled in, when a save lost the race.
+pub const STALE_EDIT: &str = "Someone else saved this article after you opened it, so your \
+     changes were not saved. Their version is live now; saving this form again will \
+     replace it with yours.";
+
+/// The status a stale save answers with: the edit conflicts with the
+/// article as it now is.
+pub const STALE_EDIT_STATUS: StatusCode = StatusCode::CONFLICT;
+
+/// The version an edit form carries: the article's `updated_at`, exactly.
+fn version_token(updated_at: DateTime<Utc>) -> String {
+    updated_at.to_rfc3339()
+}
+
+/// Read a submitted version back. Missing or garbled is `None`, which no
+/// stored version equals, so such a save is refused rather than trusted.
+fn parse_version(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
 
 // ---------------------------------------------------------------------------
 // Console: authoring
@@ -64,6 +91,11 @@ struct KbEditTemplate {
     title: String,
     body: String,
     published: bool,
+    /// The `updated_at` this form was loaded from; the save is refused if
+    /// the article has moved on since.
+    version: String,
+    /// Why the form came back instead of saving; empty on a fresh load.
+    error: String,
     csrf_token: String,
 }
 
@@ -140,8 +172,14 @@ pub async fn index(
 pub struct ArticleForm {
     title: String,
     body: String,
-    /// `"1"` publishes; anything else keeps or returns it to draft.
+    /// [`PUBLISH_CHECKED`] publishes; anything else keeps or returns it to
+    /// draft.
     published: String,
+    /// The version the edit form was loaded from (absent on create).
+    version: String,
+    /// Echoed back when the form is re-shown: a POST handler has no fresh
+    /// token, and the one that arrived is the one the browser's cookie holds.
+    csrf_token: String,
 }
 
 /// `POST /kb` — create an article. Publishing is a checkbox on the same form,
@@ -162,7 +200,7 @@ pub async fn create(
         .into_response();
     }
     let mut article = KbArticle::draft(uuid::Uuid::new_v4().to_string(), title, body);
-    article.published = form.published.trim() == "1";
+    article.published = form.published.trim() == PUBLISH_CHECKED;
     match repo.create_kb_article(&article).await {
         Ok(()) => Redirect::to(&format!("{KB_PATH}?ok=Saved.")).into_response(),
         Err(e) => {
@@ -185,9 +223,11 @@ pub async fn edit_page(
         Ok(Some(a)) => KbEditTemplate {
             nav: crate::nav::Nav::new(&state.config, "kb"),
             id: a.id,
+            version: version_token(a.updated_at),
             title: a.title,
             body: a.body,
             published: a.published,
+            error: String::new(),
             csrf_token: csrf.0,
         }
         .into_response(),
@@ -199,7 +239,8 @@ pub async fn edit_page(
     }
 }
 
-/// `POST /kb/{id}` — update title/body/published.
+/// `POST /kb/{id}` — update title/body/published, if nobody else has saved
+/// since this form was loaded.
 pub async fn update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -221,9 +262,32 @@ pub async fn update(
     }
     article.title = title.to_string();
     article.body = body.to_string();
-    article.published = form.published.trim() == "1";
-    match repo.update_kb_article(&article).await {
-        Ok(()) => Redirect::to(&format!("{KB_PATH}?ok=Saved.")).into_response(),
+    article.published = form.published.trim() == PUBLISH_CHECKED;
+    // A version that cannot be read matches nothing stored, so it is refused
+    // like a stale one rather than treated as "overwrite whatever is there".
+    let expected = parse_version(&form.version).unwrap_or(DateTime::<Utc>::MIN_UTC);
+    match repo.update_kb_article(&article, expected).await {
+        Ok(true) => Redirect::to(&format!("{KB_PATH}?ok=Saved.")).into_response(),
+        // Somebody saved (or deleted it) in between. Nothing was written;
+        // give the form back with what they typed, carrying the version that
+        // is live now so a deliberate second save is possible.
+        Ok(false) => match repo.get_kb_article(&id).await {
+            Ok(Some(current)) => (
+                STALE_EDIT_STATUS,
+                KbEditTemplate {
+                    nav: crate::nav::Nav::new(&state.config, "kb"),
+                    id: current.id,
+                    title: article.title,
+                    body: article.body,
+                    published: article.published,
+                    version: version_token(current.updated_at),
+                    error: STALE_EDIT.to_string(),
+                    csrf_token: form.csrf_token,
+                },
+            )
+                .into_response(),
+            _ => article_not_found(),
+        },
         Err(e) => {
             tracing::error!("could not update KB article {id}: {e}");
             Redirect::to(&format!("{KB_PATH}?err=That+could+not+be+saved.")).into_response()

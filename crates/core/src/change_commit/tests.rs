@@ -1423,9 +1423,18 @@ fn every_drift_checked_column_has_a_commit_rule() {
     for column in crate::models::change_set::DRIFT_CHECKED_COLUMNS {
         let (op, value) = match *column {
             "assigned_user_sourced_id" => (ChangeSetOp::Assign, "u-1".to_string()),
-            "status" => (ChangeSetOp::ChangeStatus, AssetStatus::Active.as_str().to_string()),
-            "match_state" => (ChangeSetOp::UpdateField, MatchState::Manual.as_str().to_string()),
-            "asset_type" => (ChangeSetOp::UpdateField, AssetType::Laptop.as_str().to_string()),
+            "status" => (
+                ChangeSetOp::ChangeStatus,
+                AssetStatus::Active.as_str().to_string(),
+            ),
+            "match_state" => (
+                ChangeSetOp::UpdateField,
+                MatchState::Manual.as_str().to_string(),
+            ),
+            "asset_type" => (
+                ChangeSetOp::UpdateField,
+                AssetType::Laptop.as_str().to_string(),
+            ),
             "purchase_date" | "warranty_expires" => {
                 (ChangeSetOp::UpdateField, "2026-01-31".to_string())
             }
@@ -1464,7 +1473,13 @@ async fn a_vendor_change_commits() {
         .unwrap();
     assert_eq!(outcome.applied, 1);
     assert_eq!(
-        f.assets.get_asset("a").await.unwrap().unwrap().vendor.as_deref(),
+        f.assets
+            .get_asset("a")
+            .await
+            .unwrap()
+            .unwrap()
+            .vendor
+            .as_deref(),
         Some("CDW")
     );
 }

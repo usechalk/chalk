@@ -389,3 +389,78 @@ async fn an_unknown_provider_fails_loudly_rather_than_silently_dropping_mail() {
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+/// Regression: a photo mailed as a *reply* was filed with no comment,
+/// detached from the message it arrived with; a first message's files still
+/// belong to the ticket itself.
+#[tokio::test]
+async fn an_emailed_replys_attachment_belongs_to_that_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture().await;
+    let store: Arc<dyn chalk_core::attachments::AttachmentStore> =
+        Arc::new(chalk_core::attachments::FsAttachmentStore::new(dir.path()));
+    let tickets: Arc<dyn TicketRepository> = f.repo.clone();
+    let state = Arc::new(
+        AppState::new(f.state.repo.clone(), f.state.config.clone())
+            .with_tickets(tickets)
+            .with_attachments(store),
+    );
+    let png = "iVBORw0KGgpwbmc="; // "\x89PNG\r\n\x1a\npng", base64
+    let uri = format!("{INBOUND_PATH}?secret={SECRET}");
+    let send = |id: &str, extra: &str| {
+        format!(
+            r#"{{"MessageID":"{id}","From":"lisa@example.edu","Subject":"Screen",
+                "TextBody":"see photo","Headers":[{extra}],
+                "Attachments":[{{"Name":"photo.png","Content":"{png}"}}]}}"#
+        )
+    };
+    let post_to = |body: String| {
+        let state = state.clone();
+        let uri = uri.clone();
+        async move {
+            router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(post_to(send("first@x", "")).await, StatusCode::OK);
+    assert_eq!(
+        post_to(send(
+            "reply@x",
+            r#"{"Name":"In-Reply-To","Value":"<first@x>"}"#
+        ))
+        .await,
+        StatusCode::OK
+    );
+
+    let ticket = f
+        .repo
+        .get_ticket_by_message_id("first@x")
+        .await
+        .unwrap()
+        .expect("the first message raised a ticket");
+    let comments = f.repo.list_comments(&ticket.id, true).await.unwrap();
+    let reply = comments
+        .iter()
+        .find(|c| c.email_message_id.as_deref() == Some("reply@x"))
+        .expect("the reply is on the thread");
+    let files = f.repo.list_attachments(&ticket.id).await.unwrap();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert!(
+        files.iter().any(|a| a.comment_id.is_none()),
+        "the first message's photo is the ticket's own"
+    );
+    assert!(
+        files.iter().any(|a| a.comment_id == Some(reply.id)),
+        "the reply's photo is filed against the reply"
+    );
+}

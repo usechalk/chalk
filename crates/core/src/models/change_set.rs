@@ -304,13 +304,20 @@ pub fn drift_checked_column(field: Option<&str>) -> Option<&'static str> {
 /// `None` when the device still holds what the preview showed; otherwise the
 /// reason the item is failed instead of written. An empty string and an
 /// absent value both read as "nothing", which is how the preview shows them.
-pub fn drift_reason(column: &str, previewed: Option<&str>, current: Option<&str>) -> Option<String> {
+pub fn drift_reason(
+    column: &str,
+    previewed: Option<&str>,
+    current: Option<&str>,
+) -> Option<String> {
     let norm = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
     let (previewed, current) = (norm(previewed), norm(current));
     if previewed == current {
         return None;
     }
-    let show = |v: &Option<String>| v.as_ref().map_or("nothing".to_string(), |s| format!("{s:?}"));
+    let show = |v: &Option<String>| {
+        v.as_ref()
+            .map_or("nothing".to_string(), |s| format!("{s:?}"))
+    };
     Some(format!(
         "changed since preview: {column} is now {}, but the preview showed {}. Nothing \
          was overwritten — plan the change again to see the device as it is now.",
@@ -653,7 +660,11 @@ mod tests {
     #[test]
     fn drift_is_any_difference_from_what_the_preview_showed() {
         assert_eq!(drift_reason("status", Some("active"), Some("active")), None);
-        assert_eq!(drift_reason("notes", None, Some("")), None, "empty is nothing");
+        assert_eq!(
+            drift_reason("notes", None, Some("")),
+            None,
+            "empty is nothing"
+        );
         let reason = drift_reason("assigned_user_sourced_id", None, Some("u-2")).unwrap();
         assert!(reason.contains("changed since preview"));
         assert!(reason.contains("\"u-2\"") && reason.contains("showed nothing"));
@@ -663,8 +674,15 @@ mod tests {
     #[test]
     fn only_known_columns_are_drift_checked() {
         assert_eq!(drift_checked_column(Some("status")), Some("status"));
-        assert_eq!(drift_checked_column(Some("org_unit_path")), None, "Google owns it");
-        assert_eq!(drift_checked_column(Some("status; DROP TABLE assets")), None);
+        assert_eq!(
+            drift_checked_column(Some("org_unit_path")),
+            None,
+            "Google owns it"
+        );
+        assert_eq!(
+            drift_checked_column(Some("status; DROP TABLE assets")),
+            None
+        );
         assert_eq!(drift_checked_column(None), None);
     }
 
