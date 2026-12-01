@@ -207,13 +207,14 @@ async fn a_stale_edit_is_refused_instead_of_overwriting() {
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER, "the first save lands");
 
+    let token = crate::csrf::generate_csrf_token();
     let res = router(f.state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/kb/kb-1")
-                .header("cookie", "chalk_csrf=t0k")
-                .header("x-csrf-token", "t0k")
+                .header("cookie", format!("chalk_csrf={token}"))
+                .header("x-csrf-token", &token)
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(format!(
                     "title=Printers&body=Second+editor%27s+fix.&version={loaded}"

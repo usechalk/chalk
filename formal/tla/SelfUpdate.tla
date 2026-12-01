@@ -98,7 +98,8 @@ DownloadShort(u) ==
     /\ faults' = faults + 1
     /\ UNCHANGED <<exe, start, latest, exit>>
 
-\* The stream breaks: error out, the temp file is dropped, nothing changes.
+\* The stream breaks, or stalls past the client's read timeout: error out,
+\* the temp file is dropped, nothing changes.
 DownloadFails(u) ==
     /\ phase[u] = "downloading"
     /\ faults < MaxFaults

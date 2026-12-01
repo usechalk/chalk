@@ -535,6 +535,39 @@ impl LoginRateLimiter {
     }
 }
 
+/// The address a login attempt is charged to.
+///
+/// Never the LEFTMOST `X-Forwarded-For` entry: the client writes that one, so
+/// keying on it let a script put a fresh made-up address on every attempt
+/// and never run out of tokens. Instead:
+/// - a client that connected straight to us (a public peer address) is
+///   charged to that address, and its headers are ignored;
+/// - behind a reverse proxy (no peer known, or a loopback/private peer) the
+///   RIGHTMOST entry is charged, because that is the one our own proxy
+///   appended from the connection it accepted;
+/// - with neither, the peer itself, if known.
+fn rate_limit_key(forwarded_for: Option<&str>, peer: Option<IpAddr>) -> Option<IpAddr> {
+    fn behind_proxy(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            // ::1, and unique-local fc00::/7.
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+    }
+    match peer {
+        Some(direct) if !behind_proxy(&direct) => Some(direct),
+        _ => forwarded_for
+            .and_then(|header| {
+                header
+                    .rsplit(',')
+                    .map(str::trim)
+                    .find(|entry| !entry.is_empty())
+            })
+            .and_then(|entry| entry.parse().ok())
+            .or(peer),
+    }
+}
+
 /// Build the `429 Too Many Requests` response sent when an IP exceeds its
 /// login budget. Includes `Retry-After` (seconds) per RFC 6585.
 fn too_many_login_attempts(retry_after_secs: u64) -> Response {
@@ -623,11 +656,19 @@ pub async fn login_submit(State(state): State<Arc<AppState>>, req: Request<Body>
     let ip = client_ip(&req);
 
     // Per-IP rate limit. Only applies to POST (the limiter is only invoked
-    // here, never on GET /login). If the IP header parses to an `IpAddr`,
-    // consume a token from its bucket; on miss return 429 with Retry-After.
-    // If the header is missing or unparseable we fail open — this is best-
-    // effort defense in depth, not the primary control.
-    if let Some(parsed) = ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok()) {
+    // here, never on GET /login). Consume a token from the bucket of the
+    // address `rate_limit_key` charges; on miss return 429 with Retry-After.
+    // With no usable address we fail open — this is best-effort defense in
+    // depth, not the primary control.
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let forwarded = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok());
+    if let Some(parsed) = rate_limit_key(forwarded, peer) {
         if let Err(retry_after) = state.login_limiter.check(parsed) {
             warn!("login rate-limit hit for {parsed} (retry_after={retry_after}s)");
             let _ = state
@@ -1840,6 +1881,66 @@ mod tests {
         let ip_new: IpAddr = "10.0.0.10".parse().unwrap();
         limiter.check(ip_new).expect("new ip allowed");
         assert_eq!(limiter.tracked_ips(), 1, "stale entry should be evicted");
+    }
+
+    /// Regression: the limiter keyed on the LEFTMOST X-Forwarded-For entry,
+    /// which the client writes, so rotating it dodged the budget. The entry
+    /// our proxy appended (rightmost) is charged, and a direct public peer
+    /// is charged whatever its headers claim.
+    #[test]
+    fn the_rate_limit_key_cannot_be_chosen_by_the_client() {
+        let proxy: IpAddr = "10.0.0.5".parse().unwrap();
+        let client: IpAddr = "203.0.113.9".parse().unwrap();
+        for spoof in ["1.1.1.1", "8.8.8.8", "not-an-ip"] {
+            let header = format!("{spoof}, 203.0.113.9");
+            assert_eq!(rate_limit_key(Some(&header), Some(proxy)), Some(client));
+            assert_eq!(rate_limit_key(Some(&header), None), Some(client));
+            // Connected directly: the header is the client's own fiction.
+            assert_eq!(rate_limit_key(Some(&header), Some(client)), Some(client));
+        }
+        assert_eq!(rate_limit_key(None, Some(proxy)), Some(proxy));
+        assert_eq!(rate_limit_key(Some(" , "), None), None);
+        let v6_proxy: IpAddr = "fd00::1".parse().unwrap();
+        assert_eq!(
+            rate_limit_key(Some("2001:db8::7"), Some(v6_proxy)),
+            Some("2001:db8::7".parse().unwrap())
+        );
+    }
+
+    /// End to end: rotating the leftmost entry no longer buys more attempts.
+    #[tokio::test]
+    async fn rotating_a_spoofed_forwarded_for_still_hits_the_login_limit() {
+        use crate::{router, AppState};
+        use chalk_core::config::ChalkConfig;
+        use chalk_core::db::repository::ChalkRepository;
+        use chalk_core::db::DatabasePool;
+        use tower::ServiceExt;
+        let pool = DatabasePool::new_sqlite_memory().await.unwrap();
+        let DatabasePool::Sqlite(p) = pool else {
+            unreachable!()
+        };
+        let repo: Arc<dyn ChalkRepository> =
+            Arc::new(chalk_core::db::sqlite::SqliteRepository::new(p));
+        let mut config = ChalkConfig::generate_default();
+        config.chalk.admin_password_hash = Some(hash_password("right").unwrap());
+        let state = Arc::new(AppState::new(repo, config));
+        let mut last = StatusCode::OK;
+        for n in 0..=LOGIN_BUCKET_CAPACITY {
+            last = router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/login")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .header("x-forwarded-for", format!("198.51.100.{n}, 203.0.113.9"))
+                        .body(Body::from("password=wrong"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[test]

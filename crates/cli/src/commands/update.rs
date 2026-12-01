@@ -140,10 +140,24 @@ async fn run_against(api_url: &str, check_only: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn check_latest_release(api_url: &str) -> anyhow::Result<GitHubRelease> {
-    let client = reqwest::Client::builder()
+/// A connection must open within this...
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// ...and, once open, data must keep arriving within this.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The client every `chalk update` request uses. It had no timeouts, so a
+/// stalled connection hung the command forever. A whole-request timeout
+/// would cut off a slow but healthy download; a stall is what is bounded.
+fn http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .user_agent(format!("chalk/{CURRENT_VERSION}"))
-        .build()?;
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()?)
+}
+
+async fn check_latest_release(api_url: &str) -> anyhow::Result<GitHubRelease> {
+    let client = http_client()?;
 
     info!("Checking GitHub for latest release");
 
@@ -175,9 +189,7 @@ fn verify_size(written: u64, expected: u64) -> anyhow::Result<()> {
 }
 
 async fn download_and_replace(url: &str, expected_size: u64) -> anyhow::Result<()> {
-    let client = reqwest::Client::builder()
-        .user_agent(format!("chalk/{CURRENT_VERSION}"))
-        .build()?;
+    let client = http_client()?;
 
     let response = client
         .get(url)
