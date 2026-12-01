@@ -201,7 +201,22 @@ impl<R: ChalkRepository + ?Sized> GoogleSyncEngine<R> {
     /// after creating or suspending accounts.
     pub async fn run_sync(&self, dry_run: bool) -> Result<SyncSummary> {
         let run = self.repo.create_google_sync_run(dry_run).await?;
-        let run_id = run.id;
+        self.run_sync_in(run.id, dry_run).await
+    }
+
+    /// Run a sync recorded on a row the caller already opened with
+    /// `create_google_sync_run(dry_run)` and has not touched since. The engine
+    /// adopts that row: it is the one the single-live-run guard excludes as
+    /// "this run" and the one marked `completed` or `failed` at the end.
+    ///
+    /// The console runner opens its row before building the engine, so that
+    /// a bad key or missing setting still shows up in the History tab. It
+    /// used to call [`Self::run_sync`] after that, which opened a second
+    /// row, and the guard then saw the runner's own row as another live run
+    /// and refused: every console and hosted Google sync failed with "another
+    /// Google Workspace sync is still running" (GoogleSyncRunGuard
+    /// `RefusedOnlyByAnotherRun`).
+    pub async fn run_sync_in(&self, run_id: i64, dry_run: bool) -> Result<SyncSummary> {
         let mut summary = SyncSummary::new(dry_run);
 
         if is_guarded(dry_run) {
@@ -2077,6 +2092,50 @@ mod tests {
             .unwrap()
             .contains("interrupted"));
         assert_eq!(runs[1].status, GoogleSyncRunStatus::Completed);
+    }
+
+    /// Regression for `RefusedOnlyByAnotherRun` (GoogleSyncRunGuard): the
+    /// console runner opens its row, then hands it to the engine. The engine
+    /// used to open a second row and refuse because of the first, so every
+    /// console and hosted Google sync failed as "still running".
+    #[tokio::test]
+    async fn a_run_adopts_the_row_its_caller_opened_instead_of_refusing() {
+        // A live run: the guard applies, and the caller's own row must never
+        // count as another run. Empty roster, so the unreachable client is
+        // never called.
+        let repo = Arc::new(MockRepo::new(vec![], vec![]));
+        let row = repo.create_google_sync_run(false).await.unwrap();
+        GoogleSyncEngine::new(repo.clone(), unreachable_client(), config_without_ous())
+            .run_sync_in(row.id, false)
+            .await
+            .expect("a run is never refused because of its own row");
+        let runs = repo.runs();
+        assert_eq!(runs.len(), 1, "the engine opened no second row: {runs:?}");
+        assert_eq!(runs[0].id, row.id);
+        assert_eq!(runs[0].status, GoogleSyncRunStatus::Completed);
+    }
+
+    /// Adopting a row does not weaken the guard: another live run still
+    /// makes the adopted run stand down, recorded on the adopted row.
+    #[tokio::test]
+    async fn an_adopted_row_still_stands_down_for_another_live_run() {
+        let repo = Arc::new(MockRepo::new(vec![], vec![]).with_runs(vec![running_run(
+            7,
+            Duration::minutes(5),
+            false,
+        )]));
+        let row = repo.create_google_sync_run(false).await.unwrap();
+        let err = GoogleSyncEngine::new(repo.clone(), unreachable_client(), config_without_ous())
+            .run_sync_in(row.id, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("run #7"), "{err}");
+        let runs = repo.runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].status, GoogleSyncRunStatus::Running);
+        assert_eq!(runs[1].id, row.id);
+        assert_eq!(runs[1].status, GoogleSyncRunStatus::Failed);
     }
 
     /// Regression: `{school}` was filled with the org's sourced id, not its
