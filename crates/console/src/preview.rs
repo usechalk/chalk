@@ -27,7 +27,20 @@
 //! The gate is here, at commit, rather than at plan time: planning is safe, and
 //! a confirmation attached to a harmless step teaches people to click through
 //! it before it ever guards anything.
+//!
+//! # The site boundary, twice
+//!
+//! A plan selects through the principal's boundary
+//! ([`Principal::scope_asset_filter`]), so a building technician's bulk change
+//! covers their buildings, never the district. And every handler that takes a
+//! set id from the URL — the preview, strike-out, commit and discard —
+//! re-judges the *whole* set against the caller on every request
+//! ([`visible_set`]): a set with any device outside their boundary answers
+//! not-found, exactly like a set that does not exist. Re-judged rather than
+//! remembered, because a device can move school between plan and commit, and
+//! because the set may have been planned by somebody else.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use askama::Template;
@@ -35,14 +48,16 @@ use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chalk_core::change_commit::CommitJobPayload;
 use chalk_core::change_plan::{plan_change, PlannedChange, MAX_PLAN_ITEMS};
-use chalk_core::models::asset::{AssetStatus, MatchState};
+use chalk_core::db::repository::{AssetRepository, ChangeSetRepository};
+use chalk_core::models::asset::{Asset, AssetStatus, MatchState};
 use chalk_core::models::change_set::{
-    ChangeSetItem, ChangeSetItemStatus, ChangeSetOp, ChangeSetStatus, RemoteTarget,
+    ChangeSet, ChangeSetItem, ChangeSetItemStatus, ChangeSetOp, ChangeSetStatus, RemoteTarget,
 };
 use chalk_core::models::device_action::{ChangeStatusAction, DeprovisionReason};
 use chalk_core::models::page::{PageRequest, MAX_PAGE_LIMIT};
 use serde::Deserialize;
 
+use crate::authz::Principal;
 use crate::devices::DevicesQuery;
 use crate::AppState;
 
@@ -167,6 +182,7 @@ impl PlanForm {
 pub async fn plan(
     State(state): State<Arc<AppState>>,
     Query(devices_query): Query<DevicesQuery>,
+    axum::Extension(principal): axum::Extension<Principal>,
     axum::Form(form): axum::Form<PlanForm>,
 ) -> Response {
     let (Some(assets), Some(sets)) = (state.assets.clone(), state.change_sets.clone()) else {
@@ -191,13 +207,17 @@ pub async fn plan(
             .collect();
     }
 
+    // Through the boundary, like every listing: the selection is what the
+    // operator was looking at, and they were only ever shown their schools.
+    // Unscoped, a site technician's "all matching" was the whole district.
     match plan_change(
         &assets,
         &sets,
-        &devices_query.to_asset_filter(),
+        &principal.scope_asset_filter(devices_query.to_asset_filter()),
         &change,
         &form.excluded(),
-        ACTOR,
+        // The person, not a shared label: the set records who proposed it.
+        &principal.actor.audit_actor(),
     )
     .await
     {
@@ -413,12 +433,13 @@ pub async fn preview(
     Path(id): Path<String>,
     Query(notice): Query<NoticeQuery>,
     axum::Extension(csrf): axum::Extension<crate::csrf::CsrfToken>,
+    axum::Extension(principal): axum::Extension<Principal>,
 ) -> Response {
     let Some(sets) = state.change_sets.clone() else {
         return not_configured();
     };
 
-    let Ok(Some(set)) = sets.get_change_set(&id).await else {
+    let Some(set) = visible_set(&state, &sets, &principal, &id).await else {
         return not_found();
     };
     let page = match sets
@@ -572,15 +593,16 @@ pub struct ExcludeForm {
 pub async fn exclude(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<Principal>,
     axum::Form(form): axum::Form<ExcludeForm>,
 ) -> Response {
     let Some(sets) = state.change_sets.clone() else {
         return not_configured();
     };
-    match sets.get_change_set(&id).await {
-        Ok(Some(set)) if set.status == ChangeSetStatus::Planned => {}
-        Ok(Some(_)) => return back_to_preview(&id, "settled"),
-        _ => return not_found(),
+    match visible_set(&state, &sets, &principal, &id).await {
+        Some(set) if set.status == ChangeSetStatus::Planned => {}
+        Some(_) => return back_to_preview(&id, "settled"),
+        None => return not_found(),
     }
 
     match sets.exclude_item(&id, form.item_id).await {
@@ -603,13 +625,17 @@ pub async fn exclude(
 pub async fn commit(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<Principal>,
     axum::Form(form): axum::Form<CommitForm>,
 ) -> Response {
     let (Some(sets), Some(jobs)) = (state.change_sets.clone(), state.jobs.clone()) else {
         return not_configured();
     };
 
-    let Ok(Some(set)) = sets.get_change_set(&id).await else {
+    // The boundary is re-judged here, against the devices as they are now,
+    // not trusted from the plan: the set may be someone else's, and a device
+    // planned inside the boundary may have moved school since.
+    let Some(set) = visible_set(&state, &sets, &principal, &id).await else {
         return not_found();
     };
     if set.status != ChangeSetStatus::Planned {
@@ -648,14 +674,18 @@ pub async fn commit(
 }
 
 /// `POST /devices/changes/{id}/discard`
-pub async fn discard(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub async fn discard(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<Principal>,
+) -> Response {
     let Some(sets) = state.change_sets.clone() else {
         return not_configured();
     };
-    match sets.get_change_set(&id).await {
-        Ok(Some(set)) if set.status == ChangeSetStatus::Planned => {}
-        Ok(Some(_)) => return back_to_preview(&id, "settled"),
-        _ => return not_found(),
+    match visible_set(&state, &sets, &principal, &id).await {
+        Some(set) if set.status == ChangeSetStatus::Planned => {}
+        Some(_) => return back_to_preview(&id, "settled"),
+        None => return not_found(),
     }
     match sets.discard_change_set(&id).await {
         Ok(true) => back_to_preview(&id, "discarded"),
@@ -674,10 +704,85 @@ pub async fn discard(State(state): State<Arc<AppState>>, Path(id): Path<String>)
 // Plumbing
 // ---------------------------------------------------------------------------
 
-/// The console authenticates one admin rather than individual staff accounts,
-/// so this is what the audit trail can honestly record. Matching the value the
-/// unmatched queue writes, so history reads consistently.
-const ACTOR: &str = "console:admin";
+/// The site rule for one change-set target, stated once for the CSV import's
+/// per-row check and every re-check of a whole set: an existing device is
+/// inside the boundary when its school is; a new one — which a CSV places at
+/// no school — only with the unassigned-pool grant.
+pub(crate) fn target_in_boundary(principal: &Principal, target: Option<&Asset>) -> bool {
+    principal.permits_school(target.and_then(|a| a.school_org_sourced_id.as_deref()))
+}
+
+/// Whether any item of the set touches something outside the principal's
+/// boundary, judged by [`target_in_boundary`] against the devices as they are
+/// now. A device that no longer exists counts as outside (fail closed), and
+/// so does a set too large to have been read whole.
+pub(crate) async fn set_leaves_boundary(
+    assets: &Arc<dyn AssetRepository>,
+    sets: &Arc<dyn ChangeSetRepository>,
+    principal: &Principal,
+    change_set_id: &str,
+) -> chalk_core::error::Result<bool> {
+    let page = chalk_core::db::repository::fetch_window(0, MAX_PLAN_ITEMS, |page| {
+        sets.list_items(change_set_id, None, page)
+    })
+    .await?;
+    if page.total > page.items.len() as i64 {
+        return Ok(true);
+    }
+    let mut checked: HashSet<&str> = HashSet::new();
+    for item in &page.items {
+        let inside = match (&item.op, item.asset_id.as_deref()) {
+            (ChangeSetOp::Create, _) | (_, None) => target_in_boundary(principal, None),
+            (_, Some(id)) => {
+                if !checked.insert(id) {
+                    continue;
+                }
+                match assets.get_asset(id).await? {
+                    Some(device) => target_in_boundary(principal, Some(&device)),
+                    None => false,
+                }
+            }
+        };
+        if !inside {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The set a by-id request names, as this principal may see it: `None` when
+/// it does not exist **or** any of its items lies outside their boundary,
+/// one answer for both so a request cannot confirm that another school's
+/// change set exists. Unrestricted principals skip the item walk. Every
+/// failure narrows: a store error, or a boundary with no device repository
+/// to judge it by, is not-found.
+async fn visible_set(
+    state: &AppState,
+    sets: &Arc<dyn ChangeSetRepository>,
+    principal: &Principal,
+    id: &str,
+) -> Option<ChangeSet> {
+    let set = match sets.get_change_set(id).await {
+        Ok(Some(set)) => set,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::error!("could not read change set {id}: {e}");
+            return None;
+        }
+    };
+    if principal.scope.schools().is_none() {
+        return Some(set);
+    }
+    let assets = state.assets.as_ref()?;
+    match set_leaves_boundary(assets, sets, principal, id).await {
+        Ok(false) => Some(set),
+        Ok(true) => None,
+        Err(e) => {
+            tracing::error!("could not check change set {id} against a site boundary: {e}");
+            None
+        }
+    }
+}
 
 fn back_to_preview(id: &str, code: &str) -> Response {
     Redirect::to(&format!("{PREVIEW_PATH}/{id}?notice={code}")).into_response()

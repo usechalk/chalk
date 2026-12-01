@@ -1222,13 +1222,57 @@ pub trait GoogleDeviceSyncRepository: Send + Sync {
     async fn upsert_cursor(&self, cursor: &DeviceSyncCursor) -> Result<()>;
 
     /// Open a run row in `running` state and return it with its assigned id.
+    /// Unconditional: the sync engine starts runs through
+    /// [`claim_run`](Self::claim_run), which keeps them single-flight.
     async fn start_run(&self, mode: DeviceSyncMode, dry_run: bool) -> Result<DeviceSyncRun>;
+
+    /// Start a run unless one is already running (`None` then).
+    ///
+    /// First marks rows `running` since before `stale_before` as failed
+    /// (their process is gone, and they would block every later run
+    /// forever), then inserts a `running` row only if no row is running.
+    /// Without this, a crashed run stayed `running` for good, and two
+    /// overlapping runs raced to insert the same devices and failed on the
+    /// unique `google_device_id`. SQLite and Postgres make the insert one
+    /// atomic step (formal/tla/ChromeOsDeviceSync.tla, AtMostOneRunning);
+    /// this default (for test doubles) is the same check without the
+    /// atomicity.
+    async fn claim_run(
+        &self,
+        mode: DeviceSyncMode,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeviceSyncRun>> {
+        let mut in_flight = false;
+        for run in self.list_runs(PageRequest::new(100, 0)).await?.items {
+            if !run.is_running() {
+                continue;
+            }
+            if run.started_at < stale_before {
+                self.finish_run(
+                    run.id,
+                    DeviceSyncRunStatus::Failed,
+                    &run.counters,
+                    Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS),
+                )
+                .await?;
+            } else {
+                in_flight = true;
+            }
+        }
+        if in_flight {
+            return Ok(None);
+        }
+        self.start_run(mode, dry_run).await.map(Some)
+    }
 
     /// Overwrite the counters of an in-flight run, for live progress. All
     /// counters are `i64` bound to `BIGINT` — never narrowed to `i32`.
     async fn update_run_counters(&self, id: i64, counters: &DeviceSyncCounters) -> Result<()>;
 
-    /// Set the terminal status, `completed_at`, final counters and error.
+    /// Set the terminal status, `completed_at`, final counters and error —
+    /// only on a run that is still `running`. A row ends once: a run a claim
+    /// already abandoned stays failed whatever its engine writes later.
     async fn finish_run(
         &self,
         id: i64,

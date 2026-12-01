@@ -908,3 +908,67 @@ async fn the_access_page_refuses_to_render_an_unreadable_grant() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+fn scoped(schools: &[&str], pool: bool) -> Principal {
+    let mut p = Principal::unrestricted(chalk_core::models::console_user::Actor::shared_admin());
+    p.scope = SiteScope::Schools {
+        schools: schools.iter().map(|s| s.to_string()).collect(),
+        include_unscoped: pool,
+    };
+    p
+}
+
+/// The event-log boundary is the asset boundary, stated once: every granted
+/// school at once, the pool exactly with its grant, intersection with a
+/// caller's own list, an impossible id for an empty result, and nothing at
+/// all for the district.
+#[test]
+fn the_event_boundary_is_the_asset_boundary() {
+    use chalk_core::models::asset::{AssetEventFilter, AssetFilter};
+    let tech = scoped(&["org-a", "org-c"], true);
+    let events = tech.scope_event_filter(AssetEventFilter::default());
+    assert_eq!(events.school_org_sourced_ids, ["org-a", "org-c"]);
+    assert!(events.include_unscoped_school);
+    let assets = tech.scope_asset_filter(AssetFilter::default());
+    assert_eq!(assets.school_org_sourced_ids, events.school_org_sourced_ids);
+    assert_eq!(
+        assets.include_unscoped_school,
+        events.include_unscoped_school
+    );
+
+    let narrowed = tech.scope_event_filter(AssetEventFilter {
+        school_org_sourced_ids: vec!["org-c".into(), "org-b".into()],
+        ..Default::default()
+    });
+    assert_eq!(narrowed.school_org_sourced_ids, ["org-c"], "intersection");
+
+    let nobody = scoped(&[], false).scope_event_filter(AssetEventFilter::default());
+    assert_eq!(nobody.school_org_sourced_ids.len(), 1);
+    assert!(nobody.school_org_sourced_ids[0].starts_with('\u{0}'));
+    assert!(!nobody.include_unscoped_school);
+
+    let district = Principal::unrestricted(chalk_core::models::console_user::Actor::shared_admin())
+        .scope_event_filter(AssetEventFilter::default());
+    assert!(district.school_org_sourced_ids.is_empty(), "no boundary");
+}
+
+/// One audit-kind mapping for every page that writes an audit row.
+#[test]
+fn console_actor_kind_maps_admins_and_everyone_else() {
+    use chalk_core::models::asset::ActorKind;
+    use chalk_core::models::console_user::Actor;
+    for role in ConsoleRole::ALL {
+        let actor = Actor {
+            id: "console_user:x".into(),
+            label: "X".into(),
+            role: *role,
+        };
+        let want = if *role == ConsoleRole::Admin {
+            ActorKind::Admin
+        } else {
+            ActorKind::Technician
+        };
+        assert_eq!(console_actor_kind(&actor), want, "{role:?}");
+    }
+    assert_eq!(console_actor_kind(&Actor::shared_admin()), ActorKind::Admin);
+}

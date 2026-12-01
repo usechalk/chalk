@@ -26,14 +26,26 @@
 (* `writes` counts effects that reached the asset or Google (an           *)
 (* indeterminate outcome counts: it may have landed).                     *)
 (*                                                                         *)
+(* Site scope: a plan selects through its planner's boundary; every       *)
+(* handler that takes a set id re-judges the whole set against the caller *)
+(* on each request, so a set reaching outside the boundary -- someone      *)
+(* else's, or one whose device moved school after planning -- is not      *)
+(* found. (The commit worker trusts the enqueue: a move between enqueue   *)
+(* and apply is not re-judged.)                                            *)
+(*                                                                         *)
 (* Properties: at most one live committer per set; a confirmed-applied     *)
 (* item never changes again; a local item is written at most once; a      *)
 (* discarded set is never written; a committed set has no item left       *)
 (* `pending`; a struck-out item is never written while struck out; an     *)
 (* edit made to the device after the preview is never silently written    *)
 (* over (the item is failed "changed since preview"); the                 *)
-(* display status says `interrupted` only for a stale claim; and a live   *)
-(* commit always finishes.                                                 *)
+(* display status says `interrupted` only for a stale claim; no by-id     *)
+(* handler serves a set outside the caller's boundary; and a live commit  *)
+(* always finishes.                                                        *)
+(*                                                                         *)
+(* History: plan selected without the boundary and commit never re-checked *)
+(* it, so a site technician could plan and apply a district-wide change   *)
+(* (NoCrossScopeChangeSet).                                               *)
 (***************************************************************************)
 \* @covers crates/core/src/models/change_set.rs
 \* @covers crates/core/src/change_plan.rs
@@ -70,6 +82,14 @@ DriftCheckedColumns == {"assigned_user_sourced_id", "status", "match_state",
                         "model", "location", "funding_source", "vendor",
                         "po_number", "notes", "purchase_date",
                         "warranty_expires"}
+\* preview.rs: the handlers that take a change-set id from the URL. Each
+\* re-judges the whole set against the caller's site boundary on every
+\* request (visible_set) and answers not-found -- changing nothing -- when
+\* any item's device lies outside it.
+ByIdHandlers == {"preview", "exclude", "commit", "discard"}
+\* The schools each console principal's grant covers: the district, and a
+\* building technician granted school A.
+Scope == [district |-> {"A", "B"}, site |-> {"A"}]
 
 CONSTANTS S1, S2,                          \* change sets
           LocalA, RemoteA, LocalB,         \* items: S1 local, S1 Google, S2 local
@@ -97,6 +117,8 @@ VARIABLES
     overwrote,   \* ghost: a commit wrote over an edit made after the preview
     claimFresh,  \* the claim is inside the liveness window
     claimedOnce, \* claimed_at is set: some commit has claimed this set
+    school,      \* each item's device's school, as it is now
+    crossScope,  \* ghost: a by-id handler acted for a principal outside whose boundary the set reached
     queued,      \* commit jobs waiting per set
     wpc,         \* worker: idle | local | remote | dead
     wset,        \* the set a worker claimed
@@ -106,7 +128,10 @@ VARIABLES
     crashes
 
 vars == <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote,
-          claimFresh, claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
+          claimFresh, claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes,
+          school, crossScope>>
+scopeVars == <<school, crossScope>>
+Principals == DOMAIN Scope
 
 TypeOK ==
     /\ set \in [Sets -> SetStatuses]
@@ -126,9 +151,13 @@ TypeOK ==
     /\ remote \in [Workers -> SUBSET Items]
     /\ jobRunning \in [Workers -> BOOLEAN]
     /\ crashes \in 0..MaxCrashes
+    /\ school \in [Items -> {"A", "B"}]
+    /\ crossScope \in BOOLEAN
 
-\* plan_change: S1 is a fresh plan, every item pending. S2 was planned,
-\* committed and applied earlier.
+\* plan_change: S1 is a fresh plan, every item pending, planned by the site
+\* technician -- its selection ran through their boundary
+\* (scope_asset_filter), so every device it names is at A. S2 was planned,
+\* committed and applied earlier by the district, over a device at B.
 Init ==
     /\ set = [s \in Sets |-> IF s = S2 THEN "committed" ELSE "planned"]
     /\ item = [i \in Items |-> IF i = LocalB THEN "applied" ELSE "pending"]
@@ -147,6 +176,8 @@ Init ==
     /\ remote = [w \in Workers |-> {}]
     /\ jobRunning = [w \in Workers |-> FALSE]
     /\ crashes = 0
+    /\ school = [i \in Items |-> IF Owner(i) = S2 THEN "B" ELSE "A"]
+    /\ crossScope = FALSE
 
 MoveSet(s, to) ==
     /\ <<set[s], to>> \in SetTransitions
@@ -166,30 +197,53 @@ RunningCommitJob(s) == \E w \in Workers : jobRunning[w] /\ wset[w] = s
 
 \* ---- Console tabs (preview.rs) -------------------------------------------
 
+\* The site boundary: every device the set names is at a school p may touch,
+\* judged against the devices as they are now.
+InBoundary(p, s) == \A i \in ItemsOf(s) : school[i] \in Scope[p]
+\* visible_set: a by-id handler serves p only when the whole set is inside
+\* p's boundary; otherwise it answers not-found and nothing happens.
+Served(h, p, s) == h \in ByIdHandlers => InBoundary(p, s)
+\* Record whether a served request reached outside the boundary.
+Note(p, s) == /\ crossScope' = (crossScope \/ ~InBoundary(p, s))
+              /\ UNCHANGED school
+
+\* GET /devices/changes/{id}: reads every item; changes nothing else.
+View(p, s) ==
+    /\ Served("preview", p, s)
+    /\ Note(p, s)
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
+                   queued, wpc, wset, snap, remote, jobRunning, crashes>>
+
 \* exclude_item: one conditional UPDATE -- the item belongs to THIS set, is
 \* still pending, and the set is still planned. The form names any item id.
-Exclude(s, i) ==
+Exclude(p, s, i) ==
+    /\ Served("exclude", p, s)
     /\ set[s] = "planned"
     /\ Owner(i) = s
     /\ item[i] = "pending"
     /\ item' = [item EXCEPT ![i] = "skipped"]
+    /\ Note(p, s)
     /\ UNCHANGED <<set, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* discard_change_set: planned AND never claimed. A re-armed set is planned
 \* again but some of it may have landed -- "Discarded. Nothing was changed."
 \* would be false, so it is refused.
-Discard(s) ==
+Discard(p, s) ==
+    /\ Served("discard", p, s)
     /\ ~claimedOnce[s]
     /\ MoveSet(s, "discarded")
+    /\ Note(p, s)
     /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 \* commit: enqueue a change_set_commit job. Two tabs may both do this.
-Enqueue(s) ==
+Enqueue(p, s) ==
+    /\ Served("commit", p, s)
     /\ set[s] = "planned"
     /\ queued[s] < MaxQueued
     /\ queued' = [queued EXCEPT ![s] = @ + 1]
+    /\ Note(p, s)
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    wpc, wset, snap, remote, jobRunning, crashes>>
 
@@ -212,6 +266,7 @@ Claim(w, s) ==
                /\ jobRunning' = [jobRunning EXCEPT ![w] = TRUE]
           ELSE UNCHANGED <<set, claimFresh, claimedOnce, wpc, wset, snap, jobRunning>>
     /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, remote, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* apply_one over the snapshot: a Google item is held back; a device whose
 \* asset row is gone is failed with a reason; a device whose column no longer
@@ -237,6 +292,7 @@ ApplyLocal(w, i) ==
                        /\ device' = [device EXCEPT ![i] = "planned"]
                        /\ UNCHANGED remote
     /\ UNCHANGED <<set, assetGone, claimFresh, claimedOnce, queued, wpc, wset, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
 
 LocalPassDone(w) ==
     /\ wpc[w] = "local"
@@ -244,6 +300,7 @@ LocalPassDone(w) ==
     /\ wpc' = [wpc EXCEPT ![w] = "remote"]
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wset, snap, remote, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* apply_remote: the writer answers per device. `failed` provably did not
 \* change; every other answer may have reached Google.
@@ -255,6 +312,7 @@ RemoteOutcome(w, i, o) ==
     /\ IF o = "failed" THEN UNCHANGED <<writes, wroteStruck>> ELSE Write(i)
     /\ confirmed' = [confirmed EXCEPT ![i] = @ \/ OutcomeStatus[o] = "applied"]
     /\ UNCHANGED <<set, assetGone, device, overwrote, claimFresh, claimedOnce, queued, wpc, wset, snap, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* finish_commit: committing -> committed, conditional on still committing.
 Finish(w) ==
@@ -267,6 +325,7 @@ Finish(w) ==
     /\ jobRunning' = [jobRunning EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, snap, remote, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* The process dies mid-commit, or the commit returns a database error: the
 \* set is left `committing`, per-item truth records what landed.
@@ -279,6 +338,7 @@ Crash(w) ==
     /\ crashes' = crashes + 1
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, wset, jobRunning>>
+    /\ UNCHANGED scopeVars
 
 \* The job queue's sweep fails the dead worker's job (JobQueue.tla), and a
 \* fresh process takes its place. The set is NOT resumed: never automatic.
@@ -289,6 +349,7 @@ Recover(w) ==
     /\ jobRunning' = [jobRunning EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    queued, snap, remote, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* ---- The world ------------------------------------------------------------
 
@@ -299,6 +360,7 @@ Age(s) ==
     /\ claimFresh' = [claimFresh EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimedOnce, queued,
                    wpc, wset, snap, remote, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* Someone deletes the device; change_set_items.asset_id goes NULL.
 DeleteAsset(i) ==
@@ -307,6 +369,16 @@ DeleteAsset(i) ==
     /\ assetGone' = [assetGone EXCEPT ![i] = TRUE]
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, device, overwrote, claimFresh,
                    claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
+
+\* A roster sync moves S1's local device to school B after the plan: inside
+\* the site technician's boundary when planned, outside it now.
+MoveDevice(i) ==
+    /\ i = LocalA
+    /\ school[i] = "A"
+    /\ school' = [school EXCEPT ![i] = "B"]
+    /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh,
+                   claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes, crossScope>>
 
 \* A technician in another tab (or the unmatched queue, or a sync) changes
 \* the device's column after the preview was built.
@@ -316,6 +388,7 @@ EditDevice(i) ==
     /\ device' = [device EXCEPT ![i] = "edited"]
     /\ UNCHANGED <<set, item, writes, confirmed, wroteStruck, assetGone, overwrote,
                    claimFresh, claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
 
 \* ---- `chalk devices changeset retry-failed` ------------------------------
 
@@ -336,6 +409,7 @@ Rearm(s) ==
     /\ queued' = [queued EXCEPT ![s] = IF @ < MaxQueued THEN @ + 1 ELSE @]
     /\ UNCHANGED <<writes, confirmed, wroteStruck, assetGone, device, overwrote, claimFresh, claimedOnce,
                    wpc, wset, snap, remote, jobRunning, crashes>>
+    /\ UNCHANGED scopeVars
 
 WorkerStep(w) ==
     \/ \E s \in Sets : Claim(w, s)
@@ -346,9 +420,10 @@ WorkerStep(w) ==
     \/ Recover(w)
 
 Next ==
-    \/ \E s \in Sets : Discard(s) \/ Enqueue(s) \/ Age(s) \/ Rearm(s)
-    \/ \E s \in Sets, i \in Items : Exclude(s, i)
-    \/ \E i \in Items : DeleteAsset(i) \/ EditDevice(i)
+    \/ \E s \in Sets : Age(s) \/ Rearm(s)
+    \/ \E p \in Principals, s \in Sets : View(p, s) \/ Discard(p, s) \/ Enqueue(p, s)
+    \/ \E p \in Principals, s \in Sets, i \in Items : Exclude(p, s, i)
+    \/ \E i \in Items : DeleteAsset(i) \/ EditDevice(i) \/ MoveDevice(i)
     \/ \E w \in Workers : WorkerStep(w) \/ Crash(w)
 
 Spec == Init /\ [][Next]_vars /\ \A w \in Workers : WF_vars(WorkerStep(w))
@@ -384,6 +459,11 @@ NoSilentOverwrite == ~overwrote
 
 \* The operator's "no" is honoured.
 StruckOutNeverWritten == ~wroteStruck
+
+\* No by-id handler ever served a principal a change set reaching outside
+\* their site boundary: not the preview's rows, not a strike-out, not a
+\* discard, and not a commit -- including after a device moved school.
+NoCrossScopeChangeSet == ~crossScope
 
 DiscardedUntouched ==
     \A s \in Sets : set[s] = "discarded" => \A i \in ItemsOf(s) : writes[i] = 0

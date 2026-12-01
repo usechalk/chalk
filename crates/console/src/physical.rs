@@ -415,6 +415,18 @@ impl AuditTemplate {
     pub fn started(&self) -> bool {
         self.form.scoped()
     }
+
+    /// The most devices one audit reconciles ([`MAX_AUDIT_SCOPE`]), for the
+    /// truncation warning. The warning used to say the scope "holds more
+    /// than" its own total, which is both false and silent about the cap.
+    pub fn scope_cap(&self) -> String {
+        crate::table::thousands(MAX_AUDIT_SCOPE)
+    }
+
+    /// How many devices the scope holds, grouped for reading.
+    pub fn expected_label(&self) -> String {
+        crate::table::thousands(self.expected_total)
+    }
 }
 
 fn audit_row(a: &Asset) -> AuditRow {

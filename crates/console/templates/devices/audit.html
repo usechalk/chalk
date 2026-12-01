@@ -52,9 +52,9 @@
 {% if started() %}
 {% if scope_truncated %}
 <div class="alert alert--warning" role="status">
-  <strong>This scope holds more than {{ expected_total }} devices; only the
-  first are being reconciled.</strong> Narrow it with an org unit and audit in
-  parts.
+  <strong>This scope holds {{ expected_label() }} devices, more than the
+  {{ scope_cap() }} one audit can reconcile; only the first {{ scope_cap() }}
+  are being reconciled.</strong> Narrow it with an org unit and audit in parts.
 </div>
 {% endif %}
 

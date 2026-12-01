@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chalk_core::models::asset::AssetFilter;
 use chrono::Utc;
@@ -218,6 +218,50 @@ pub struct DashboardTemplate {
     pub can_email: bool,
     pub public_base: String,
     pub csrf_token: String,
+    /// The outcome of the action that redirected here, if any.
+    pub notice: Option<Notice>,
+}
+
+/// `?notice=` after "Email the digest now": it was handed to the mailer.
+pub const DIGEST_SENT: &str = "digest_sent";
+/// `?notice=` after "Email the digest now": nothing was sent.
+pub const DIGEST_FAILED: &str = "digest_failed";
+
+/// A one-line outcome shown above the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notice {
+    /// The alert modifier: `success` or `danger`.
+    pub kind: &'static str,
+    pub message: &'static str,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct DashboardNoticeQuery {
+    pub notice: String,
+}
+
+impl DashboardNoticeQuery {
+    /// Closed set of codes, never reflected text: a crafted link must not be
+    /// able to put words of its choosing on the page. The codes are the ones
+    /// [`email_now`] redirects with, so the button's outcome is always said —
+    /// it used to redirect with a notice the page never rendered, so a
+    /// failed send looked exactly like a sent one.
+    pub fn notice(&self) -> Option<Notice> {
+        match self.notice.as_str() {
+            DIGEST_SENT => Some(Notice {
+                kind: "success",
+                message: "The digest was sent to the alerts address.",
+            }),
+            DIGEST_FAILED => Some(Notice {
+                kind: "danger",
+                message: "The digest was not sent. It needs an alerts address and a mail \
+                          server configured; the server log says which is missing or what \
+                          the mail server answered.",
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Whether this principal may see, mint and revoke share links.
@@ -237,6 +281,7 @@ pub(crate) fn may_manage_shares(principal: &crate::authz::Principal) -> bool {
 /// `GET /devices/dashboard`
 pub async fn dashboard_page(
     State(state): State<Arc<AppState>>,
+    Query(notice): Query<DashboardNoticeQuery>,
     axum::Extension(csrf): axum::Extension<crate::csrf::CsrfToken>,
     axum::Extension(principal): axum::Extension<crate::authz::Principal>,
 ) -> Response {
@@ -257,6 +302,7 @@ pub async fn dashboard_page(
         can_email: principal.allows(chalk_core::models::permission::Permission::ReportsBuild),
         public_base: state.config.chalk.public_url.clone().unwrap_or_default(),
         csrf_token: csrf.0,
+        notice: notice.notice(),
     }
     .into_response()
 }
@@ -349,23 +395,41 @@ pub async fn send_digest(state: &Arc<AppState>) -> bool {
         state.mailer.clone(),
         state.config.chalk.alerts_email.clone(),
     ) else {
+        // Said in the log because the page's "not sent" notice points here.
+        tracing::warn!(
+            "fleet digest not sent: {}",
+            match (
+                state.mailer.is_some(),
+                state.config.chalk.alerts_email.is_some()
+            ) {
+                (false, false) => "no mail server and no [chalk] alerts_email configured",
+                (false, true) => "no mail server configured",
+                _ => "no [chalk] alerts_email configured",
+            }
+        );
         return false;
     };
     let data = collect(state, None).await;
-    mailer
+    match mailer
         .send_email(&chalk_core::mail::EmailMessage::new(
             &to,
             "Chalk fleet digest",
             digest_text(&data),
         ))
         .await
-        .is_ok()
+    {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!("fleet digest not sent: {e}");
+            false
+        }
+    }
 }
 
 /// `POST /devices/dashboard/email` — the send-now button.
 pub async fn email_now(State(state): State<Arc<AppState>>) -> Response {
     let sent = send_digest(&state).await;
-    let notice = if sent { "digest_sent" } else { "digest_failed" };
+    let notice = if sent { DIGEST_SENT } else { DIGEST_FAILED };
     Redirect::to(&format!("{DASHBOARD_PATH}?notice={notice}")).into_response()
 }
 

@@ -29,8 +29,7 @@ use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use chalk_core::models::asset::{
-    ActorKind, Asset, AssetEventType, AssetPatch, AssetStatus, AssetType, MatchState,
-    NewAssetEvent, Patch,
+    Asset, AssetEventType, AssetPatch, AssetStatus, AssetType, MatchState, NewAssetEvent, Patch,
 };
 use chalk_core::models::common::OrgType;
 use serde::Deserialize;
@@ -39,18 +38,8 @@ use crate::AppState;
 
 pub const NEW_PATH: &str = "/devices/new";
 
-use chalk_core::models::console_user::{Actor, ConsoleRole};
-
-/// The audit `actor_kind` category for a signed-in identity. Coarser than the
-/// `actor` string (which now names the person); a read-only account never
-/// reaches a write handler, so it maps to the technician bucket harmlessly.
-fn actor_kind(actor: &Actor) -> ActorKind {
-    if actor.role == ConsoleRole::Admin {
-        ActorKind::Admin
-    } else {
-        ActorKind::Technician
-    }
-}
+use crate::authz::console_actor_kind;
+use chalk_core::models::console_user::Actor;
 
 // ---------------------------------------------------------------------------
 // Form
@@ -411,7 +400,7 @@ pub async fn create(
             .append_event(&NewAssetEvent {
                 asset_id: id.clone(),
                 actor: actor.audit_actor(),
-                actor_kind: actor_kind(&actor),
+                actor_kind: console_actor_kind(&actor),
                 event_type: AssetEventType::Imported,
                 payload: Some(serde_json::json!({ "source": "added by hand" })),
             })
@@ -503,7 +492,7 @@ pub async fn update(
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: actor.audit_actor(),
-        actor_kind: actor_kind(&actor),
+        actor_kind: console_actor_kind(&actor),
         event_type: if existing.status.as_str() != form.status.trim() {
             AssetEventType::StatusChanged
         } else {

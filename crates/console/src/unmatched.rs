@@ -893,7 +893,7 @@ pub async fn resolve_submit(
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: principal.actor.audit_actor(),
-        actor_kind: actor_kind(&principal),
+        actor_kind: crate::authz::console_actor_kind(&principal.actor),
         event_type: AssetEventType::Assigned,
         payload: Some(serde_json::json!({
             "user": user.sourced_id,
@@ -960,16 +960,6 @@ async fn refusal(assets: &dyn chalk_core::db::repository::AssetRepository, id: &
     }
 }
 
-/// How the audit log classifies the operator: an administrator or a
-/// technician, by console role.
-fn actor_kind(principal: &crate::authz::Principal) -> ActorKind {
-    if principal.actor.role == chalk_core::models::console_user::ConsoleRole::Admin {
-        ActorKind::Admin
-    } else {
-        ActorKind::Technician
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct IgnoreForm {
     #[serde(default)]
@@ -1033,7 +1023,7 @@ async fn ignore_one(
     let event = NewAssetEvent {
         asset_id: id.to_string(),
         actor: principal.actor.audit_actor(),
-        actor_kind: actor_kind(principal),
+        actor_kind: crate::authz::console_actor_kind(&principal.actor),
         event_type: AssetEventType::FieldChanged,
         payload: Some(serde_json::json!({
             "field": "match_state",

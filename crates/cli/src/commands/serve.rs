@@ -1530,7 +1530,7 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         let graceful = &run[serve_at..];
-        let graceful = &graceful[..graceful.find(".await;").unwrap()];
+        let graceful = &graceful[..graceful.find("\n        .await;").unwrap()];
         spec.assert_value(
             "ShutdownDrainsJobs",
             run.contains(".run_until(stop.clone().requested())")

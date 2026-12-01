@@ -6,8 +6,10 @@
 (* Models: MdmSyncEngine::run_sync / create_asset / update_existing and    *)
 (* may_adopt_external_id (crates/devices/src/mdm.rs), and the CLI that     *)
 (* runs one engine per requested console (crates/cli/src/commands/mdm.rs:  *)
-(* requested_sources, connector_for, sync). The assignment half of the     *)
-(* merge is DeviceMatchingLadder's; this spec is about rows and ids.       *)
+(* requested_sources, connector_for, sync_requested), which the mdm_sync  *)
+(* job (MdmSyncHandler in crates/cli/src/jobs.rs) runs too. The assignment *)
+(* half of the merge is DeviceMatchingLadder's; this spec is about rows    *)
+(* and ids.                                                                *)
 (*                                                                         *)
 (* A run fetches its console's whole fleet (all-or-nothing, see            *)
 (* MdmInventoryPaging), loads the existing fleet into an index, and walks  *)
@@ -24,10 +26,13 @@
 (* into an Intune row overwrote Intune's id, so the two consoles rewrote  *)
 (* each other's ids on every run (ExternalIdsStayWithTheirConsole); and   *)
 (* `--source all` stopped at the first console that failed, so a Jamf      *)
-(* outage also skipped Intune (EveryRequestedConsoleRuns).                 *)
+(* outage also skipped Intune (EveryRequestedConsoleRuns). The mdm_sync    *)
+(* job kept its own copy of that loop, with the same bug, until it was     *)
+(* made to share the command's.                                            *)
 (***************************************************************************)
 \* @covers crates/devices/src/mdm.rs
 \* @covers crates/cli/src/commands/mdm.rs
+\* @covers crates/cli/src/jobs.rs
 EXTENDS Naturals, FiniteSets, Sequences
 
 \* ---- Conformance definitions: literal, and read by the Rust tests --------

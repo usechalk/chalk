@@ -5658,6 +5658,54 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
         })
     }
 
+    /// Under a table lock that excludes other claimers (but not readers):
+    /// abandon stale `running` rows, then insert a `running` row only if no
+    /// row is running. Two claimers serialise on the lock, so at most one
+    /// inserts.
+    async fn claim_run(
+        &self,
+        mode: DeviceSyncMode,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeviceSyncRun>> {
+        let started_at = Utc::now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("LOCK TABLE google_device_sync_runs IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE google_device_sync_runs SET status = 'failed', completed_at = $1, \
+             error_message = $2 WHERE status = 'running' AND started_at < $3",
+        )
+        .bind(started_at)
+        .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+        .bind(stale_before)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "INSERT INTO google_device_sync_runs (started_at, status, mode, dry_run) \
+             SELECT $1, 'running', $2, $3 \
+             WHERE NOT EXISTS (SELECT 1 FROM google_device_sync_runs WHERE status = 'running') \
+             RETURNING id",
+        )
+        .bind(started_at)
+        .bind(mode.as_str())
+        .bind(dry_run)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(|row| DeviceSyncRun {
+            id: row.get("id"),
+            started_at,
+            completed_at: None,
+            status: DeviceSyncRunStatus::Running,
+            mode,
+            counters: DeviceSyncCounters::default(),
+            dry_run,
+            error_message: None,
+        }))
+    }
+
     async fn update_run_counters(&self, id: i64, counters: &DeviceSyncCounters) -> Result<()> {
         // Every counter is BIGINT and every bind is `i64`. Narrowing to `i32`
         // here (as `update_google_sync_run` above does) truncates silently
@@ -5692,7 +5740,7 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
             "UPDATE google_device_sync_runs SET status = $1, completed_at = $2, \
              devices_seen = $3, devices_created = $4, devices_updated = $5, \
              devices_matched = $6, devices_unmatched = $7, api_calls = $8, \
-             throttle_events = $9, error_message = $10 WHERE id = $11",
+             throttle_events = $9, error_message = $10 WHERE id = $11 AND status = 'running'",
         )
         .bind(status.as_str())
         .bind(Utc::now())

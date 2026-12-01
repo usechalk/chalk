@@ -159,7 +159,7 @@ pub async fn open_repair(
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: record.actor.clone(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
         payload: Some(serde_json::json!({
             "field": "status",
@@ -373,7 +373,7 @@ pub async fn close_repair(
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: actor.audit_actor(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::Repaired,
         payload: Some(serde_json::json!({
             "repair": open.id,
@@ -642,7 +642,7 @@ pub async fn mark_lost(
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: actor.audit_actor(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
         payload: Some(serde_json::json!({
             "field": "status",
@@ -728,7 +728,7 @@ pub async fn mark_found(
     let event = NewAssetEvent {
         asset_id: id.clone(),
         actor: actor.audit_actor(),
-        actor_kind: crate::custody::console_actor_kind(&actor),
+        actor_kind: crate::authz::console_actor_kind(&actor),
         event_type: chalk_core::models::asset::AssetEventType::StatusChanged,
         payload: Some(serde_json::json!({
             "field": "status",

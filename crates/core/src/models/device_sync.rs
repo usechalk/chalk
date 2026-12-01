@@ -9,6 +9,18 @@ use serde::{Deserialize, Serialize};
 
 use super::str_enum::str_enum;
 
+/// How long a device sync run may stay `running` before the next claim
+/// treats it as abandoned (its process died, or its final write failed) and
+/// marks it failed. A fleet walk of even a large district takes minutes; a
+/// run this old is not coming back, and until it is reaped it blocks every
+/// later run (only one may run at a time).
+pub const DEVICE_SYNC_STALE_AFTER_HOURS: i64 = 2;
+
+/// The cutoff a claim made at `now` abandons running rows older than.
+pub fn device_sync_stale_before(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::hours(DEVICE_SYNC_STALE_AFTER_HOURS)
+}
+
 str_enum! {
     /// Which Directory API collection a cursor tracks.
     pub enum DeviceSyncResource {
@@ -269,6 +281,16 @@ mod tests {
             }
         }
         assert!(!Running.can_transition_to(Running));
+    }
+
+    #[test]
+    fn the_stale_cutoff_is_the_window_before_now() {
+        let now = Utc::now();
+        let cutoff = device_sync_stale_before(now);
+        assert_eq!(
+            now - cutoff,
+            chrono::Duration::hours(DEVICE_SYNC_STALE_AFTER_HOURS)
+        );
     }
 
     #[test]

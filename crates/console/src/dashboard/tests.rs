@@ -170,6 +170,67 @@ async fn the_digest_emails_the_dashboard_numbers() {
     assert!(body.contains("active: 1"));
 }
 
+/// Regression: "Email the digest now" redirected with `?notice=digest_sent`
+/// or `?notice=digest_failed`, and the page rendered neither, so a failed
+/// send looked exactly like a sent one. Both outcomes are said now, and only
+/// those codes put words on the page.
+#[tokio::test]
+async fn the_digest_button_says_whether_it_sent() {
+    let fx = fixture().await;
+    let (_, html) = get(
+        &fx,
+        &format!("/devices/dashboard?notice={DIGEST_SENT}"),
+        true,
+    )
+    .await;
+    assert!(html.contains("The digest was sent"), "{html}");
+    assert!(html.contains("alert--success"));
+
+    let (_, html) = get(
+        &fx,
+        &format!("/devices/dashboard?notice={DIGEST_FAILED}"),
+        true,
+    )
+    .await;
+    assert!(html.contains("The digest was not sent"));
+    assert!(html.contains("alert--danger"));
+
+    let (_, html) = get(&fx, "/devices/dashboard?notice=%3Cb%3Ehello", true).await;
+    assert!(!html.contains("hello"), "never reflected");
+    assert!(!html.contains("The digest was"));
+}
+
+/// The button's redirect carries a code the page renders: a failure (no
+/// mailer wired) lands on the "not sent" notice.
+#[tokio::test]
+async fn a_failed_digest_redirects_to_the_failure_notice() {
+    let fx = fixture().await;
+    let mut config = crate::tests::default_config();
+    config.chalk.admin_password_hash = Some(crate::auth::hash_password("unused").unwrap());
+    // No alerts address: send_digest refuses, the redirect says so.
+    let state = Arc::new(crate::tests::wire_all(fx.repo.clone(), config));
+    let csrf = crate::csrf::generate_csrf_token();
+    let res = crate::router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/devices/dashboard/email")
+                .header("cookie", format!("chalk_session=adm; chalk_csrf={csrf}"))
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let location = res.headers()["location"].to_str().unwrap().to_string();
+    assert_eq!(location, format!("{DASHBOARD_PATH}?notice={DIGEST_FAILED}"));
+    let notice = DashboardNoticeQuery {
+        notice: location.split_once("notice=").unwrap().1.to_string(),
+    };
+    assert_eq!(notice.notice().map(|n| n.kind), Some("danger"));
+}
+
 // ---------------------------------------------------------------------------
 // Conformance and regressions
 // ---------------------------------------------------------------------------

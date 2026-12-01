@@ -1,15 +1,25 @@
 ------------------------------ MODULE ChromeOsDeviceSync ------------------------------
 (***************************************************************************)
-(* The ChromeOS fleet sync: the run row, the resumable page cursor, and   *)
-(* what two runs racing each other (CLI + console button + job runner) do  *)
-(* to both.                                                                *)
+(* The ChromeOS fleet sync: the run row and its single-run claim, the     *)
+(* resumable page cursor, and what two engines racing each other (CLI +    *)
+(* console button + job runner) do to both.                                *)
 (*                                                                         *)
 (* Models: DeviceSyncEngine::run_sync / execute / fail_at / persist_cursor *)
 (* (crates/devices/src/sync.rs); the cursor and run enums and their rules  *)
 (* (crates/core/src/models/device_sync.rs: after_page, is_terminal,        *)
 (* can_transition_to); `chalk devices sync`, which is one more engine      *)
-(* (crates/cli/src/commands/devices.rs); and the cursor upsert in both     *)
-(* backends, which keeps the GREATEST last_full_sync_at.                   *)
+(* (crates/cli/src/commands/devices.rs); the cursor upsert in both         *)
+(* backends, which keeps the GREATEST last_full_sync_at; and claim_run /   *)
+(* finish_run in both backends.                                            *)
+(*                                                                         *)
+(* A run starts by claiming its row, ONE atomic step: "insert a running    *)
+(* row unless one is already running" (INSERT ... WHERE NOT EXISTS on      *)
+(* SQLite; the same under LOCK TABLE on Postgres), dry runs included.      *)
+(* Before inserting, the claimer marks rows running for StaleAfterHours or *)
+(* more as failed: runs whose process died. finish_run only ends a row     *)
+(* that is still running. There used to be no claim: overlapping runs both *)
+(* walked the fleet and raced to insert the same devices (failing on the   *)
+(* unique google_device_id), and a crashed run stayed `running` forever.   *)
 (*                                                                         *)
 (* One run, per page: fetch the page (with the token the cursor or the     *)
 (* previous page gave), ingest every device, then persist the cursor       *)
@@ -32,8 +42,10 @@
 (* saturating count of completed walks; failures (Google or database)     *)
 (* draw on a finite budget so that liveness is about the protocol, not    *)
 (* about an adversary that fails every request forever. Crashes leave     *)
-(* their run row `running` (no stale-run reaper exists for device runs)    *)
-(* and their cursor write wherever the last page left it.                  *)
+(* their run row `running` until a claim finds it stale, and their cursor  *)
+(* wherever the last page left it. Run age is whole hours; assumption: a   *)
+(* live run finishes inside the stale window (a walk takes minutes), so    *)
+(* Tick never ages a row whose engine is still walking up to the window.  *)
 (*                                                                         *)
 (* Properties: an idle cursor holds no resume point; last_full_sync_at     *)
 (* never moves backwards even when a slow run persists after a fast one    *)
@@ -41,7 +53,9 @@
 (* upsert); a cursor reads `running` only while a run is walking or one   *)
 (* crashed (TLC's counterexample against the old ingest-failure path,     *)
 (* which left it `running`); a succeeded run ingested the last page; a    *)
-(* run row ends once; and the sync is never wedged.                       *)
+(* run row ends once; at most one run row is running and at most one      *)
+(* engine walks (AtMostOneRunning, AtMostOneWalking); a crashed run's row  *)
+(* is eventually ended (StaleRunRecovered); and the sync is never wedged.  *)
 (***************************************************************************)
 \* @covers crates/devices/src/sync.rs
 \* @covers crates/core/src/models/device_sync.rs
@@ -62,6 +76,8 @@ FallsBackFrom       == {"resuming"}
 \* WalkState::token_to_keep keeps the resume point (not the failed token)
 \* only from these states, and only before the fresh walk ingested a page.
 KeepsResumePointIn  == {"restarted"}
+\* DEVICE_SYNC_STALE_AFTER_HOURS: a claim abandons rows running this long.
+StaleAfterHours     == 2
 
 CONSTANTS Runs,          \* engine slots: the CLI, the console button, the job runner
           NumPages,      \* pages in the fleet listing
@@ -97,6 +113,7 @@ RunRecord == [phase: {"off", "fetching", "ingesting"},
               prior: 0..MaxStamp,   \* prior.last_full_sync_at, read at start
               dry: BOOLEAN,
               status: {"none"} \cup RunStatuses,
+              age: 0..StaleAfterHours,   \* hours since this row's started_at
               lastPage: 0..NumPages]
 
 TypeOK ==
@@ -118,7 +135,7 @@ Init ==
     /\ rs = [r \in Runs |-> [phase |-> "off", walk |-> "walking", token |-> NoToken,
                              tokStale |-> FALSE, resume |-> NoToken,
                              resumeStale |-> FALSE, prior |-> 0, dry |-> FALSE,
-                             status |-> "none", lastPage |-> 0]]
+                             status |-> "none", age |-> 0, lastPage |-> 0]]
 
 \* The cursor upsert. last_full_sync_at keeps the GREATEST of stored and
 \* written (COALESCE(MAX(..)) on SQLite, GREATEST on Postgres): a run that
@@ -129,16 +146,19 @@ Upsert(st, tok, full, stale) ==
 
 \* ---- Actions ------------------------------------------------------------
 
-\* run_sync: start_run, then get_cursor. Dry runs read the resume point too.
+\* run_sync: claim_run (refused while any row is running), then get_cursor.
+\* Dry runs claim, and read the resume point, too. A slot whose own row is
+\* still running (its engine crashed) waits for that row to be abandoned.
 Start(r, dry) ==
     /\ rs[r].phase = "off"
+    /\ \A r2 \in Runs : rs[r2].status # "running"
     /\ rs' = [rs EXCEPT ![r] =
                 [phase |-> "fetching",
                  walk |-> IF cursor.token # NoToken THEN "resuming" ELSE "walking",
                  token |-> cursor.token, tokStale |-> cursorStale,
                  resume |-> cursor.token, resumeStale |-> cursorStale,
                  prior |-> cursor.lastFull, dry |-> dry, status |-> "running",
-                 lastPage |-> 0]]
+                 age |-> 0, lastPage |-> 0]]
     /\ UNCHANGED <<cursor, cursorStale, failures, expiries, crashes, clock>>
 
 \* list_devices succeeds: Google honours the token (and no failure is drawn).
@@ -212,6 +232,24 @@ Crash(r) ==
     /\ rs' = [rs EXCEPT ![r].phase = "off"]
     /\ UNCHANGED <<cursor, cursorStale, failures, expiries, clock>>
 
+\* The claim's first statement: a row running for StaleAfterHours is marked
+\* failed (abandoned). Idempotent, so it needs no atomicity of its own.
+AbandonStale(r) ==
+    /\ rs[r].status = "running"
+    /\ rs[r].age >= StaleAfterHours
+    /\ <<rs[r].status, "failed">> \in RunTransitions
+    /\ rs' = [rs EXCEPT ![r].status = "failed"]
+    /\ UNCHANGED <<cursor, cursorStale, failures, expiries, crashes, clock>>
+
+\* An hour passes for a running row. One whose engine is still walking never
+\* reaches the stale window (the assumption in the header).
+Tick(r) ==
+    /\ rs[r].status = "running"
+    /\ rs[r].age < StaleAfterHours
+    /\ rs[r].phase # "off" => rs[r].age + 1 < StaleAfterHours
+    /\ rs' = [rs EXCEPT ![r].age = @ + 1]
+    /\ UNCHANGED <<cursor, cursorStale, failures, expiries, crashes, clock>>
+
 \* Time passes and Google forgets the token the cursor holds.
 Expire ==
     /\ expiries > 0
@@ -225,12 +263,15 @@ Step(r) == FetchOk(r) \/ FetchFail(r) \/ IngestOk(r) \/ IngestFail(r)
 
 Next ==
     \/ \E r \in Runs: Start(r, FALSE) \/ Start(r, TRUE) \/ Step(r) \/ Crash(r)
+                     \/ AbandonStale(r) \/ Tick(r)
     \/ Expire
 
 \* Each engine keeps working on a run it started; the scheduler keeps
-\* starting real runs (strongly fair: dry previews may come in between).
+\* starting real runs (strongly fair: dry previews may come in between);
+\* time passes, and the next claim attempt abandons a stale row.
 Spec == Init /\ [][Next]_vars
         /\ \A r \in Runs: WF_vars(Step(r)) /\ SF_vars(Start(r, FALSE))
+                         /\ WF_vars(Tick(r)) /\ WF_vars(AbandonStale(r))
 
 \* ---- Properties ---------------------------------------------------------
 
@@ -266,6 +307,15 @@ FailureKeepsTheResumePoint ==
          (/\ rs[r].phase = "fetching" /\ rs'[r].status = "failed"
           /\ rs[r].lastPage = 0 /\ ~rs[r].dry)
             => cursor'.token = rs[r].resume]_vars
+
+\* The claim: one running row, one walking engine, whoever crashed.
+AtMostOneRunning == Cardinality({r \in Runs : rs[r].status = "running"}) <= 1
+AtMostOneWalking == Cardinality({r \in Runs : rs[r].phase # "off"}) <= 1
+
+\* A crashed run's row does not stay `running` forever.
+StaleRunRecovered ==
+    \A r \in Runs : (rs[r].status = "running" /\ rs[r].phase = "off")
+                        ~> rs[r].status # "running"
 
 \* No stored token can wedge the sync: a full walk always completes again.
 SyncNeverWedged == []<>(cursor.status = "idle")

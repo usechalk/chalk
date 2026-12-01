@@ -25,6 +25,9 @@
 (* of MAX_PLAN_ITEMS + 12, beyond what the preview's destructive count     *)
 (* reads) and OneRowPerDevice violated (row 1 by serial and row 2 by tag   *)
 (* both resolved to d1, so the commit outcome depended on row order).      *)
+(* Keys compare exactly (k \in seenKeys), as the repository lookups behind *)
+(* Matches and the serial unique index do; the code once case-folded its   *)
+(* seen-set, refusing a row whose key named a different device.            *)
 (***************************************************************************)
 \* @covers crates/core/src/csv_import.rs
 EXTENDS Naturals, FiniteSets

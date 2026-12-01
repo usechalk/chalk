@@ -373,7 +373,14 @@ impl GoogleDeviceSyncRepository for FakeState {
         counters: &DeviceSyncCounters,
         error_message: Option<&str>,
     ) -> Result<()> {
-        if let Some(run) = self.runs.lock().unwrap().iter_mut().find(|r| r.id == id) {
+        // Like both drivers: only a running row ends.
+        if let Some(run) = self
+            .runs
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.id == id && r.is_running())
+        {
             run.status = status;
             run.counters = *counters;
             run.completed_at = Some(Utc::now());
@@ -396,10 +403,15 @@ impl GoogleDeviceSyncRepository for FakeState {
         Ok(self.runs.lock().unwrap().last().cloned())
     }
 
-    async fn list_runs(&self, _page: PageRequest) -> Result<Page<DeviceSyncRun>> {
-        Err(ChalkError::Sync(
-            "list_runs is unused by device sync".into(),
-        ))
+    /// Every run, newest first: what the default `claim_run` reads.
+    async fn list_runs(&self, page: PageRequest) -> Result<Page<DeviceSyncRun>> {
+        let runs: Vec<DeviceSyncRun> = self.runs.lock().unwrap().iter().rev().cloned().collect();
+        Ok(Page {
+            total: runs.len() as i64,
+            items: runs,
+            limit: page.limit(),
+            offset: page.offset(),
+        })
     }
 }
 
@@ -1445,6 +1457,68 @@ fn the_snapshot_guard_pins_state_and_assignee() {
     assert!(!guard.admits(MatchState::Unmatched, None));
 }
 
+/// Regression (ChromeOsDeviceSync, AtMostOneRunning): device runs had no
+/// claim, so a second sync (the job runner and `chalk devices sync`
+/// overlapping) walked the fleet beside the first and both inserted the same
+/// new devices. It is now refused before it reaches Google.
+#[tokio::test]
+async fn a_sync_is_refused_while_another_run_is_live() {
+    let state = Arc::new(FakeState::default());
+    state.start_run(DeviceSyncMode::Full, false).await.unwrap();
+    let h = harness(Vec::new(), state).await;
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [device("dev-1")]
+        })))
+        .expect(0)
+        .mount(&h.server)
+        .await;
+
+    let engine = h.engine(config(), FakeRoster::new(Vec::new())).await;
+    for dry_run in [false, true] {
+        let err = engine.run_sync(dry_run).await.unwrap_err().to_string();
+        assert!(err.contains(SYNC_ALREADY_RUNNING), "{err}");
+    }
+    assert_eq!(h.state.runs.lock().unwrap().len(), 1, "no second run row");
+    assert!(h.state.writes().is_empty(), "the cursor is untouched");
+    assert!(h.assets.all().is_empty());
+}
+
+/// Regression (ChromeOsDeviceSync, StaleRunRecovered): a run whose process
+/// died stayed `running` forever. Past the stale window the next sync marks
+/// it failed as abandoned and runs.
+#[tokio::test]
+async fn a_crashed_run_is_abandoned_and_the_next_sync_runs() {
+    let state = Arc::new(FakeState::default());
+    state.start_run(DeviceSyncMode::Full, false).await.unwrap();
+    state.runs.lock().unwrap()[0].started_at = Utc::now()
+        - chrono::Duration::hours(chalk_core::models::device_sync::DEVICE_SYNC_STALE_AFTER_HOURS)
+        - chrono::Duration::minutes(1);
+    let h = harness(Vec::new(), state).await;
+    Mock::given(method("GET"))
+        .and(path(DEVICES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chromeosdevices": [device("dev-1")]
+        })))
+        .mount(&h.server)
+        .await;
+
+    let engine = h.engine(config(), FakeRoster::new(Vec::new())).await;
+    let summary = engine.run_sync(false).await.unwrap();
+    assert_eq!(summary.counters.devices_created, 1);
+
+    let runs = h.state.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].status, DeviceSyncRunStatus::Failed);
+    assert_eq!(
+        runs[0].error_message.as_deref(),
+        Some(chalk_core::models::ad_sync::ABANDONED_RUN_DETAILS)
+    );
+    assert_eq!(runs[1].id, summary.run_id);
+    assert_eq!(runs[1].status, DeviceSyncRunStatus::Succeeded);
+}
+
 #[test]
 fn conforms_to_tla_chromeos_device_sync() {
     let spec = chalk_formal::Spec::load("ChromeOsDeviceSync");
@@ -1473,6 +1547,10 @@ fn conforms_to_tla_chromeos_device_sync() {
         [true, false],
         |more| if *more { "more" } else { "last" },
         |more| DeviceSyncCursorStatus::after_page(*more).as_str(),
+    );
+    spec.assert_int(
+        "StaleAfterHours",
+        chalk_core::models::device_sync::DEVICE_SYNC_STALE_AFTER_HOURS,
     );
     spec.assert_strings("WalkStates", WalkState::ALL.iter().map(|w| w.as_str()));
     spec.assert_predicate(

@@ -5246,8 +5246,9 @@ impl AssetEventRepository for SqliteRepository {
             &filter.school_org_sourced_ids,
             filter.include_unscoped_school,
         ) {
-            f.conditions
-                .push(format!("asset_id IN (SELECT id FROM assets WHERE {condition})"));
+            f.conditions.push(format!(
+                "asset_id IN (SELECT id FROM assets WHERE {condition})"
+            ));
         }
         if let Some(v) = filter.since {
             f.text_cmp("created_at", ">=", datetime_to_str(&v));
@@ -7154,6 +7155,59 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
         })
     }
 
+    /// Abandon stale `running` rows, then insert a `running` row in ONE
+    /// statement that refuses while any row is running. SQLite serialises
+    /// writers, so two claimers cannot both insert.
+    async fn claim_run(
+        &self,
+        mode: DeviceSyncMode,
+        dry_run: bool,
+        stale_before: DateTime<Utc>,
+    ) -> Result<Option<DeviceSyncRun>> {
+        let running: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, started_at FROM google_device_sync_runs WHERE status = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let started_at = Utc::now();
+        for (id, run_started) in running {
+            if parse_datetime(&run_started) < stale_before {
+                sqlx::query(
+                    "UPDATE google_device_sync_runs SET status = 'failed', completed_at = ?2, \
+                     error_message = ?3 WHERE id = ?1 AND status = 'running'",
+                )
+                .bind(id)
+                .bind(datetime_to_str(&started_at))
+                .bind(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO google_device_sync_runs (started_at, status, mode, dry_run) \
+             SELECT ?1, 'running', ?2, ?3 \
+             WHERE NOT EXISTS (SELECT 1 FROM google_device_sync_runs WHERE status = 'running')",
+        )
+        .bind(datetime_to_str(&started_at))
+        .bind(mode.as_str())
+        .bind(i64::from(dry_run))
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(DeviceSyncRun {
+            id: inserted.last_insert_rowid(),
+            started_at,
+            completed_at: None,
+            status: DeviceSyncRunStatus::Running,
+            mode,
+            counters: DeviceSyncCounters::default(),
+            dry_run,
+            error_message: None,
+        }))
+    }
+
     async fn update_run_counters(&self, id: i64, counters: &DeviceSyncCounters) -> Result<()> {
         // Every counter binds as i64. `as i32` here would silently truncate a
         // district past 2^31 API calls into a negative number.
@@ -7186,7 +7240,7 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
             "UPDATE google_device_sync_runs SET status = ?1, completed_at = ?2, \
              devices_seen = ?3, devices_created = ?4, devices_updated = ?5, devices_matched = ?6, \
              devices_unmatched = ?7, api_calls = ?8, throttle_events = ?9, error_message = ?10 \
-             WHERE id = ?11",
+             WHERE id = ?11 AND status = 'running'",
         )
         .bind(status.as_str())
         .bind(datetime_to_str(&Utc::now()))
@@ -13491,6 +13545,87 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Regression (ChromeOsDeviceSync, AtMostOneRunning): device runs had no
+    /// claim, so two overlapping runs both walked the fleet and raced to
+    /// insert the same devices. A claim is refused while a live run exists,
+    /// and racing claims admit exactly one.
+    #[tokio::test]
+    async fn device_sync_claims_admit_one_run_at_a_time() {
+        let repo = setup().await;
+        let stale_before = Utc::now() - chrono::Duration::hours(1);
+        let claims = futures_util::future::join_all(
+            (0..4).map(|_| repo.claim_run(DeviceSyncMode::Full, false, stale_before)),
+        )
+        .await;
+        let won: Vec<DeviceSyncRun> = claims.into_iter().filter_map(|c| c.unwrap()).collect();
+        assert_eq!(won.len(), 1, "exactly one racing claim wins");
+        assert!(repo
+            .claim_run(DeviceSyncMode::Full, true, stale_before)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Once it ends, the next claim succeeds.
+        repo.finish_run(
+            won[0].id,
+            DeviceSyncRunStatus::Succeeded,
+            &DeviceSyncCounters::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let next = repo
+            .claim_run(DeviceSyncMode::Full, true, stale_before)
+            .await
+            .unwrap()
+            .expect("no run in flight");
+        assert!(next.is_running() && next.dry_run);
+        assert_eq!(repo.get_run(next.id).await.unwrap().unwrap(), next);
+    }
+
+    /// Regression (ChromeOsDeviceSync, StaleRunRecovered): a crashed run
+    /// stayed `running` forever. The next claim past the stale window marks
+    /// it failed as abandoned and starts; the dead engine's late finish
+    /// cannot reopen it.
+    #[tokio::test]
+    async fn a_stale_device_sync_run_is_abandoned_by_the_next_claim() {
+        let repo = setup().await;
+        let crashed = repo
+            .claim_run(DeviceSyncMode::Full, false, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        // A cutoff after its start: the crashed run is past the window.
+        let later = Utc::now() + chrono::Duration::seconds(1);
+        let fresh = repo
+            .claim_run(DeviceSyncMode::Full, false, later)
+            .await
+            .unwrap()
+            .expect("the stale run must not block the claim");
+        let abandoned = repo.get_run(crashed.id).await.unwrap().unwrap();
+        assert_eq!(abandoned.status, DeviceSyncRunStatus::Failed);
+        assert_eq!(
+            abandoned.error_message.as_deref(),
+            Some(crate::models::ad_sync::ABANDONED_RUN_DETAILS)
+        );
+        assert!(abandoned.completed_at.is_some());
+
+        repo.finish_run(
+            crashed.id,
+            DeviceSyncRunStatus::Succeeded,
+            &DeviceSyncCounters::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.get_run(crashed.id).await.unwrap().unwrap().status,
+            DeviceSyncRunStatus::Failed,
+            "a row ends once"
+        );
+        assert!(repo.get_run(fresh.id).await.unwrap().unwrap().is_running());
     }
 
     #[tokio::test]

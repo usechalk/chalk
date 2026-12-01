@@ -394,7 +394,11 @@ async fn serials_differing_only_in_case_are_two_devices_not_a_duplicate() {
     assert_eq!(targets, ["lower", "upper"]);
 
     // An exact repeat is still one device twice, and still refused.
-    let p = plan(&f, b"serial_number,location\nsn-case,Room 3\nsn-case,Room 4\n").await;
+    let p = plan(
+        &f,
+        b"serial_number,location\nsn-case,Room 3\nsn-case,Room 4\n",
+    )
+    .await;
     assert_eq!(p.updated_count, 1);
     assert_eq!(p.rejected.len(), 1);
     assert_eq!(p.rejected[0].line, 3);

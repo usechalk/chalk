@@ -27,8 +27,8 @@ use chalk_core::models::asset::{
     MatchState, NewAssetEvent, Patch,
 };
 use chalk_core::models::device_sync::{
-    DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus, DeviceSyncMode,
-    DeviceSyncResource, DeviceSyncRunStatus,
+    device_sync_stale_before, DeviceSyncCounters, DeviceSyncCursor, DeviceSyncCursorStatus,
+    DeviceSyncMode, DeviceSyncResource, DeviceSyncRunStatus,
 };
 use chalk_core::models::sync::UserFilter;
 use chalk_google_sync::chromeos::{ChromeOsClient, ChromeOsDevice};
@@ -42,6 +42,10 @@ use crate::matching::{
 
 /// The actor recorded on every row this engine writes.
 pub const SYNC_ACTOR: &str = "system:google-sync";
+
+/// Why a sync was refused: another run holds the claim.
+pub const SYNC_ALREADY_RUNNING: &str =
+    "a ChromeOS device sync is already running; try again when it has finished";
 
 /// Outcome of one sync run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,8 +240,26 @@ impl DeviceSyncEngine {
     /// preview costs nothing but time — and writes nothing but the run row.
     /// In particular it does **not** touch the cursor: a preview must never
     /// consume a real run's resume point.
+    ///
+    /// At most one run (dry or not) is in flight: the run row is claimed
+    /// atomically, and a second sync (the job runner, `chalk devices sync`
+    /// and the console button overlapping) is refused rather than racing the
+    /// first over the same devices, where both inserted the same new device
+    /// and one failed on the unique `google_device_id`. The claim also reaps
+    /// a run its process left `running` (a crash) once it is older than
+    /// [`DEVICE_SYNC_STALE_AFTER_HOURS`](chalk_core::models::device_sync::DEVICE_SYNC_STALE_AFTER_HOURS):
+    /// such a row used to stay `running` forever, and would now block every
+    /// later run.
     pub async fn run_sync(&self, dry_run: bool) -> Result<DeviceSyncSummary> {
-        let run = self.state.start_run(DeviceSyncMode::Full, dry_run).await?;
+        let run = self
+            .state
+            .claim_run(
+                DeviceSyncMode::Full,
+                dry_run,
+                device_sync_stale_before(Utc::now()),
+            )
+            .await?
+            .ok_or_else(|| ChalkError::Sync(SYNC_ALREADY_RUNNING.into()))?;
         let run_id = run.id;
         info!(run_id, dry_run, "starting ChromeOS device sync");
 

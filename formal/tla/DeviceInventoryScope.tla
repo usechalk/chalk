@@ -32,7 +32,10 @@
 (* "console:admin" whoever made it (WritesNameTheirAuthor); the export     *)
 (* stopped at one window (ExportIsComplete); and the API answered a       *)
 (* limit above the window with one window, which ends the walk of a        *)
-(* client that stops at a short page (ApiClientsSeeEverything).            *)
+(* client that stops at a short page (ApiClientsSeeEverything). Later, the *)
+(* history's event filter named one school, so a scoped log read one       *)
+(* granted school at a time and never the unassigned pool its grant        *)
+(* covered (HistoryShowsWholeBoundary: it now carries the whole boundary). *)
 (***************************************************************************)
 \* @covers crates/console/src/devices.rs
 \* @covers crates/console/src/api/devices.rs
@@ -115,9 +118,6 @@ Init ==
 List(p, l) ==
     /\ l \in ScopedListings
     /\ LET rows == CASE l = "unmatched_queue" -> Visible(p) \ Matched
-                     [] l = "history"         -> \* one granted school at a time
-                                                 IF Scope[p] = {} THEN {}
-                                                 ELSE {d \in Visible(p): School[d] = "A" \/ p = "district"}
                      [] OTHER                 -> Visible(p)
            k     == IF l = "export" THEN Served(Cardinality(rows), 0, ExportMax)
                     ELSE Cardinality(rows)
@@ -187,6 +187,12 @@ OutOfScopeIsNotFound ==
 \* The audit rows name the principals who made the changes, not one shared
 \* administrator for everyone.
 WritesNameTheirAuthor == lastWrite.recorded = lastWrite.writer
+
+\* The district history reads the whole boundary at once: every granted
+\* school, and the unassigned pool exactly when it is granted (the event
+\* filter's school IN-list, scope_event_filter).
+HistoryShowsWholeBoundary ==
+    resp.kind = "history" => resp.rows = Visible(resp.principal)
 
 ExportIsComplete ==
     resp.kind = "export" /\ Cardinality(Visible(resp.principal)) <= ExportMax

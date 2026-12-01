@@ -423,12 +423,19 @@ async fn each_by_school_link_opens_exactly_the_devices_it_counted() {
 
     let (_, body) = get(f.state.clone(), REPORTS_PATH).await;
     let none = links_with(&body, "no_school=true");
-    assert!(!none.is_empty(), "the No school row links somewhere: {body}");
+    assert!(
+        !none.is_empty(),
+        "the No school row links somewhere: {body}"
+    );
     let row = none
         .iter()
         .find(|h| !h.contains("status="))
         .expect("the row's own link");
-    assert_eq!(opened_by(&f, row).await, 3, "{row}: only the school-less devices");
+    assert_eq!(
+        opened_by(&f, row).await,
+        3,
+        "{row}: only the school-less devices"
+    );
     let active = none
         .iter()
         .find(|h| h.contains("status=active"))

@@ -724,26 +724,33 @@ impl ChromeOsClient {
     /// different value anyway (its own student, its own sticker). An empty
     /// string in a field clears that annotation in Google; an absent field is
     /// left untouched, which is what makes a partial update safe.
+    ///
+    /// The answer is classified exactly as a chunk of one device is
+    /// ([`classify_chunk`]): a definite refusal (403, 404, 400...) is
+    /// `Failed`, provably unchanged; a timeout or a 5xx after sending is
+    /// `Indeterminate`. It used to fold every error into a plain
+    /// `ChalkError`, so the writer could not tell a refusal from a timeout
+    /// and had to report every Google error as "may have applied".
     pub async fn update_annotated_fields(
         &self,
         device_id: &str,
         fields: &AnnotatedFields,
-    ) -> Result<()> {
+    ) -> ChunkResult {
         if fields.is_empty() {
-            return Ok(());
+            return ChunkResult::Applied;
         }
         let url = format!(
             "{}/admin/directory/v1/customer/{}/devices/chromeos/{}",
             self.base_url, self.customer_id, device_id
         );
         self.api_calls.fetch_add(1, Ordering::Relaxed);
-        self.retry
-            .execute(OperationKind::Write, "update annotated fields", || {
-                self.http.patch(&url).json(fields)
-            })
-            .await
-            .map(|_| ())
-            .map_err(|e| ChalkError::GoogleSync(format!("annotated-field write refused: {e}")))
+        classify_chunk(
+            self.retry
+                .execute(OperationKind::Write, "update annotated fields", || {
+                    self.http.patch(&url).json(fields)
+                })
+                .await,
+        )
     }
 
     /// Split into chunks and execute them one after another, recording each
@@ -1584,6 +1591,58 @@ mod tests {
         let grouped = per_device_outcomes(&chunk, Ok(body));
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].device_ids, chunk);
+    }
+
+    /// Regression: the annotated-field PATCH folded every error into a plain
+    /// ChalkError, so a definite refusal and a timeout looked the same to the
+    /// writer, which then had to report both as "may have applied". The PATCH
+    /// is now classified as a chunk of one is.
+    #[tokio::test]
+    async fn an_annotated_field_patch_is_classified_like_a_chunk_of_one() {
+        let (server, client) = setup().await;
+        let device_path =
+            |id: &str| format!("/admin/directory/v1/customer/my_customer/devices/chromeos/{id}");
+        for (id, status) in [("ok", 200), ("gone", 404), ("denied", 403), ("down", 503)] {
+            let body = if status == 200 {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"error": {"code": status, "message": "nope"}})
+            };
+            Mock::given(method("PATCH"))
+                .and(path(device_path(id)))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let fields = AnnotatedFields::new().with_notes("cart 3").unwrap();
+        let kind = |r: ChunkResult| r.kind();
+
+        assert_eq!(
+            kind(client.update_annotated_fields("ok", &fields).await),
+            "applied"
+        );
+        for refused in ["gone", "denied"] {
+            assert_eq!(
+                kind(client.update_annotated_fields(refused, &fields).await),
+                "failed",
+                "{refused}: Google refused before changing anything"
+            );
+        }
+        assert_eq!(
+            kind(client.update_annotated_fields("down", &fields).await),
+            "indeterminate",
+            "a 5xx after sending may have applied"
+        );
+
+        // Nothing to write: nothing is sent.
+        let sent = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            client
+                .update_annotated_fields("ok", &AnnotatedFields::new())
+                .await,
+            ChunkResult::Applied
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), sent);
     }
 
     #[test]

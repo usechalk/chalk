@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use chalk_core::config::ChalkConfig;
+use chalk_core::db::repository::{AssetEventRepository, AssetRepository, UserRepository};
 use chalk_core::db::sqlite::SqliteRepository;
 use chalk_core::db::DatabasePool;
 use chalk_devices::mdm::{MdmConnector, MdmSource, MdmSyncEngine, MdmSyncSummary};
@@ -25,25 +26,65 @@ pub async fn sync(config_path: &str, source: &str, dry_run: bool) -> anyhow::Res
         .ok_or_else(|| anyhow::anyhow!("SQLite path not configured"))?;
     let pool = DatabasePool::new_sqlite(&format!("sqlite:{path}?mode=rwc")).await?;
     let repo = Arc::new(SqliteRepository::new(common::unwrap_sqlite_pool(pool)?));
+    let repos = MdmRepos {
+        assets: repo.clone(),
+        events: repo.clone(),
+        roster: repo,
+    };
 
-    // Every requested connector is resolved before any sync runs, so a
-    // configuration mistake fails fast rather than after half the fleets.
-    let connectors = requested_sources(&config, source)?
+    sync_requested(
+        &config,
+        source,
+        dry_run,
+        &repos,
+        |s, outcome| match outcome {
+            Ok(summary) => print_summary(s, dry_run, summary),
+            Err(e) => eprintln!("{} sync failed: {e}", s.as_str()),
+        },
+    )
+    .await
+}
+
+/// The repositories an MDM sync engine reads and writes.
+pub struct MdmRepos {
+    pub assets: Arc<dyn AssetRepository>,
+    pub events: Arc<dyn AssetEventRepository>,
+    pub roster: Arc<dyn UserRepository>,
+}
+
+/// Sync every console `source` names, one engine each, reporting each
+/// outcome to `report` as it lands. Shared by `chalk mdm sync` and the
+/// `mdm_sync` job, so the two cannot disagree about which consoles run.
+///
+/// Every requested connector is resolved before any sync runs, so a
+/// configuration mistake fails fast rather than after half the fleets. Then
+/// one console failing must not cost the district the other's sync: each
+/// runs, each reports, and this fails at the end naming every console that
+/// failed.
+pub async fn sync_requested(
+    config: &ChalkConfig,
+    source: &str,
+    dry_run: bool,
+    repos: &MdmRepos,
+    mut report: impl FnMut(MdmSource, &chalk_core::error::Result<MdmSyncSummary>),
+) -> anyhow::Result<()> {
+    let connectors = requested_sources(config, source)?
         .into_iter()
-        .map(|s| connector_for(&config, s).map(|c| (s, c)))
+        .map(|s| connector_for(config, s).map(|c| (s, c)))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    // One console failing must not cost the district the other's sync: each
-    // runs, each reports, and the command fails at the end if any did.
     let mut failures: Vec<String> = Vec::new();
     for (s, connector) in connectors {
-        let engine = MdmSyncEngine::new(repo.clone(), repo.clone(), repo.clone(), connector);
-        match engine.run_sync(dry_run).await {
-            Ok(summary) => print_summary(s, dry_run, &summary),
-            Err(e) => {
-                eprintln!("{} sync failed: {e}", s.as_str());
-                failures.push(format!("{}: {e}", s.as_str()));
-            }
+        let engine = MdmSyncEngine::new(
+            repos.assets.clone(),
+            repos.events.clone(),
+            repos.roster.clone(),
+            connector,
+        );
+        let outcome = engine.run_sync(dry_run).await;
+        report(s, &outcome);
+        if let Err(e) = outcome {
+            failures.push(format!("{}: {e}", s.as_str()));
         }
     }
     if !failures.is_empty() {

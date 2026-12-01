@@ -431,21 +431,16 @@ pub async fn history_page(
     };
 
     let mut query = query;
-    let visible = scope_history_query(&principal, &mut query);
-    let filter = query.to_filter();
+    let filter = scoped_history_filter(&principal, &mut query);
 
-    let mut page = if !visible {
-        chalk_core::models::page::Page::new(Vec::new(), 0, query.to_nav(0).page_request())
-    } else {
-        match events
-            .list_events(&filter, query.to_nav(0).page_request())
-            .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!("history query failed: {e}");
-                return load_failed();
-            }
+    let mut page = match events
+        .list_events(&filter, query.to_nav(0).page_request())
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("history query failed: {e}");
+            return load_failed();
         }
     };
 
@@ -1107,31 +1102,29 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Narrow the district-wide history to the principal's site boundary (GP-2).
+/// The district-wide history's filter, narrowed to the principal's site
+/// boundary (GP-2, DeviceInventoryScope).
 ///
-/// The event filter names one school at a time (events have no school of
-/// their own; it is resolved through the device), so a site-scoped principal
-/// reads the log one granted school at a time: the school they picked when
-/// it is theirs, otherwise their first. Devices with no school stay out of
-/// a scoped log. Returns `false` when the principal may see no school at all.
-pub fn scope_history_query(principal: &crate::authz::Principal, query: &mut HistoryQuery) -> bool {
-    let Some(granted) = principal.scope.schools() else {
-        return true;
-    };
+/// Events have no school of their own (it is resolved through the device),
+/// so the boundary rides the event filter's IN-list: every granted school at
+/// once, and the unassigned pool exactly when the grant includes it. This
+/// used to name one school at a time, so a technician granted three schools
+/// saw one of them under "Any school" and never saw the pool their grant
+/// covered.
+///
+/// A picked school outside the grant is dropped rather than obeyed — the
+/// dropdown never offers one, so it came from a hand-edited URL — and the
+/// log falls back to the whole boundary. An empty grant reads nothing: the
+/// boundary's impossible id keeps the IN-list present.
+pub fn scoped_history_filter(
+    principal: &crate::authz::Principal,
+    query: &mut HistoryQuery,
+) -> AssetEventFilter {
     let picked = query.school.trim();
-    if granted.iter().any(|s| s == picked) {
-        return true;
+    if !picked.is_empty() && !principal.permits_school(Some(picked)) {
+        query.school.clear();
     }
-    match granted.first() {
-        Some(first) => {
-            query.school = first.clone();
-            true
-        }
-        None => {
-            query.school.clear();
-            false
-        }
-    }
+    principal.scope_event_filter(query.to_filter())
 }
 
 /// Schools for the filter dropdown — only those inside the principal's site

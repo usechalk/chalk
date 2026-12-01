@@ -531,7 +531,7 @@ async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_chec
 
     let p = alpha_only(false);
     assert!(
-        !plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+        !set_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
             .await
             .unwrap()
     );
@@ -540,7 +540,7 @@ async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_chec
     moved.school_org_sourced_id = Some("org-b".into());
     f.repo.upsert_asset(&moved).await.unwrap();
     assert!(
-        plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+        set_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
             .await
             .unwrap(),
         "the plan now targets another school's device"
@@ -551,13 +551,11 @@ async fn a_device_that_left_the_boundary_after_the_row_check_fails_the_plan_chec
     let plan = plan_csv_import(&assets, &sets, &rows, &errors, "test")
         .await
         .unwrap();
+    assert!(set_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
+        .await
+        .unwrap());
     assert!(
-        plan_leaves_boundary(&assets, &sets, &p, &plan.change_set_id)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !plan_leaves_boundary(&assets, &sets, &alpha_only(true), &plan.change_set_id)
+        !set_leaves_boundary(&assets, &sets, &alpha_only(true), &plan.change_set_id)
             .await
             .unwrap()
     );

@@ -625,6 +625,39 @@ async fn physical_inventory_never_discloses_another_schools_device() {
     assert!(!html.contains("CB-B"));
 }
 
+/// Regression: the truncation warning said the scope "holds more than
+/// {total} devices" — false (it holds exactly that many) and silent about the
+/// cap that actually truncated it. It now states the total and names
+/// MAX_AUDIT_SCOPE.
+#[test]
+fn a_truncated_audit_states_its_total_and_the_cap() {
+    let page = AuditTemplate {
+        nav: crate::nav::Nav::new(&crate::tests::default_config(), "devices"),
+        form: AuditForm {
+            school: "org-a".into(),
+            ..Default::default()
+        },
+        schools: Vec::new(),
+        scanned_joined: String::new(),
+        scanned_count: 0,
+        expected_total: MAX_AUDIT_SCOPE + 1_200,
+        found: Vec::new(),
+        missing: Vec::new(),
+        strays: Vec::new(),
+        scope_truncated: true,
+        csrf_token: String::new(),
+    };
+    let html = page.render().unwrap();
+    let cap = crate::table::thousands(MAX_AUDIT_SCOPE);
+    let total = crate::table::thousands(MAX_AUDIT_SCOPE + 1_200);
+    assert!(html.contains(&format!("holds {total} devices")), "{html}");
+    assert!(
+        html.contains(&format!("only the first {cap}")),
+        "names the cap"
+    );
+    assert!(!html.contains("holds more than"));
+}
+
 // ---------------------------------------------------------------------------
 // Conformance
 // ---------------------------------------------------------------------------

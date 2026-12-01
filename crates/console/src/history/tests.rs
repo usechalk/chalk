@@ -750,10 +750,13 @@ fn principal(scope: chalk_core::models::site_scope::SiteScope) -> crate::authz::
     p
 }
 
-/// Regression (DeviceInventoryScope, NoCrossSiteRead): the district history
-/// had no site check. A scoped principal reads one granted school at a time.
+/// Regression (DeviceInventoryScope, NoCrossSiteRead then
+/// HistoryShowsWholeBoundary): the district history first had no site check,
+/// then read one granted school at a time and never the unassigned pool. A
+/// scoped principal now reads every granted school at once, the pool exactly
+/// with its grant, and a picked school only when it is theirs.
 #[test]
-fn a_scoped_history_stays_inside_the_grant() {
+fn a_scoped_history_covers_the_whole_grant_and_nothing_else() {
     use chalk_core::models::site_scope::SiteScope;
     let scoped = principal(SiteScope::Schools {
         schools: vec!["org-a".into(), "org-c".into()],
@@ -761,40 +764,111 @@ fn a_scoped_history_stays_inside_the_grant() {
     });
 
     let mut q = HistoryQuery::default();
-    assert!(scope_history_query(&scoped, &mut q));
-    assert_eq!(q.school, "org-a", "no school picked: the first granted one");
+    let f = scoped_history_filter(&scoped, &mut q);
+    assert_eq!(f.school_org_sourced_ids, ["org-a", "org-c"], "every school");
+    assert!(f.include_unscoped_school, "and the pool, as granted");
+    assert_eq!(f.school_org_sourced_id, None, "no single school forced");
 
     let mut q = HistoryQuery {
         school: "org-c".into(),
         ..Default::default()
     };
-    assert!(scope_history_query(&scoped, &mut q));
+    let f = scoped_history_filter(&scoped, &mut q);
     assert_eq!(q.school, "org-c", "a granted school is honoured");
+    assert_eq!(f.school_org_sourced_id.as_deref(), Some("org-c"));
+    assert_eq!(
+        f.school_org_sourced_ids,
+        ["org-a", "org-c"],
+        "inside the boundary"
+    );
 
     let mut q = HistoryQuery {
         school: "org-b".into(),
         ..Default::default()
     };
-    assert!(scope_history_query(&scoped, &mut q));
-    assert_eq!(
-        q.school, "org-a",
-        "an ungranted school is replaced, not obeyed"
-    );
+    let f = scoped_history_filter(&scoped, &mut q);
+    assert_eq!(q.school, "", "an ungranted school is dropped, not obeyed");
+    assert_eq!(f.school_org_sourced_id, None);
+
+    let no_pool = principal(SiteScope::Schools {
+        schools: vec!["org-a".into()],
+        include_unscoped: false,
+    });
+    let f = scoped_history_filter(&no_pool, &mut HistoryQuery::default());
+    assert!(!f.include_unscoped_school, "the pool only with its grant");
 
     let nobody = principal(SiteScope::Schools {
         schools: vec![],
         include_unscoped: false,
     });
-    let mut q = HistoryQuery::default();
+    let f = scoped_history_filter(&nobody, &mut HistoryQuery::default());
     assert!(
-        !scope_history_query(&nobody, &mut q),
-        "an empty grant sees nothing"
+        f.school_org_sourced_ids
+            .iter()
+            .all(|s| s.starts_with('\u{0}')),
+        "an empty grant sees nothing: {:?}",
+        f.school_org_sourced_ids
     );
 
     let district = principal(SiteScope::Unrestricted);
     let mut q = HistoryQuery::default();
-    assert!(scope_history_query(&district, &mut q));
-    assert_eq!(q.school, "", "the district is not narrowed");
+    let f = scoped_history_filter(&district, &mut q);
+    assert!(
+        f.school_org_sourced_ids.is_empty(),
+        "the district is not narrowed"
+    );
+    assert_eq!(q.school, "");
+}
+
+/// End to end: a technician granted two schools and the pool reads all
+/// three in one log, and nothing from the school outside their grant.
+#[tokio::test]
+async fn a_scoped_history_lists_every_granted_school_and_the_pool() {
+    let (state, repo) = crate::physical::tests::wired_fixture().await;
+    repo.upsert_org(&Org {
+        sourced_id: "org-c".into(),
+        status: Status::Active,
+        date_last_modified: Utc::now(),
+        metadata: None,
+        name: "Gamma Elementary".into(),
+        org_type: OrgType::School,
+        identifier: None,
+        parent: None,
+        children: vec![],
+    })
+    .await
+    .unwrap();
+    for (id, school) in [
+        ("hist-a", Some("org-a")),
+        ("hist-b", Some("org-b")),
+        ("hist-c", Some("org-c")),
+        ("hist-pool", None),
+    ] {
+        let mut a = Asset::new(id);
+        a.asset_tag = Some(format!("TAG-{id}"));
+        a.school_org_sourced_id = school.map(str::to_string);
+        repo.create_asset(&a).await.unwrap();
+        repo.append_event(&NewAssetEvent::simple(
+            id,
+            "system:google-sync",
+            ActorKind::System,
+            AssetEventType::Imported,
+        ))
+        .await
+        .unwrap();
+    }
+    let tech =
+        crate::physical::tests::scoped_session(&repo, "two-site", &["org-a", "org-c"], true).await;
+    let (status, _, body) =
+        crate::physical::tests::as_session(state, "GET", HISTORY_PATH, &tech, "").await;
+    assert_eq!(status, StatusCode::OK);
+    for seen in ["TAG-hist-a", "TAG-hist-c", "TAG-hist-pool"] {
+        assert!(body.contains(seen), "{seen} missing from the scoped log");
+    }
+    assert!(
+        !body.contains("TAG-hist-b"),
+        "another school's device leaked"
+    );
 }
 
 // ---------------------------------------------------------------------------
