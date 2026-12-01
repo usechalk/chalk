@@ -2681,9 +2681,16 @@ fn row_to_webhook_delivery(row: sqlx::sqlite::SqliteRow) -> WebhookDelivery {
         response_body: row.get("response_body"),
         attempt_count: row.get("attempt_count"),
         next_retry_at: next_retry_at.map(|s| parse_datetime(&s)),
+        payload: row.get("payload"),
         created_at: parse_datetime(row.get("created_at")),
         updated_at: parse_datetime(row.get("updated_at")),
     }
+}
+
+/// `next_retry_at` as SQLite stores it: the shape `datetime('now')` returns,
+/// so the due-time string comparisons in the queries below are correct.
+fn delivery_time_str(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 #[async_trait]
@@ -2753,17 +2760,36 @@ impl WebhookEndpointRepository for SqliteRepository {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    async fn update_webhook_endpoint(&self, endpoint: &WebhookEndpoint) -> Result<bool> {
+        let scoping_json =
+            serde_json::to_string(&endpoint.scoping).unwrap_or_else(|_| "{}".to_string());
+        let result = sqlx::query(
+            "UPDATE webhook_endpoints SET name = ?1, url = ?2, secret = ?3, enabled = ?4, mode = ?5,
+                security_mode = ?6, scoping_json = ?7, updated_at = datetime('now')
+             WHERE id = ?8 AND source = 'database'",
+        )
+        .bind(&endpoint.name)
+        .bind(&endpoint.url)
+        .bind(&endpoint.secret)
+        .bind(endpoint.enabled as i32)
+        .bind(webhook_mode_to_str(&endpoint.mode))
+        .bind(webhook_security_mode_to_str(&endpoint.security_mode))
+        .bind(&scoping_json)
+        .bind(&endpoint.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[async_trait]
 impl WebhookDeliveryRepository for SqliteRepository {
     async fn create_webhook_delivery(&self, delivery: &WebhookDelivery) -> Result<i64> {
-        let next_retry = delivery
-            .next_retry_at
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        let next_retry = delivery.next_retry_at.map(delivery_time_str);
         let result = sqlx::query(
-            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO webhook_deliveries (webhook_endpoint_id, event_id, sync_run_id, status, http_status, response_body, attempt_count, next_retry_at, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(&delivery.webhook_endpoint_id)
         .bind(&delivery.event_id)
@@ -2773,11 +2799,56 @@ impl WebhookDeliveryRepository for SqliteRepository {
         .bind(&delivery.response_body)
         .bind(delivery.attempt_count)
         .bind(&next_retry)
+        .bind(&delivery.payload)
         .execute(&self.pool)
         .await?;
         Ok(result.last_insert_rowid())
     }
 
+    async fn claim_delivery_attempt(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        lease_until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET next_retry_at = ?1, updated_at = datetime('now')
+             WHERE id = ?2 AND attempt_count = ?3 AND status IN ('pending', 'retrying')
+               AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))",
+        )
+        .bind(delivery_time_str(lease_until))
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn record_delivery_outcome(
+        &self,
+        id: i64,
+        expected_attempts: i32,
+        outcome: &crate::webhooks::models::DeliveryOutcome,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3,
+                next_retry_at = ?4, attempt_count = attempt_count + ?5, updated_at = datetime('now')
+             WHERE id = ?6 AND attempt_count = ?7 AND status IN ('pending', 'retrying')",
+        )
+        .bind(delivery_status_to_str(&outcome.status))
+        .bind(outcome.http_status)
+        .bind(&outcome.response_body)
+        .bind(outcome.next_retry_at.map(delivery_time_str))
+        .bind(i32::from(outcome.attempted))
+        .bind(id)
+        .bind(expected_attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Guarded like `record_delivery_outcome`: a terminal delivery
+    /// (`delivered` / `failed`) is never rewritten.
     async fn update_delivery_status(
         &self,
         id: i64,
@@ -2786,7 +2857,7 @@ impl WebhookDeliveryRepository for SqliteRepository {
         response_body: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3, attempt_count = attempt_count + 1, updated_at = datetime('now') WHERE id = ?4",
+            "UPDATE webhook_deliveries SET status = ?1, http_status = ?2, response_body = ?3, attempt_count = attempt_count + 1, updated_at = datetime('now') WHERE id = ?4 AND status IN ('pending', 'retrying')",
         )
         .bind(delivery_status_to_str(&status))
         .bind(http_status)
@@ -2802,10 +2873,10 @@ impl WebhookDeliveryRepository for SqliteRepository {
         id: i64,
         next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<()> {
-        // Use the same string format as `create_webhook_delivery` so the
-        // string comparison in `list_pending_retries` (against SQLite's
-        // `datetime('now')` which uses the same shape) actually works.
-        let next_str = next_retry_at.map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        // Same string format as `create_webhook_delivery` so the string
+        // comparison in `list_pending_retries` (against SQLite's
+        // `datetime('now')`, which uses the same shape) actually works.
+        let next_str = next_retry_at.map(delivery_time_str);
         sqlx::query(
             "UPDATE webhook_deliveries SET next_retry_at = ?1, updated_at = datetime('now') WHERE id = ?2",
         )
@@ -4504,7 +4575,7 @@ impl AssetRepository for SqliteRepository {
     }
 
     async fn update_asset(&self, id: &str, patch: &AssetPatch) -> Result<bool> {
-        update_asset_on(&self.pool, id, patch).await
+        update_asset_on(&self.pool, id, patch, &[]).await
     }
 
     async fn apply_patch_with_event(
@@ -4513,17 +4584,31 @@ impl AssetRepository for SqliteRepository {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
+        self.apply_patch_if_match_state(id, &[], patch, std::slice::from_ref(event))
+            .await
+    }
+
+    async fn apply_patch_if_match_state(
+        &self,
+        id: &str,
+        expected: &[MatchState],
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = update_asset_on(&mut *tx, id, patch).await?;
-        // A missing asset rolls back rather than logging an event against an id
-        // that does not exist. `asset_events.asset_id` is a RESTRICT foreign
-        // key, so the insert would fail anyway — returning false is the honest
+        let updated = update_asset_on(&mut *tx, id, patch, expected).await?;
+        // A missing asset (or one whose match state moved on) rolls back rather
+        // than logging an event against a change that did not happen.
+        // `asset_events.asset_id` is a RESTRICT foreign key, so the insert
+        // would fail anyway for a missing row — returning false is the honest
         // answer, and it keeps the two backends behaving identically.
         if !updated {
             tx.rollback().await?;
             return Ok(false);
         }
-        append_event_on(&mut *tx, event).await?;
+        for event in events {
+            append_event_on(&mut *tx, event).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -4532,12 +4617,17 @@ impl AssetRepository for SqliteRepository {
 /// The `UPDATE assets` statement, over any executor, so the plain and the
 /// transactional callers cannot drift on set-clause, `updated_at` stamping or
 /// the empty-patch case.
-async fn update_asset_on<'e, E>(exec: E, id: &str, patch: &AssetPatch) -> Result<bool>
+async fn update_asset_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    guard: &[MatchState],
+) -> Result<bool>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
     let changes = patch.changes();
-    if changes.is_empty() {
+    if changes.is_empty() && guard.is_empty() && patch.require_status.is_empty() {
         let exists = sqlx::query("SELECT 1 FROM assets WHERE id = ?1")
             .bind(id)
             .fetch_optional(exec)
@@ -4545,19 +4635,45 @@ where
         return Ok(exists.is_some());
     }
 
-    let set_sql = asset_patch_set_sql(&changes);
-    let id_n = changes.len() + 2;
-    let sql = format!("UPDATE assets SET {set_sql} WHERE id = ?{id_n}");
+    // A guarded empty patch is still an UPDATE (of nothing), so the check
+    // takes the write lock and cannot race the events appended after it.
+    let set_sql = if changes.is_empty() {
+        "match_state = match_state".to_string()
+    } else {
+        asset_patch_set_sql(&changes)
+    };
+    let mut n = if changes.is_empty() {
+        1
+    } else {
+        changes.len() + 2
+    };
+    let mut sql = format!("UPDATE assets SET {set_sql} WHERE id = ?{n}");
+    if !guard.is_empty() {
+        let slots: Vec<String> = guard
+            .iter()
+            .map(|_| {
+                n += 1;
+                format!("?{n}")
+            })
+            .collect();
+        sql.push_str(&format!(" AND match_state IN ({})", slots.join(", ")));
+    }
+    // The patch's own status compare-and-set (desk lifecycle moves): closed
+    // enum literals, interpolated by the model so both drivers agree.
+    sql.push_str(&patch.status_guard_sql());
 
     let mut q = super::dyn_query(&sql);
-    for (_, value) in &changes {
-        q = bind_patch_value(q, value);
+    if !changes.is_empty() {
+        for (_, value) in &changes {
+            q = bind_patch_value(q, value);
+        }
+        q = q.bind(datetime_to_str(&Utc::now()));
     }
-    let result = q
-        .bind(datetime_to_str(&Utc::now()))
-        .bind(id)
-        .execute(exec)
-        .await?;
+    q = q.bind(id);
+    for state in guard {
+        q = q.bind(state.as_str());
+    }
+    let result = q.execute(exec).await?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -5632,11 +5748,42 @@ impl ItemRepository for SqliteRepository {
     }
 
     async fn delete_item(&self, id: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = lock_item_stock(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        if stock.issued > 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let result = sqlx::query("DELETE FROM items WHERE id = ?1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn adjust_item_total(&self, id: &str, quantity_total: i64) -> Result<Option<StockLevel>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(stock) = lock_item_stock(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        if quantity_total < stock.issued + stock.consumed {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        sqlx::query("UPDATE items SET quantity_total = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(quantity_total)
+            .bind(datetime_to_str(&Utc::now()))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(StockLevel {
+            before: stock.available(),
+            after: quantity_total - stock.issued - stock.consumed,
+        }))
     }
 
     async fn issued_quantity(&self, item_id: &str) -> Result<i64> {
@@ -6361,8 +6508,12 @@ impl GoogleDeviceSyncRepository for SqliteRepository {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
              ON CONFLICT(resource_type) DO UPDATE SET \
                page_token = excluded.page_token, \
-               last_full_sync_at = excluded.last_full_sync_at, \
-               last_delta_at = excluded.last_delta_at, \
+               last_full_sync_at = COALESCE(MAX(google_device_sync_cursors.last_full_sync_at, \
+                 excluded.last_full_sync_at), google_device_sync_cursors.last_full_sync_at, \
+                 excluded.last_full_sync_at), \
+               last_delta_at = COALESCE(MAX(google_device_sync_cursors.last_delta_at, \
+                 excluded.last_delta_at), google_device_sync_cursors.last_delta_at, \
+                 excluded.last_delta_at), \
                status = excluded.status, \
                error_message = excluded.error_message, \
                updated_at = excluded.updated_at",

@@ -231,6 +231,14 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
         "050_dashboard_shares",
         include_str!("../../../../migrations/postgres/050_dashboard_shares.sql"),
     ),
+    (
+        "051_webhook_delivery_payload",
+        include_str!("../../../../migrations/postgres/051_webhook_delivery_payload.sql"),
+    ),
+    (
+        "052_change_set_claimed_at",
+        include_str!("../../../../migrations/postgres/052_change_set_claimed_at.sql"),
+    ),
 ];
 
 /// Every SQLite migration, in apply order, paired with its filename for test
@@ -445,6 +453,14 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
     (
         "050_dashboard_shares.sql",
         include_str!("../../../../migrations/sqlite/050_dashboard_shares.sql"),
+    ),
+    (
+        "051_webhook_delivery_payload.sql",
+        include_str!("../../../../migrations/sqlite/051_webhook_delivery_payload.sql"),
+    ),
+    (
+        "052_change_set_claimed_at.sql",
+        include_str!("../../../../migrations/sqlite/052_change_set_claimed_at.sql"),
     ),
 ];
 

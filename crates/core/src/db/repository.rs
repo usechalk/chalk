@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::error::Result;
-use crate::webhooks::models::{DeliveryStatus, WebhookDelivery, WebhookEndpoint};
+use crate::webhooks::models::{DeliveryOutcome, DeliveryStatus, WebhookDelivery, WebhookEndpoint};
 
 use crate::models::{
     academic_session::AcademicSession,
@@ -220,6 +220,20 @@ pub trait WebhookEndpointRepository: Send + Sync {
     async fn list_webhook_endpoints(&self) -> Result<Vec<WebhookEndpoint>>;
     async fn list_webhook_endpoints_by_source(&self, source: &str) -> Result<Vec<WebhookEndpoint>>;
     async fn delete_webhook_endpoint(&self, id: &str) -> Result<bool>;
+    /// Edit a console-managed (`source = database`) endpoint in place.
+    /// Returns `false`, writing nothing, when the row is gone or is not
+    /// console-managed — unlike `upsert`, an edit racing a delete must not
+    /// resurrect the endpoint. The drivers do this in one guarded UPDATE;
+    /// the default (for test doubles) is a non-atomic read-then-upsert.
+    async fn update_webhook_endpoint(&self, endpoint: &WebhookEndpoint) -> Result<bool> {
+        match self.get_webhook_endpoint(&endpoint.id).await? {
+            Some(existing) if existing.source.is_ui_managed() => {
+                self.upsert_webhook_endpoint(endpoint).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 #[async_trait]
@@ -248,6 +262,42 @@ pub trait WebhookDeliveryRepository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<WebhookDelivery>>;
     async fn list_deliveries_by_sync_run(&self, sync_run_id: i64) -> Result<Vec<WebhookDelivery>>;
+    /// Claim the next attempt of a due delivery: push `next_retry_at` to
+    /// `lease_until`, but only while the row is non-terminal, still has
+    /// `expected_attempts` attempts, and is due. Exactly one concurrent
+    /// worker gets `true`; if it dies mid-attempt the row is due again at
+    /// `lease_until`. The default (for test doubles) always grants.
+    async fn claim_delivery_attempt(
+        &self,
+        _id: i64,
+        _expected_attempts: i32,
+        _lease_until: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+    /// Record how an attempt ended in one write: status, response, next
+    /// retry, and (when `outcome.attempted`) one more attempt. Applies only
+    /// while the row is non-terminal and still has `expected_attempts`, so a
+    /// slower worker can neither overwrite a recorded outcome nor double
+    /// count. Returns whether it applied. The default (for test doubles) is
+    /// the two unguarded writes it replaces.
+    async fn record_delivery_outcome(
+        &self,
+        id: i64,
+        _expected_attempts: i32,
+        outcome: &DeliveryOutcome,
+    ) -> Result<bool> {
+        self.update_delivery_status(
+            id,
+            outcome.status.clone(),
+            outcome.http_status,
+            outcome.response_body.as_deref(),
+        )
+        .await?;
+        self.set_delivery_next_retry_at(id, outcome.next_retry_at)
+            .await?;
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -915,12 +965,18 @@ pub trait ChargeRepository: Send + Sync {
     /// Change a charge's disposition (waive, mark settled) and whether a
     /// protection plan was applied. The amount is immutable once recorded — a
     /// correction is a new charge, so the ledger stays honest.
+    ///
+    /// Compare-and-set on the current status: only an outstanding
+    /// (`assessed`) charge moves, per
+    /// [`ChargeStatus::can_transition_to`](crate::models::charge::ChargeStatus::can_transition_to).
+    /// Returns `false` when the charge is missing or already disposed of — two
+    /// tabs racing "waive" and "mark settled" leave the first answer standing.
     async fn update_charge_status(
         &self,
         id: &str,
         status: crate::models::charge::ChargeStatus,
         insurance_applied: bool,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 }
 
 /// Shared reply templates for the help desk. Standalone, like the other
@@ -1144,12 +1200,16 @@ pub trait TicketRepository: Send + Sync {
 /// Repair records (migration 038).
 #[async_trait]
 pub trait RepairRepository: Send + Sync {
-    async fn create_repair(&self, record: &crate::models::repair::RepairRecord) -> Result<()>;
+    /// Open a repair, unless the asset already has an open one: `Ok(false)`
+    /// then, and nothing is written. The check and the insert share one
+    /// transaction that first locks the asset row, so a double-clicked "Open
+    /// repair" cannot leave two open records behind.
+    async fn create_repair(&self, record: &crate::models::repair::RepairRecord) -> Result<bool>;
 
-    /// The open repair for an asset, if any. One at a time is a policy the
-    /// console enforces in words, not a schema constraint — a device genuinely
-    /// can be at two vendors, but a desk asking for that is almost always a
-    /// mistake.
+    /// The open repair for an asset, if any. One at a time is enforced by
+    /// [`create_repair`](Self::create_repair) rather than a schema constraint
+    /// — a device genuinely can be at two vendors, but a desk asking for that
+    /// is almost always a mistake.
     async fn open_repair_for_asset(
         &self,
         asset_id: &str,
@@ -1190,6 +1250,34 @@ pub trait CustodyRepository: Send + Sync {
         id: &str,
         condition_in: Option<&str>,
         actor: &str,
+    ) -> Result<bool>;
+
+    /// The desk's check-out, whole: open the loan, apply `patch` (the
+    /// assignment) to its asset, and append `event` — one transaction.
+    ///
+    /// Two separate writes leave a window in which a concurrent check-in can
+    /// close the loan before the assignment lands, leaving a device assigned
+    /// to someone with no open loan (or a failed second write leaving a loan
+    /// with no assignment). Returns `false`, writing nothing, when the asset
+    /// is missing or already has an open loan.
+    async fn check_out_custody(
+        &self,
+        record: &crate::models::custody::CustodyRecord,
+        patch: &crate::models::asset::AssetPatch,
+        event: &crate::models::asset::NewAssetEvent,
+    ) -> Result<bool>;
+
+    /// The desk's check-in, whole: close the open loan `custody_id`, apply
+    /// `patch` (the unassignment) to `asset_id`, and append `event` — one
+    /// transaction. Returns `false`, writing nothing, when the loan is not
+    /// open any more (a second desk got there first).
+    async fn check_in_custody(
+        &self,
+        custody_id: &str,
+        asset_id: &str,
+        condition_in: Option<&str>,
+        patch: &crate::models::asset::AssetPatch,
+        event: &crate::models::asset::NewAssetEvent,
     ) -> Result<bool>;
 
     /// Every loan of one asset, newest first — the device page history.
@@ -1342,7 +1430,21 @@ pub trait ItemRepository: Send + Sync {
     async fn get_item(&self, id: &str) -> Result<Option<crate::models::item::Item>>;
     async fn list_all_items(&self) -> Result<Vec<crate::models::item::Item>>;
     async fn update_item(&self, item: &crate::models::item::Item) -> Result<bool>;
+    /// Delete an item, refused (`Ok(false)`) while any of its stock is out
+    /// with a person. The check and the delete share a transaction that
+    /// locks the item row, so an issue racing the delete cannot have its
+    /// holding cascaded away.
     async fn delete_item(&self, id: &str) -> Result<bool>;
+
+    /// Set the total stock, atomically refused (`Ok(None)`) when the new
+    /// total is below what is out with people or consumed by repairs — stock
+    /// in students' hands cannot be adjusted away on paper. Returns the
+    /// available stock either side on success.
+    async fn adjust_item_total(
+        &self,
+        id: &str,
+        quantity_total: i64,
+    ) -> Result<Option<crate::models::item::StockLevel>>;
 
     /// Stock currently out the door: the sum of open holdings' quantities.
     /// A consumable's holdings never close, so its issued count only grows —
@@ -1355,15 +1457,22 @@ pub trait ItemRepository: Send + Sync {
     async fn repair_consumed_quantity(&self, item_id: &str) -> Result<i64>;
 
     /// Consume stock for a repair, atomically: `Ok(None)` when available
-    /// stock (total minus issued minus already-consumed) is insufficient.
-    /// The item's name and current unit cost are copied onto the row, so the
-    /// repair's parts list is a record, not a join that changes later.
+    /// stock (total minus issued minus already-consumed) is insufficient, or
+    /// the repair is no longer open (a closed repair's parts list is a
+    /// record). The item's name and current unit cost are copied onto the
+    /// row, so the repair's parts list is a record, not a join that changes
+    /// later. Returns the available stock either side of the consumption.
     async fn consume_for_repair(
         &self,
         item_id: &str,
         repair_id: &str,
         quantity: i64,
-    ) -> Result<Option<crate::models::item::RepairPart>>;
+    ) -> Result<
+        Option<(
+            crate::models::item::RepairPart,
+            crate::models::item::StockLevel,
+        )>,
+    >;
 
     /// Parts consumed by one repair, oldest first.
     async fn list_repair_parts(
@@ -1371,13 +1480,20 @@ pub trait ItemRepository: Send + Sync {
         repair_id: &str,
     ) -> Result<Vec<crate::models::item::RepairPart>>;
 
-    /// Issue some quantity to one person. The caller enforces availability;
-    /// this records.
-    async fn create_holding(&self, holding: &crate::models::item::ItemHolding) -> Result<()>;
+    /// Issue some quantity to one person, atomically: `Ok(None)` when the
+    /// quantity is not positive, the item is missing, or available stock is
+    /// short. The availability check and the insert share a transaction that
+    /// locks the item row — checked in the handler instead, two desks issuing
+    /// the last charger at once would both pass and overdraw the shelf.
+    /// Returns the available stock either side of the issue.
+    async fn create_holding(
+        &self,
+        holding: &crate::models::item::ItemHolding,
+    ) -> Result<Option<crate::models::item::StockLevel>>;
 
-    /// Close an accessory holding. Returns `false` when it does not exist or
-    /// is already returned.
-    async fn return_holding(&self, id: &str) -> Result<bool>;
+    /// Close an accessory holding **of this item**. Returns `false` when it
+    /// does not exist, belongs to another item, or is already returned.
+    async fn return_holding(&self, item_id: &str, id: &str) -> Result<bool>;
 
     async fn list_holdings_for_item(
         &self,
@@ -1394,7 +1510,10 @@ pub trait ItemRepository: Send + Sync {
 #[async_trait]
 pub trait AttestationRepository: Send + Sync {
     /// Create one ask. Returns `false` when the loan already has an
-    /// unanswered attestation — a campaign re-run must nag, not duplicate.
+    /// unanswered attestation — a campaign re-run must nag, not duplicate —
+    /// or when the loan is no longer open. The check and the insert share a
+    /// transaction that locks the loan row, so two campaigns started at once
+    /// cannot both create an ask for the same loan.
     async fn create_attestation(&self, a: &crate::models::attestation::Attestation)
         -> Result<bool>;
 

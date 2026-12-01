@@ -2726,6 +2726,7 @@ fn row_to_webhook_delivery(row: sqlx::postgres::PgRow) -> WebhookDelivery {
         response_body: row.get("response_body"),
         attempt_count: row.get("attempt_count"),
         next_retry_at: row.get("next_retry_at"),
+        payload: row.get("payload"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -4633,7 +4634,7 @@ impl AssetRepository for PostgresRepository {
     }
 
     async fn update_asset(&self, id: &str, patch: &AssetPatch) -> Result<bool> {
-        update_asset_on(&self.pool, id, patch).await
+        update_asset_on(&self.pool, id, patch, &[]).await
     }
 
     async fn apply_patch_with_event(
@@ -4642,15 +4643,29 @@ impl AssetRepository for PostgresRepository {
         patch: &AssetPatch,
         event: &NewAssetEvent,
     ) -> Result<bool> {
+        self.apply_patch_if_match_state(id, &[], patch, std::slice::from_ref(event))
+            .await
+    }
+
+    async fn apply_patch_if_match_state(
+        &self,
+        id: &str,
+        expected: &[MatchState],
+        patch: &AssetPatch,
+        events: &[NewAssetEvent],
+    ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let updated = update_asset_on(&mut *tx, id, patch).await?;
-        // Roll back rather than log an event against an id that does not exist,
-        // matching SQLite exactly — the parity test asserts both backends agree.
+        let updated = update_asset_on(&mut *tx, id, patch, expected).await?;
+        // Roll back rather than log an event against a change that did not
+        // happen (a missing id, or a match state that moved on), matching
+        // SQLite exactly — the parity test asserts both backends agree.
         if !updated {
             tx.rollback().await?;
             return Ok(false);
         }
-        append_event_on(&mut *tx, event).await?;
+        for event in events {
+            append_event_on(&mut *tx, event).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -4659,13 +4674,18 @@ impl AssetRepository for PostgresRepository {
 /// The `UPDATE assets` statement, over any executor, so the plain and the
 /// transactional callers cannot drift on set-clause, `updated_at` stamping or
 /// the empty-patch case.
-async fn update_asset_on<'e, E>(exec: E, id: &str, patch: &AssetPatch) -> Result<bool>
+async fn update_asset_on<'e, E>(
+    exec: E,
+    id: &str,
+    patch: &AssetPatch,
+    guard: &[MatchState],
+) -> Result<bool>
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     let changes = patch.changes();
 
-    if changes.is_empty() {
+    if changes.is_empty() && guard.is_empty() && patch.require_status.is_empty() {
         let exists = sqlx::query("SELECT 1 FROM assets WHERE id = $1")
             .bind(id)
             .fetch_optional(exec)
@@ -4673,24 +4693,48 @@ where
         return Ok(exists.is_some());
     }
 
+    // A guarded empty patch is still an UPDATE (of nothing), so the check
+    // takes the row lock and cannot race the events appended after it.
     let mut sets: Vec<String> = changes
         .iter()
         .enumerate()
         .map(|(i, (col, _))| format!("{col} = ${}", i + 1))
         .collect();
-    let updated_idx = changes.len() + 1;
-    sets.push(format!("updated_at = ${updated_idx}"));
-    let sql = format!(
-        "UPDATE assets SET {} WHERE id = ${}",
-        sets.join(", "),
-        updated_idx + 1
-    );
+    let mut n = changes.len();
+    if changes.is_empty() {
+        sets.push("match_state = match_state".to_string());
+    } else {
+        n += 1;
+        sets.push(format!("updated_at = ${n}"));
+    }
+    n += 1;
+    let mut sql = format!("UPDATE assets SET {} WHERE id = ${n}", sets.join(", "));
+    if !guard.is_empty() {
+        let slots: Vec<String> = guard
+            .iter()
+            .map(|_| {
+                n += 1;
+                format!("${n}")
+            })
+            .collect();
+        sql.push_str(&format!(" AND match_state IN ({})", slots.join(", ")));
+    }
+    // The patch's own status compare-and-set (desk lifecycle moves): closed
+    // enum literals, interpolated by the model so both drivers agree.
+    sql.push_str(&patch.status_guard_sql());
 
     let mut q = super::dyn_query(&sql);
-    for (col, value) in &changes {
-        q = bind_patch_value(q, col, value);
+    if !changes.is_empty() {
+        for (col, value) in &changes {
+            q = bind_patch_value(q, col, value);
+        }
+        q = q.bind(Utc::now());
     }
-    let result = q.bind(Utc::now()).bind(id).execute(exec).await?;
+    q = q.bind(id);
+    for state in guard {
+        q = q.bind(state.as_str());
+    }
+    let result = q.execute(exec).await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -5304,8 +5348,10 @@ impl GoogleDeviceSyncRepository for PostgresRepository {
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT (resource_type) DO UPDATE SET \
                page_token = EXCLUDED.page_token, \
-               last_full_sync_at = EXCLUDED.last_full_sync_at, \
-               last_delta_at = EXCLUDED.last_delta_at, \
+               last_full_sync_at = GREATEST(google_device_sync_cursors.last_full_sync_at, \
+                 EXCLUDED.last_full_sync_at), \
+               last_delta_at = GREATEST(google_device_sync_cursors.last_delta_at, \
+                 EXCLUDED.last_delta_at), \
                status = EXCLUDED.status, \
                error_message = EXCLUDED.error_message, \
                updated_at = EXCLUDED.updated_at",
