@@ -90,7 +90,7 @@ VARIABLES
     writes,      \* ghost: effects that reached the asset or Google (saturates at 2)
     confirmed,   \* ghost: the item has been confirmed applied
     wroteStruck, \* ghost: something was written to a struck-out item
-    assetGone, device, overwrote,   \* the asset row was deleted under the plan (asset_id NULL)
+    assetGone,   \* the asset row was deleted under the plan (asset_id NULL)
     device,      \* a local item's column on the asset: previewed | edited | planned
     overwrote,   \* ghost: a commit wrote over an edit made after the preview
     claimFresh,  \* the claim is inside the liveness window
@@ -103,7 +103,7 @@ VARIABLES
     jobRunning,  \* the worker's commit job row is still `running`
     crashes
 
-vars == <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote, device, overwrote,
+vars == <<set, item, writes, confirmed, wroteStruck, assetGone, device, overwrote,
           claimFresh, claimedOnce, queued, wpc, wset, snap, remote, jobRunning, crashes>>
 
 TypeOK ==
