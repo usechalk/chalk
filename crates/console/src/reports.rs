@@ -149,6 +149,16 @@ fn add_months(from: NaiveDate, months: i64) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month0 + 1, day).unwrap_or(from)
 }
 
+/// What each warranty band means, in the same order as [`BAND_MONTHS`]. The
+/// AUE notes talk about ChromeOS updates and replacement budgets, which is
+/// wrong on a warranty row.
+const WARRANTY_NOTES: &[&str] = &[
+    "Out of warranty. A repair is paid for, not claimed.",
+    "Coverage ends inside this budget year — file claims while they still count.",
+    "Coverage ends next budget cycle. Time to price an extension.",
+    "Comfortable. Worth knowing when negotiating a refresh.",
+];
+
 /// Turn cumulative "expires before X" counts into disjoint bands.
 ///
 /// Pulled out of the handler because this subtraction is the only arithmetic on
@@ -191,14 +201,28 @@ fn href(pairs: &[(&str, &str)]) -> String {
     }
 }
 
+/// The status columns of the by-school table: every status, so a school's
+/// row total is its whole fleet and the rows add up to the page's total.
+/// Leaving `deprovisioned` out made each school's total silently smaller
+/// than the inventory its own link opens.
+const REPORT_STATUSES: &[AssetStatus] = AssetStatus::ALL;
+
 /// `GET /devices/reports`
-pub async fn reports_page(State(state): State<Arc<AppState>>) -> Response {
+///
+/// Every count runs through the principal's site boundary — the same
+/// argument every listing takes — so a building technician's report is a
+/// report on their buildings, not the district's.
+pub async fn reports_page(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
 
     let today = Utc::now().date_naive();
-    let all = AssetFilter::default();
+    let scoped = |f: AssetFilter| principal.scope_asset_filter(f);
+    let all = scoped(AssetFilter::default());
     let total = assets.count_assets(&all).await.unwrap_or(0);
 
     // Cumulative counts, then differences. Five counting queries beats a new
@@ -206,10 +230,10 @@ pub async fn reports_page(State(state): State<Arc<AppState>>) -> Response {
     let mut cumulative = Vec::new();
     for (months, _, _) in BAND_MONTHS {
         let boundary = add_months(today, *months);
-        let filter = AssetFilter {
+        let filter = scoped(AssetFilter {
             aue_before: Some(boundary),
             ..Default::default()
-        };
+        });
         cumulative.push((boundary, assets.count_assets(&filter).await.unwrap_or(0)));
     }
 
@@ -222,49 +246,41 @@ pub async fn reports_page(State(state): State<Arc<AppState>>) -> Response {
     let mut w_cumulative = Vec::new();
     for (months, _, _) in BAND_MONTHS {
         let boundary = add_months(today, *months);
-        let filter = AssetFilter {
+        let filter = scoped(AssetFilter {
             warranty_before: Some(boundary),
             ..Default::default()
-        };
+        });
         w_cumulative.push((boundary, assets.count_assets(&filter).await.unwrap_or(0)));
     }
     let any_warranty = assets
-        .count_assets(&AssetFilter {
+        .count_assets(&scoped(AssetFilter {
             warranty_before: Some(add_months(today, 600)),
             ..Default::default()
-        })
+        }))
         .await
         .unwrap_or(0);
     let warranty_bands = if any_warranty == 0 {
         Vec::new()
     } else {
-        let mut bands = bands_from_cumulative(&w_cumulative);
-        for band in &mut bands {
-            band.href = band.href.replace("aue_before", "warranty_before");
-            band.note = band
-                .note
-                .replace("security updates", "warranty coverage")
-                .clone();
-        }
-        bands
+        warranty_bands_from_cumulative(&w_cumulative)
     };
 
     // Devices Google has never told us about. Called out rather than folded
     // into the last band: "we do not know" and "expires in three years" are
     // different answers, and only one of them is actionable by syncing.
     let with_aue = cumulative.last().map(|(_, n)| *n).unwrap_or(0);
-    let far_future = AssetFilter {
+    let far_future = scoped(AssetFilter {
         aue_before: Some(add_months(today, 600)),
         ..Default::default()
-    };
+    });
     let any_aue = assets.count_assets(&far_future).await.unwrap_or(with_aue);
     let aue_unknown = (total - any_aue).max(0);
 
     let unassigned = assets
-        .count_assets(&AssetFilter {
+        .count_assets(&scoped(AssetFilter {
             assigned: Some(false),
             ..Default::default()
-        })
+        }))
         .await
         .unwrap_or(0);
 
@@ -274,13 +290,7 @@ pub async fn reports_page(State(state): State<Arc<AppState>>) -> Response {
         .await
         .unwrap_or_default();
 
-    let statuses = [
-        AssetStatus::Active,
-        AssetStatus::Repair,
-        AssetStatus::Storage,
-        AssetStatus::Retired,
-        AssetStatus::Lost,
-    ];
+    let statuses = REPORT_STATUSES;
     let school_names = school_names(&state).await;
 
     let mut schools: Vec<SchoolRow> = Vec::new();

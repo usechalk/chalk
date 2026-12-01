@@ -64,7 +64,8 @@ VARIABLES
     pc,             \* [Browsers -> "idle" | "verifying"]
     att,            \* [Browsers -> the attempt in flight]
     sessions,       \* [SessionIds -> "unused" | "live" | "expired" | "deleted"]
-    sessMeta,       \* [SessionIds -> how the session was created]
+    sessMeta,       \* [SessionIds -> created by an enabled method for an active
+                    \*  account? | NONE]
     jar,            \* [Browsers -> SessionIds \cup {NONE}]: the chalk_portal cookie
     followed,       \* last post-login redirect shape followed, or NONE
     launch          \* last SSO launch granted: [partner, active], or NONE
@@ -134,13 +135,13 @@ Finish(b, shape) ==
            sameWindow == a.epoch = epoch
        IN /\ count' = IF valid /\ sameWindow THEN count - 1 ELSE count
           /\ failedNow' = IF ~valid /\ sameWindow THEN failedNow + 1 ELSE failedNow
-          /\ IF valid /\ active
+          \* (Model bound: once every session id is used, a valid login is
+          \* simply not given another; safety is unaffected.)
+          /\ IF valid /\ active /\ \E s \in SessionIds : sessions[s] = "unused"
              THEN \E s \in SessionIds :
                     /\ sessions[s] = "unused"
                     /\ sessions' = [sessions EXCEPT ![s] = "live"]
-                    /\ sessMeta' = [sessMeta EXCEPT ![s] =
-                         [method |-> a.method, enabled |-> MethodEnabled(a.method),
-                          eligible |-> active]]
+                    /\ sessMeta' = [sessMeta EXCEPT ![s] = MethodEnabled(a.method) /\ active]
                     /\ jar' = [jar EXCEPT ![b] = s]
                     /\ followed' = IF shape \in RedirectFollowed THEN shape ELSE NONE
              ELSE UNCHANGED <<sessions, sessMeta, jar, followed>>
@@ -215,7 +216,7 @@ GuessesBounded == failedNow <= MaxFailedLogins /\ count <= MaxFailedLogins
 \* Every session was created by a login method that was switched on, for an
 \* account that was active at the time.
 SessionsFromEnabledMethods ==
-    \A s \in SessionIds : sessMeta[s] # NONE => sessMeta[s].enabled /\ sessMeta[s].eligible
+    \A s \in SessionIds : sessMeta[s] # NONE => sessMeta[s]
 \* A browser is only ever sent on to a local or same-origin page.
 NoOpenRedirect == followed # NONE => followed \in RedirectFollowed
 \* SSO launches go only to admitting partners, for a currently active account.

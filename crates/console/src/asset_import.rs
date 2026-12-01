@@ -32,10 +32,6 @@ use crate::AppState;
 
 pub const IMPORT_PATH: &str = "/devices/import";
 
-/// Actor recorded on everything an import writes, matching what the rest of
-/// the console records so history reads consistently.
-const ACTOR: &str = "console:admin";
-
 /// Largest file the upload will read.
 ///
 /// 8 MB is roughly 60,000 rows of this schema — comfortably more than one plan
@@ -126,6 +122,8 @@ pub async fn import_form(
 /// preview, which is where the decision actually gets made.
 pub async fn import_submit(
     State(state): State<Arc<AppState>>,
+    axum::Extension(actor): axum::Extension<chalk_core::models::console_user::Actor>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
     mut multipart: Multipart,
 ) -> Response {
     let (Some(assets), Some(sets)) = (state.assets.clone(), state.change_sets.clone()) else {
@@ -168,7 +166,29 @@ pub async fn import_submit(
         });
     }
 
-    match plan_csv_import(&assets, &sets, &rows, &errors, ACTOR).await {
+    // The site boundary (GP-2), by line like the plan gate above: a scoped
+    // operator's file may only touch devices at their own schools, and may
+    // only create devices (which a CSV places at no school) with the
+    // unassigned-pool grant. Unchecked, a building technician could rewrite
+    // any device in the district by serial.
+    let rows = if principal.scope.schools().is_none() {
+        rows
+    } else {
+        let mut inside = Vec::with_capacity(rows.len());
+        for row in rows {
+            match out_of_scope_reason(&assets, &principal, &row).await {
+                None => inside.push(row),
+                Some(message) => errors.push(chalk_core::asset_csv::CsvRowError {
+                    line: row.line,
+                    message,
+                }),
+            }
+        }
+        inside
+    };
+
+    // The plan records who uploaded it — the person, not a shared label.
+    match plan_csv_import(&assets, &sets, &rows, &errors, &actor.audit_actor()).await {
         Ok(plan) => {
             tracing::info!(
                 "csv import planned {} items ({} new, {} updated, {} rejected)",
@@ -189,6 +209,37 @@ pub async fn import_submit(
             back("failed")
         }
     }
+}
+
+/// Why a row falls outside the principal's site boundary, or `None` when it
+/// is inside. Looks the row up the way the plan will (serial first, then
+/// every device carrying the tag), so the boundary and the plan agree about
+/// which device a row means.
+async fn out_of_scope_reason(
+    assets: &Arc<dyn chalk_core::db::repository::AssetRepository>,
+    principal: &crate::authz::Principal,
+    row: &asset_csv::AssetCsvRow,
+) -> Option<String> {
+    let (field, value) = row.match_key()?;
+    let matches: Vec<chalk_core::models::asset::Asset> = match field {
+        "serial_number" => match assets.get_asset_by_serial(value).await {
+            Ok(found) => found.into_iter().collect(),
+            Err(_) => return Some("could not be checked against your schools".into()),
+        },
+        _ => match assets.find_assets_by_asset_tag(value).await {
+            Ok(found) => found,
+            Err(_) => return Some("could not be checked against your schools".into()),
+        },
+    };
+    if matches.is_empty() {
+        return (!principal.permits_school(None)).then(|| {
+            "would add a new device with no school, which your access does not cover".into()
+        });
+    }
+    matches
+        .iter()
+        .any(|a| !principal.permits_school(a.school_org_sourced_id.as_deref()))
+        .then(|| format!("{value:?} is a device at a school outside your access"))
 }
 
 /// Pull the first file field out of the upload.

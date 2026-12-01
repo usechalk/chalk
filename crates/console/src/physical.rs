@@ -67,12 +67,22 @@ pub struct ScanQuery {
 ///
 /// One hit goes to the device page; anything else (none, or a duplicated tag)
 /// lands on the inventory searched for the code, whose empty and multi-row
-/// states already say the right things.
-pub async fn scan(State(state): State<Arc<AppState>>, Query(q): Query<ScanQuery>) -> Response {
+/// states already say the right things. Hits outside the principal's site
+/// boundary are dropped first, so a scan never discloses another school's
+/// device id.
+pub async fn scan(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ScanQuery>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
-    let hits = resolve_scan(&assets, &q.code).await;
+    let hits: Vec<Asset> = resolve_scan(&assets, &q.code)
+        .await
+        .into_iter()
+        .filter(|a| principal.permits_school(a.school_org_sourced_id.as_deref()))
+        .collect();
     if let [only] = hits.as_slice() {
         return Redirect::to(&format!("/devices/{}", only.id)).into_response();
     }
@@ -194,14 +204,19 @@ pub async fn labels(
 }
 
 /// `GET /devices/labels/{id}` — one device's label, for the sticker that got
-/// damaged or the device that just arrived.
-pub async fn label_one(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+/// damaged or the device that just arrived. Another school's device reads as
+/// absent, like its detail page.
+pub async fn label_one(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::authz::Principal>,
+) -> Response {
     let Some(assets) = state.assets.clone() else {
         return not_configured();
     };
     let asset = match assets.get_asset(&id).await {
-        Ok(Some(a)) => a,
-        Ok(None) => return not_found(),
+        Ok(Some(a)) if principal.permits_school(a.school_org_sourced_id.as_deref()) => a,
+        Ok(_) => return not_found(),
         Err(e) => {
             tracing::error!("label lookup failed: {e}");
             return load_failed();
@@ -338,6 +353,35 @@ fn code_names(asset: &Asset, code: &str) -> bool {
     asset.asset_tag.as_deref() == Some(code) || asset.serial_number.as_deref() == Some(code)
 }
 
+/// The audit's reconciliation, as a pure function of the scope and the
+/// scanned codes: which expected devices were found, which are missing, and
+/// which codes no expected device accounts for.
+///
+/// Every code that names a found device is accounted for — scanning a
+/// device's tag sticker *and* the serial on its underside is one device
+/// found, not one found plus a "not in this scope" stray for the same device.
+pub(crate) struct Reconciliation<'a> {
+    pub found: Vec<&'a Asset>,
+    pub missing: Vec<&'a Asset>,
+    pub unmatched_codes: Vec<&'a str>,
+}
+
+pub(crate) fn reconcile<'a>(expected: &'a [Asset], codes: &'a [String]) -> Reconciliation<'a> {
+    let (found, missing): (Vec<&Asset>, Vec<&Asset>) = expected
+        .iter()
+        .partition(|a| codes.iter().any(|c| code_names(a, c)));
+    let unmatched_codes = codes
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !found.iter().any(|a| code_names(a, c)))
+        .collect();
+    Reconciliation {
+        found,
+        missing,
+        unmatched_codes,
+    }
+}
+
 /// `GET`/`POST /devices/audit` — scan a room against what the inventory says
 /// should be there.
 ///
@@ -412,41 +456,35 @@ async fn render_audit(
     };
 
     let codes = form.all_codes();
-    let mut found = Vec::new();
-    let mut missing = Vec::new();
-    let mut matched_codes: HashSet<&str> = HashSet::new();
-    for a in &expected {
-        match codes.iter().find(|c| code_names(a, c)) {
-            Some(c) => {
-                matched_codes.insert(c.as_str());
-                found.push(audit_row(a));
-            }
-            None => missing.push(audit_row(a)),
-        }
-    }
+    let rec = reconcile(&expected, &codes);
+    let found: Vec<AuditRow> = rec.found.iter().map(|a| audit_row(a)).collect();
+    let missing: Vec<AuditRow> = rec.missing.iter().map(|a| audit_row(a)).collect();
 
     // Everything scanned that is not accounted for by the scope: a device
     // from another school (misplaced — the audit's other finding) or a code
     // the inventory has never heard of.
     let mut strays = Vec::new();
-    for code in &codes {
-        if matched_codes.contains(code.as_str()) {
-            continue;
-        }
+    for code in rec.unmatched_codes {
         let hits = resolve_scan(&assets, code).await;
         match hits.as_slice() {
             [] => strays.push(StrayRow {
-                code: code.clone(),
+                code: code.to_string(),
                 device_id: String::new(),
                 note: "Not in the inventory at all".to_string(),
             }),
             [a] => strays.push(StrayRow {
-                code: code.clone(),
-                device_id: a.id.clone(),
+                code: code.to_string(),
+                // Linked only when the auditor may open it: another school's
+                // device id is not theirs to see, but "it is misplaced" is.
+                device_id: if principal.permits_school(a.school_org_sourced_id.as_deref()) {
+                    a.id.clone()
+                } else {
+                    String::new()
+                },
                 note: "In the inventory, but not in this scope".to_string(),
             }),
             _ => strays.push(StrayRow {
-                code: code.clone(),
+                code: code.to_string(),
                 device_id: String::new(),
                 note: "Ambiguous — more than one device carries this tag".to_string(),
             }),
