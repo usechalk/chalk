@@ -86,11 +86,14 @@ async fn an_article_is_authored_edited_and_deleted() {
     assert!(page.contains("Published"));
 
     let id = f.repo.list_kb_articles(false).await.unwrap()[0].id.clone();
-    // Edit back to draft.
+    // Edit back to draft, from the version the form was loaded with.
     let (status, _) = post(
         f.state.clone(),
         &format!("/kb/{id}"),
-        "title=Join+the+wifi&body=Pick+the+STAFF+network.",
+        &format!(
+            "title=Join+the+wifi&body=Pick+the+STAFF+network.&version={}",
+            version_of(&f, &id).await
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -163,4 +166,92 @@ async fn only_the_pages_own_flash_messages_are_shown() {
     assert!(body.contains("Deleted."));
     let (_, body) = get(f.state.clone(), &format!("{KB_PATH}?err=Call+0800+now")).await;
     assert!(!body.contains("0800"));
+}
+
+/// The version an edit form for this article carries, URL-encoded.
+async fn version_of(f: &Fx, id: &str) -> String {
+    let a = f.repo.get_kb_article(id).await.unwrap().unwrap();
+    urlencoding::encode(&a.updated_at.to_rfc3339()).into_owned()
+}
+
+/// The edit form carries the version it was loaded from.
+#[tokio::test]
+async fn the_edit_form_carries_its_version() {
+    let f = fixture().await;
+    let a = KbArticle::draft("kb-1", "Printers", "Turn it off and on.");
+    f.repo.create_kb_article(&a).await.unwrap();
+    let (status, body) = get(f.state.clone(), "/kb/kb-1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(&format!("name=\"version\" value=\"{}\"", a.updated_at.to_rfc3339())),
+        "{body}"
+    );
+}
+
+/// Regression: two technicians editing one article — the second save
+/// silently replaced the first. Now the stale save is refused with the form
+/// still filled in, and the first editor's words stay live.
+#[tokio::test]
+async fn a_stale_edit_is_refused_instead_of_overwriting() {
+    let f = fixture().await;
+    let a = KbArticle::draft("kb-1", "Printers", "Turn it off and on.");
+    f.repo.create_kb_article(&a).await.unwrap();
+    // Both open the form now.
+    let loaded = version_of(&f, "kb-1").await;
+
+    let (status, _) = post(
+        f.state.clone(),
+        "/kb/kb-1",
+        &format!("title=Printers&body=First+editor%27s+fix.&version={loaded}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "the first save lands");
+
+    let res = router(f.state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/kb/kb-1")
+                .header("cookie", "chalk_csrf=t0k")
+                .header("x-csrf-token", "t0k")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "title=Printers&body=Second+editor%27s+fix.&version={loaded}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), STALE_EDIT_STATUS, "the stale save is refused");
+    let page = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    let page = String::from_utf8_lossy(&page);
+    assert!(page.contains("Someone else saved this article"), "{page}");
+    assert!(page.contains("Second editor"), "what they typed is not thrown away");
+
+    let stored = f.repo.get_kb_article("kb-1").await.unwrap().unwrap();
+    assert_eq!(stored.body, "First editor's fix.", "nothing was overwritten");
+
+    // A missing version is refused too, never treated as "overwrite".
+    let (status, _) = post(f.state.clone(), "/kb/kb-1", "title=Printers&body=Blind.").await;
+    assert_ne!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        f.repo.get_kb_article("kb-1").await.unwrap().unwrap().body,
+        "First editor's fix."
+    );
+}
+
+#[test]
+fn conforms_to_tla_knowledge_base_editing() {
+    let spec = chalk_formal::Spec::load("KnowledgeBaseEditing");
+    spec.assert_value("PublishChecked", PUBLISH_CHECKED);
+    let status = spec.mapping("SaveStatus");
+    assert_eq!(status["saved"], chalk_formal::Value::Int(303));
+    assert_eq!(
+        status["stale"],
+        chalk_formal::Value::Int(i64::from(STALE_EDIT_STATUS.as_u16()))
+    );
+    // A token always reads back as exactly the version it was made from.
+    let now = chrono::Utc::now();
+    assert_eq!(parse_version(&version_token(now)), Some(now));
+    assert_eq!(parse_version("garbage"), None);
 }
