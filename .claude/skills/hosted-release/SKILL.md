@@ -5,8 +5,10 @@ description: Ship and prod-verify the hosted (multi-tenant) build — pins, tena
 
 # Hosted release + prod verification
 
-The hosted crate (separate private repo) pins chalk by git tag and deploys
-to the droplet automatically on tag push.
+The hosted crate (separate private repo) pins chalk by git tag. **Its main
+deploys:** after every green CI run on main, its `release.yml` publishes
+`v<crate version>` and deploys it to the droplet, if that version is not
+released yet. A merge without a version bump deploys nothing.
 
 ## Ship
 
@@ -34,8 +36,11 @@ to the droplet automatically on tag push.
    every method through `self.check()?`) and a `.with_*` call in
    `src/context.rs`'s console block. This is the hosted twin of the
    serve-wiring rule: the public repo's guard can't see this repo.
-4. Commit, push, watch CI **pinned by commit SHA**, tag, push the tag. The
-   release workflow builds and SSH-deploys with health-check/rollback.
+4. Open a PR with the pins, the crate `version` bump and any forwarding;
+   merge it when CI is green. Merging **is** the deploy: the release
+   workflow builds, publishes `v<version>` and SSH-deploys with
+   health-check/rollback. No tag to push. To redeploy or roll back: Actions →
+   Release → Run workflow with an existing tag.
    Confirm: `ssh root@143.198.104.245 'chalk-hosted --version'`.
 
 ## Prod verification (the standing choreography)
