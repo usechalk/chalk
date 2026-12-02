@@ -58,19 +58,22 @@ Stage **explicit paths**, never `git add -A` — `plans/` is private and
 gitignored, and a stray `-A` is how it leaks. Commit message: what and why,
 plus the standard trailers.
 
-## 5. CI-gate, tag, notes
+## 5. Merge: main releases
 
-Tag only after CI is green **on that exact commit** (pin the run by SHA —
-`--limit 1` races with other pushes):
+Open a PR with the bump and the changelog entry, and merge it when CI is
+green. There is no tag to push and no notes to paste: when CI passes on
+main, `release.yml`
 
-```bash
-SHA=$(git rev-parse HEAD)
-RUN=$(gh run list --commit $SHA --workflow CI --json databaseId -q '.[0].databaseId')
-gh run watch $RUN --exit-status
-git tag vNEW && git push origin vNEW
-# release.yml builds all platforms; when it finishes:
-gh release edit vNEW --notes "$(awk '/^## \[NEW\]/{f=1;next} /^## \[/{if(f)exit} f' CHANGELOG.md)"
-```
+- skips if `v<version>` already exists or main has moved past that commit;
+- fails if the crates disagree on their version, or if the newest CHANGELOG
+  entry is not `## [<version>]` (fold any `[Unreleased]` section into it);
+- otherwise creates the tag on that commit, builds all four platforms,
+  publishes the GitHub release whose notes are every CHANGELOG entry since
+  the previous published release, and pushes `ghcr.io/usechalk/chalk:<version>`
+  and `:latest`.
+
+Watch it with `gh run list --workflow Release --limit 3`. "Run workflow" on
+Release republishes the container image of an existing tag.
 
 Beware in shell chains: `grep -c` prints `0` and **exits 1** when the count
 is zero — a `&&` chain dies on the success case. Use `grep -cE ... | grep -q '^0$'`
