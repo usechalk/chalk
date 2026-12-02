@@ -108,8 +108,10 @@
    single line. This instruction used to name eight crates and there are now ten
    (ad-sync and devices were added later), so a hand-maintained list is exactly
    the thing that ships a release with two versions in it.
- - Update `CHANGELOG.md` with the new version entry
- - Commit and push to `main`
- - Create and push a git tag: `git tag v<version> && git push origin v<version>`
- - The `release.yml` workflow will automatically build binaries for all 4 platforms and create the GitHub release
- - After the release workflow completes, update the release notes with the changelog entry: `gh release edit v<version> --notes "<changelog notes>"`
+ - Update `CHANGELOG.md` with the new version entry. It must be the newest
+   entry (no `[Unreleased]` section above it), or the release run fails.
+ - Open a PR and merge it when CI is green. **main releases:** when CI passes
+   on main, `release.yml` creates the `v<version>` tag, builds the binaries for
+   all 4 platforms, publishes the GitHub release with the CHANGELOG entries
+   since the previous release as its notes, and pushes the container image.
+   Never push a tag by hand. A merge without a version bump releases nothing.
