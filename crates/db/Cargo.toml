@@ -19,5 +19,5 @@ sha2 = { workspace = true }
 chalk-formal = { path = "../formal" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }
-testcontainers-modules = { version = "0.12", features = ["postgres"] }
+testcontainers-modules = { version = "0.15", features = ["postgres"] }
 futures-util = { workspace = true }
