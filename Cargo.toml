@@ -158,7 +158,7 @@ clap = { version = "4", features = ["derive"] }
 # rustls feature only compiled hyper-rustls and a root store into the binary
 # for nothing. SMTP's rustls is unaffected: lettre's tokio1-rustls-tls
 # enables its own `ring` provider.
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
 futures-util = "0.3"
 async-trait = "0.1"
 axum = "0.8"
